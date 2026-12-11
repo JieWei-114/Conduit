@@ -499,16 +499,8 @@ fn named(all: Vec<Value>, name: &str) -> Option<Value> {
     loose.next().is_none().then_some(one)
 }
 
-/// The names of what is saved under `key`.
-pub fn saved_names(key: &str) -> Vec<String> {
-    saved_list(key)
-        .iter()
-        .filter_map(|c| c["name"].as_str().map(str::to_string))
-        .collect()
-}
-
 /// Utils, Recipe: the recipes saved by name.
-pub const RECIPES: &str = "conduit.ops.recipes.v1";
+const RECIPES: &str = "conduit.ops.recipes.v1";
 
 /// A saved recipe the user marked AI can run, with its secret values (they never reach the
 /// assistant: only the output does, masked).

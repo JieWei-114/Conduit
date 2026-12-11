@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { plural } from '../../lib/text';
 
 /** The AI panel's data, as the backend gives it (`/api/ai-panel`). */
 
@@ -274,8 +275,6 @@ export interface Session {
   made: Record<string, number>;
 }
 
-/** `n` and its word, singular or plural ("1 call", "2 calls"). */
-export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /** How long from `a` to `b`, short ("under a minute", "3 min", "1 h 20 min"). */
 export function span(a: string, b: string): string {
@@ -315,7 +314,7 @@ export function madeWords(made: Record<string, number>): string[] {
 
 /** An open session with no call for this long shows as idle: its client may have gone away
  *  without saying so (the connection itself closes after 8 hours idle). */
-export const IDLE_AFTER_MS = 30 * 60_000;
+const IDLE_AFTER_MS = 30 * 60_000;
 export const isIdle = (lastAt: string, now = Date.now()) => now - Date.parse(lastAt) > IDLE_AFTER_MS;
 
 /** Now, again every minute: what depends on how long ago something was (idle) keeps up by

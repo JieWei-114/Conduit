@@ -1,11 +1,7 @@
 // The arithmetic of a metrics view: a counter's rate between two scrapes, and a histogram's
 // quantiles from its buckets, as Prometheus computes them.
 
-export interface Point {
-  /** ms since the epoch */
-  t: number;
-  v: number;
-}
+import type { Point } from '../../lib/types';
 
 export type Labels = Record<string, string>;
 
@@ -38,7 +34,7 @@ export function rates(points: Point[]): Point[] {
   return out;
 }
 
-export interface Bucket {
+interface Bucket {
   /** the upper bound, `+Inf` as Infinity */
   le: number;
   /** observations up to it (cumulative) */

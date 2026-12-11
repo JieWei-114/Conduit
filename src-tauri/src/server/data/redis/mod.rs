@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use tokio_stream::StreamExt;
 
 use self::connection::{normalize, Conn, Failure, ScanLimits, CONNECT_TIMEOUT};
+use crate::server::ai::mask::MASK;
 use crate::server::attempt::{redact_url, Attempt, Reply};
 
 const ELEM_MAX: isize = 500;
@@ -1878,7 +1879,6 @@ async fn forward(events: impl Stream<Item = Event>, tx: &tokio::sync::mpsc::Send
 /// Arguments as a record shows them: a password in AUTH, HELLO … AUTH, CONFIG SET requirepass /
 /// masterauth, MIGRATE … AUTH / AUTH2 and ACL SETUSER rules is masked.
 fn logged_args(args: &[String]) -> Vec<String> {
-    const MASK: &str = "•••";
     let mut out = args.to_vec();
     let upper: Vec<String> = args.iter().map(|a| a.to_ascii_uppercase()).collect();
     let Some(cmd) = upper.first() else { return out };

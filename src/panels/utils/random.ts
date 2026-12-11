@@ -6,7 +6,7 @@ export type RandomFormat = 'hex' | 'base64' | 'base64url' | 'password' | 'passwo
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
 const SYMBOLS = '!#$%&()*+,-./:;<=>?@[]^_{|}~';
 
-export const MAX_RANDOM = 4096;
+const MAX_RANDOM = 4096;
 
 /** `n` random bytes, from the browser's cryptographic generator (or `fill`, for tests). */
 function bytes(n: number, fill: (b: Uint8Array) => void): Uint8Array {

@@ -9,7 +9,8 @@ import { AiReadToggle, Empty, FeedRow, LongField, PanelHead, ReqTabs, Section, p
 import { CopyButton, Outcome, OutcomeView } from '../../components/AttemptLog';
 import { downloadJson } from '../../lib/share';
 import { looksProd } from '../../components/KubeTarget';
-import { fmtWhen, isLoopback, plural, type FeedWarning, type StreamState } from '../../lib/feed';
+import { fmtWhen, isLoopback, type FeedWarning, type StreamState } from '../../lib/feed';
+import { plural } from '../../lib/text';
 import type { AttemptError, AttemptLog, PulsarConnConfig, PulsarMessageIn } from '../../lib/types';
 import { dropKey, useStreamTabs } from '../streams/useStreamTabs';
 import { ConnectButton, LiveFeed, StreamStatus } from '../streams/LiveFeed';

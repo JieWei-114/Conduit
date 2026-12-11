@@ -20,7 +20,7 @@ const MIN_PORT: u16 = 1024;
 /// The files kept in the data folder, moved together when it changes (the token file and the
 /// development keychain only where the development server keeps them). The AI panel's store
 /// moves with its write-ahead log; a to-do list not yet imported into it moves too.
-pub const DATA_FILES: [&str; 8] = [
+const DATA_FILES: [&str; 8] = [
     "conduit-data.json",
     "conduit-ai.db",
     "conduit-ai.db-wal",

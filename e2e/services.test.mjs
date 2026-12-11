@@ -159,8 +159,8 @@ describe('Redis', { skip: !REDIS && unproven('REDIS', 'Redis reads stay within 1
       const r = await read(command);
       assert.match(r.text, /more than 1000/, `${command.join(' ')}: ${r.text.slice(0, 200)}`);
     }
-    // SCAN's COUNT is cut to 1000 before it is sent: a unit test (redis.rs) holds that, since
-    // the assistant never sees what was sent
+    // SCAN's COUNT is cut to 1000 before it is sent: a unit test (server/data/redis/mod.rs) holds
+    // that, since the assistant never sees what was sent
   });
 });
 

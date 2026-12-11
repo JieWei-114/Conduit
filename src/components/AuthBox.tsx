@@ -52,7 +52,7 @@ export function authHeader(a: AuthState | undefined): string {
 }
 
 /** Decode a JWT header + payload without verifying — for display only. */
-export function decodeJwt(
+function decodeJwt(
   token: string,
 ): { header: Record<string, unknown>; payload: Record<string, unknown> } | null {
   const parts = token.trim().replace(/^Bearer\s+/i, '').split('.');

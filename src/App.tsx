@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { reportNotice, useStoreFailure, useStoreNotice } from './lib/storeStatus';
-import { runExample, type ExampleTarget } from './lib/examples';
+import type { ExampleTarget } from './lib/examples';
+import { runExample } from './hooks/useExample';
 import { PanelBoundary } from './components/ui';
 import GrpcPanel from './panels/grpc/GrpcPanel';
 import HttpPanel from './panels/http/HttpPanel';

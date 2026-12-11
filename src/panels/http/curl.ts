@@ -2,7 +2,7 @@
 // It covers what browsers' "Copy as cURL" and hand-written commands use; what curl would read
 // from a local file cannot be, so it is named in `notes` instead of being dropped silently.
 
-export interface CurlKV {
+interface CurlKV {
   key: string;
   value: string;
 }

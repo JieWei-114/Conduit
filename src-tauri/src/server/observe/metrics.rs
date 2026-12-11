@@ -449,13 +449,13 @@ async fn get_text(url: &str, token: &str, limit: Duration) -> Result<String, Str
 }
 
 /// What a scrape found.
-pub struct Scraped {
+struct Scraped {
     pub samples: Vec<Sample>,
     pub families: BTreeMap<String, Family>,
 }
 
 /// Scrape an endpoint, or run a command and read its output (Prometheus text, else a table).
-pub async fn scrape(source: &Source) -> Result<Scraped, String> {
+async fn scrape(source: &Source) -> Result<Scraped, String> {
     scrape_within(source, TIMEOUT).await
 }
 

@@ -96,7 +96,7 @@ const fn op(
     }
 }
 
-pub const ENCODINGS: &[&str] = &["utf8", "hex", "base64", "base64url"];
+const ENCODINGS: &[&str] = &["utf8", "hex", "base64", "base64url"];
 const HASHES: &[&str] = &["md5", "sha1", "sha256", "sha384", "sha512"];
 const AES_MODES: &[&str] = &["cbc", "ecb", "ctr", "gcm"];
 const RSA_SCHEMES: &[&str] = &["pkcs1v15", "pss"];

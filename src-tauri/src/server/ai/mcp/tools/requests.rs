@@ -13,8 +13,9 @@ use std::collections::BTreeMap;
 use crate::server::ai::{assistant, mask};
 
 use super::panels::FieldNeed;
-use crate::server::ai::mcp::answer::{counted, for_ai, refused, result};
+use crate::server::ai::mcp::answer::{for_ai, refused, result};
 use crate::server::ai::mcp::Conduit;
+use crate::server::text::counted;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct HttpPrepareArgs {

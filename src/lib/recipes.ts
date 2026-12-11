@@ -65,7 +65,7 @@ export interface RecipeResult {
   steps: StepResult[];
 }
 
-export interface RunResponse {
+interface RunResponse {
   ok: boolean;
   results?: RecipeResult[];
   error?: string;

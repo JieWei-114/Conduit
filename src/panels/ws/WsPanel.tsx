@@ -4,7 +4,7 @@ import { SaveAs } from '../../components/SaveAs';
 import { ConnPill, Empty, FeedRow, LongField, MOD, PanelHead, ReqTabs, Section, usePersist } from '../../components/ui';
 import { EXAMPLES } from '../../lib/examples';
 import { OutcomeView, type Outcome } from '../../components/AttemptLog';
-import { downloadJson, isSensitiveHeader, maskUrl } from '../../lib/share';
+import { downloadJson, isSensitiveHeader, MASK, maskUrl } from '../../lib/share';
 import AuthBox, { AUTH_DEFAULTS, authHeader } from '../../components/AuthBox';
 import { RequestVarsBox } from '../../components/RequestVarsBox';
 import { activeEnv, maskSecrets, NO_REQUEST_VARS, resolve, usesVars, useEnvs } from '../../lib/vars';
@@ -78,7 +78,7 @@ function closeText(code: number, reason?: string): string {
 /** Headers one per line, credential values blanked: the feed can be copied and shared. */
 function headerLines(h?: Record<string, string> | null): string {
   return Object.entries(h ?? {})
-    .map(([k, v]) => `${k}: ${isSensitiveHeader(k) ? '•••' : v}`)
+    .map(([k, v]) => `${k}: ${isSensitiveHeader(k) ? MASK : v}`)
     .join('\n');
 }
 /** A failure as connection state: flat text, or the proxy's error envelope / JSON error body. */

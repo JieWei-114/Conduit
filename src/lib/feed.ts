@@ -2,8 +2,6 @@
 
 import type { AttemptError, AttemptLog } from './types';
 
-export const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
-
 /** A tab's stream: idle, opening, subscribed on the broker (live), or failed with the server's detail. */
 export interface StreamState {
   s: 'idle' | 'connecting' | 'live' | 'error';
@@ -46,7 +44,7 @@ export function filterFeed<R extends object>(list: (R | FeedWarning | FeedNotice
 }
 
 /** How many entries a tab's feed keeps; older ones drop off its end and are counted. */
-export const FEED_MAX = 200;
+const FEED_MAX = 200;
 
 /**
  * `item` put at the top of `list` (newest first), at most `max` kept. A warning the same as the

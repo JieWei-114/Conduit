@@ -4,7 +4,7 @@ import { persistLater } from '../../components/ui';
 import { pushFeed, type StreamState } from '../../lib/feed';
 
 /** A broker panel's tab: what is saved of it, plus what the assistant prepared there. */
-export interface StreamTab {
+interface StreamTab {
   id: number;
   /** something the AI assistant prepared on the saved connection `conn`; kept until it is used once */
   ai?: AiTag & { conn: string };

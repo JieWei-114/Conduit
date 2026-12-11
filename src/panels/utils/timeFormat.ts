@@ -1,6 +1,8 @@
 // Reading and writing times for the Utils panel (Timestamp, JWT, Cron): a Unix number whatever
 // its unit, and a time shown as the team reads it, with its UTC offset and how far from now.
 
+import { plural } from '../../lib/text';
+
 export type TimeUnit = 's' | 'ms' | 'us' | 'ns';
 
 export const UNIT_NAMES: Record<TimeUnit, string> = { s: 'seconds', ms: 'milliseconds', us: 'microseconds', ns: 'nanoseconds' };
@@ -9,7 +11,7 @@ const PER_MS: Record<TimeUnit, number> = { s: 1 / 1000, ms: 1, us: 1000, ns: 1_0
 /** The unit a Unix number is most likely in, from how many digits its whole part has: up to 11 is
  *  seconds (to the year 5138), 12–14 milliseconds, 15–17 microseconds, more nanoseconds. A length
  *  test alone read `1700000000.5` as milliseconds. */
-export function guessUnit(whole: string): TimeUnit {
+function guessUnit(whole: string): TimeUnit {
   const digits = whole.replace(/^[-+]/, '').replace(/^0+(?=\d)/, '').length;
   return digits <= 11 ? 's' : digits <= 14 ? 'ms' : digits <= 17 ? 'us' : 'ns';
 }
@@ -34,7 +36,7 @@ export function readUnix(text: string, unit: TimeUnit | 'auto' = 'auto'): { ms: 
 const pad = (n: number, w = 2) => String(Math.abs(n)).padStart(w, '0');
 
 /** `+08:00` for a time in this machine's zone (the offset of that date, so summer time counts). */
-export function offsetOf(d: Date): string {
+function offsetOf(d: Date): string {
   const off = -d.getTimezoneOffset();
   return `${off < 0 ? '-' : '+'}${pad(Math.trunc(off / 60))}:${pad(off % 60)}`;
 }
@@ -67,7 +69,6 @@ export function relative(ms: number, now: number): string {
   const s = Math.round(a / 1000);
   if (s < 5) return 'just now';
   const MIN = 60, HOUR = 3600, DAY = 86400;
-  const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
   let span: string;
   if (s < MIN) span = `${s}s`;
   else if (s < HOUR) span = `${Math.floor(s / MIN)}m${s % MIN ? ` ${s % MIN}s` : ''}`;

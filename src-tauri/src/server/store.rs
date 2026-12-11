@@ -155,7 +155,7 @@ pub fn routes() -> Router {
 }
 
 /// Header that carries a note about the settings file to the UI, alongside the settings.
-pub const WARNING_HEADER: &str = "x-conduit-store-warning";
+const WARNING_HEADER: &str = "x-conduit-store-warning";
 
 /// The settings in `path`, and anything the user should know about the file. A file that is not
 /// a settings object is moved aside, never overwritten, and the settings start empty; a file that

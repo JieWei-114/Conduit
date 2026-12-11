@@ -1,4 +1,4 @@
-//! Whether two titles say the same thing, so the assistant changes the task or memory that is
+//! Whether two titles say the same thing, so the assistant changes the task or note that is
 //! there rather than adding it again: the lists stay as long as the work, not as long as the
 //! sessions.
 

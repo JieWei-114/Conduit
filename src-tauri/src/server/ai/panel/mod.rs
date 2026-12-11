@@ -1,4 +1,4 @@
-//! The AI panel's backend: tasks, memory, the inbox, agents and skills, rules, sessions and the
+//! The AI panel's backend: tasks, notes, the inbox, agents and skills, rules, sessions and the
 //! overview, kept in one SQLite store (`db`), reached by the window over `/api/ai-panel` and by
 //! the assistant through its MCP tools. Design: `docs/AI-PANEL.md`.
 

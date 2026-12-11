@@ -1564,7 +1564,7 @@ const JS_SAFE_INT: u64 = 9_007_199_254_740_991;
 /// nested ones included (JSON columns, documents). The UI parses results as JSON, which would
 /// silently round a 64-bit id such as `1234567890123456789` to `1234567890123456800`; as text
 /// every digit survives. Integers within range stay numbers.
-pub(crate) fn js_safe(v: Value) -> Value {
+fn js_safe(v: Value) -> Value {
     safe_with(v, &|text| Value::String(text))
 }
 

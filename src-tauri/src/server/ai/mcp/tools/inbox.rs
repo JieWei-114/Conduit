@@ -10,8 +10,9 @@ use serde_json::{json, Value};
 
 use crate::server::ai::{assistant, mask, panel};
 
-use crate::server::ai::mcp::answer::{body_page, counted, result, WAIT_MAX};
+use crate::server::ai::mcp::answer::{body_page, result, WAIT_MAX};
 use crate::server::ai::mcp::{stop_waiting, Conduit};
+use crate::server::text::counted;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct InboxListArgs {

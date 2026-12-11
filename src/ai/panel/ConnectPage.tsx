@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { CopyButton } from '../../components/AttemptLog';
-import { call, isIdle, plural, useMinute, when, type OpenSession } from './api';
+import { call, isIdle, useMinute, when, type OpenSession } from './api';
+import { plural } from '../../lib/text';
 import { useLoad } from './ui';
 
 type Client = 'claude-code' | 'codex' | 'cursor' | 'other';

@@ -9,7 +9,7 @@ export interface RpcDef {
   serverStream?: boolean;
 }
 
-export interface ServiceDef {
+interface ServiceDef {
   service: string;
   rpcs: RpcDef[];
 }
@@ -23,12 +23,12 @@ export interface FieldDef {
   oneof?: string;
 }
 
-export interface MessageDef {
+interface MessageDef {
   name: string;
   fields: FieldDef[];
 }
 
-export interface EnumDef {
+interface EnumDef {
   name: string;
   values: string[];
 }
@@ -74,14 +74,14 @@ export interface CallRequest {
   authority?: string;
 }
 
-export interface StatusDetails {
+interface StatusDetails {
   code: number;
   message: string;
   details: { type: string; value: unknown }[];
 }
 
 /** What the failure probe found about the URL's host and port. */
-export interface AttemptProbe {
+interface AttemptProbe {
   scheme?: string;
   host?: string;
   port?: number;
@@ -219,17 +219,6 @@ export interface RedisKeyView {
   keyHex?: string | null;
 }
 
-export interface RedisScanResult {
-  cursor: string;
-  keys: { key: string; type: RedisType }[];
-}
-
-export interface RedisConnConfig {
-  name: string;
-  /** full connection string (redis://[:pass@]host:port[/db]) OR host */
-  url: string;
-}
-
 // ─────────────────────────────── Pulsar ─────────────────────────────────────
 
 export interface PulsarConnConfig {
@@ -253,16 +242,19 @@ export interface PulsarConnConfig {
   aiRead?: boolean;
 }
 
-export interface PulsarMessageOut {
-  topic: string;
-  payload: string; // JSON or plain text
-  properties?: Record<string, string>;
-}
-
 export interface PulsarMessageIn {
   at: string;
   messageId: string;
   publishTime: number;
   properties: Record<string, string>;
   payload: string;
+}
+
+// ─────────────────────────────── Charts ─────────────────────────────────────
+
+/** One value of a series at one time, as a line chart draws it. */
+export interface Point {
+  /** ms since the epoch */
+  t: number;
+  v: number;
 }

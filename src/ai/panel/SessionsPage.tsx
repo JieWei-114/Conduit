@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
 import { useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { downloadText } from '../../lib/share';
-import { call, dayOf, isIdle, madeWords, plural, size, span, useMinute, when, type Call, type Session } from './api';
+import { call, dayOf, isIdle, madeWords, size, span, useMinute, when, type Call, type Session } from './api';
+import { plural } from '../../lib/text';
 import { Blank, ErrorLine, useLoad } from './ui';
 
 /** Each connection of an assistant: who, as which agent, what it did, and how it ended. */

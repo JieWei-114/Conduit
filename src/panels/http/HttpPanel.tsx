@@ -9,7 +9,8 @@ import { rowKeyDown, rowTabIndex } from '../../lib/rowNav';
 import { RequestVarsBox } from '../../components/RequestVarsBox';
 import { withoutSecretValues } from '../../components/VarList';
 import { Empty, LongField, PanelHead, ReqTabs, Section, SEND_KEY, usePersist } from '../../components/ui';
-import { EXAMPLES, useExample } from '../../lib/examples';
+import { EXAMPLES } from '../../lib/examples';
+import { useExample } from '../../hooks/useExample';
 import { aiBody, aiHeaders, aiSecrets, preparedVars, reportAiResult, secretRefs, useAiHeld, useAiPrepare, type AiTag, type PreparedVars } from '../../ai/assistant';
 import { AiNote } from '../../ai/AiNote';
 import { addFlags, tabScope, useFlagGuard, useFlagTabs } from '../../ai/AiFlags';
@@ -25,7 +26,7 @@ import {
 } from '../../lib/vars';
 import { appendQuery } from '../../lib/url';
 import { parseCurl, splitUrl, type CurlRequest } from './curl';
-import { fmtBytes, isSensitiveHeader, maskDeep, maskHeaderValue, maskUrl, shellQuote } from '../../lib/share';
+import { fmtBytes, isSensitiveHeader, MASK, maskDeep, maskHeaderValue, maskJsonBody, maskUrl, shellQuote } from '../../lib/share';
 import { OPEN_HTTP, OPEN_REQUEST, type OpenHttp } from '../../lib/nav';
 import { formatJson, parseJson, stringifyJson } from '../../lib/json';
 
@@ -300,12 +301,6 @@ function downloadName(headers: Record<string, string> | undefined, contentType: 
   return `response.${ext[ct] ?? 'bin'}`;
 }
 
-function maskedBody(body: string): string {
-  const parsed = tryParse(body);
-  if (parsed === undefined) return body;
-  const masked = maskDeep(parsed, [], true);
-  return stringifyJson(masked) === stringifyJson(parsed) ? body : stringifyJson(masked, 2);
-}
 
 /** The URL of `f` with its query parameters appended. */
 function urlOf(f: HttpForm): string {
@@ -776,7 +771,7 @@ export default function HttpPanel() {
         form.files
           .filter((f) => f.field && f.name)
           .forEach((f) => lines.push(`  -F ${shellQuote(`${f.field}=@${f.name}`)}`));
-      } else if (form.body) lines.push(`  --data-raw ${shellQuote(reveal ? form.body : maskedBody(form.body))}`);
+      } else if (form.body) lines.push(`  --data-raw ${shellQuote(reveal ? form.body : maskJsonBody(form.body))}`);
     }
     return lines.join(' \\\n');
   };
@@ -1516,7 +1511,7 @@ function HeaderTable({
             {entries.map(([k, v]) => (
               <tr key={k}>
                 <td>{k}</td>
-                <td>{blankCredentials && isSensitiveHeader(k) ? '•••' : maskSecrets(v, mask)}</td>
+                <td>{blankCredentials && isSensitiveHeader(k) ? MASK : maskSecrets(v, mask)}</td>
               </tr>
             ))}
           </tbody>

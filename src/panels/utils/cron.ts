@@ -24,14 +24,14 @@ const MONTH: Spec = { unit: 'month', min: 1, max: 12, names: ['', ...MONTHS], wo
 // 7 is Sunday too, as Unix cron and Spring read it
 const DOW: Spec = { unit: 'day-of-week', min: 0, max: 7, names: [...DAYS, 'SUN'], words: ['', ''], steps: 'days of the week' };
 
-export interface Field {
+interface Field {
   raw: string;
   values: Set<number>;
   /** written as `*` or `?`: for the day fields this decides whether both must match or either */
   star: boolean;
 }
 
-export interface Cron {
+interface Cron {
   seconds?: Field;
   minute: Field;
   hour: Field;

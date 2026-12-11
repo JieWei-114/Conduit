@@ -101,7 +101,7 @@ export function activeEnv(state: EnvState): Env | undefined {
  * Set `values` in the environment named `envName`. A new variable is secret when `secret`
  * names it; an existing one keeps its own flag. Throws when there is no such environment.
  */
-export function writeToEnv(envName: string, values: Record<string, string>, secret: Set<string>): void {
+function writeToEnv(envName: string, values: Record<string, string>, secret: Set<string>): void {
   const state = current();
   if (!state.envs.some((e) => e.name === envName))
     throw new Error(
@@ -125,7 +125,7 @@ export function writeToEnv(envName: string, values: Record<string, string>, secr
 // ── saved recipes (from Utils) ────────────────────────────────────────────────
 
 /** Where Utils → Recipe keeps the recipes saved by name. */
-export const LS_RECIPES = 'conduit.ops.recipes.v1';
+const LS_RECIPES = 'conduit.ops.recipes.v1';
 
 export interface SavedRecipe {
   name: string;
@@ -157,7 +157,7 @@ export function useSavedRecipes(): SavedRecipe[] {
 }
 
 /** The saved recipes, each with every field present (older or hand-edited entries may lack some). */
-export function savedRecipes(): SavedRecipe[] {
+function savedRecipes(): SavedRecipe[] {
   try {
     const v = JSON.parse(localStorage.getItem(LS_RECIPES) ?? '[]');
     if (!Array.isArray(v)) return [];
@@ -179,7 +179,7 @@ export function savedRecipes(): SavedRecipe[] {
 
 // ── resolving a request ───────────────────────────────────────────────────────
 
-export interface Resolved {
+interface Resolved {
   /** The templates with every `{{name}}` filled in, by the caller's keys. */
   rendered: Record<string, string>;
   /** Values that are secret, for masking anything shown or kept after the send. */

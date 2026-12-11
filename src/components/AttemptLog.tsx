@@ -37,7 +37,7 @@ function relDays(secs: number): string {
 }
 
 /** Error text for a person: URL secrets masked, certificate times as dates instead of UNIX seconds. */
-export function readableTimes(text: string): string {
+function readableTimes(text: string): string {
   return text
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s()]+/gi, (u) => maskUrl(u))
     .replace(/\b(\d{9,11}) \(UNIX\)/g, (_, n: string) => {
@@ -52,7 +52,7 @@ function addrLine(a: { address: string; ok: boolean; ms: number; error?: string 
   return `${a.address} ${a.ok ? '✓ accepts connections' : `✗ ${a.error ?? ''}`} (${a.ms} ms)`;
 }
 
-export const FailureDetail = memo(function FailureDetail({ detail }: { detail: AttemptError }) {
+const FailureDetail = memo(function FailureDetail({ detail }: { detail: AttemptError }) {
   const dns = detail.probe?.dns;
   type Tcp = { address: string; ok: boolean; ms: number; error?: string };
   const raw = detail.probe as { tcp?: Tcp | Tcp[] | null; tcpAll?: Tcp[] } | null | undefined;

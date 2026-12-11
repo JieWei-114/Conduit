@@ -187,7 +187,7 @@ pub fn versions(scope: Option<&str>, name: &str) -> Result<Vec<Summary>, String>
     })
 }
 
-pub fn delete_version(id: i64) -> Result<(), String> {
+fn delete_version(id: i64) -> Result<(), String> {
     db::with(|c| c.execute("DELETE FROM summaries WHERE id = ?1", [id]))?;
     changed("summaries");
     Ok(())

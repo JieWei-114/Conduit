@@ -20,6 +20,9 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
+use crate::server::ai::mask::MASK;
+use crate::server::text::shell_quote;
+
 const CAP_MAX: usize = 200;
 /// Bytes of a captured body kept; the rest is counted, not stored.
 const BODY_KEEP: usize = 1024 * 1024;
@@ -242,9 +245,6 @@ static TX: Lazy<broadcast::Sender<Arc<Captured>>> = Lazy::new(|| broadcast::chan
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
-
-/// What a blanked secret is shown as.
-const MASK: &str = "•••";
 
 fn is_sensitive(name: &str) -> bool {
     crate::server::attempt::is_secret_name(name)
@@ -620,33 +620,6 @@ fn source_of(peer: Option<String>, headers: &HeaderMap) -> Option<String> {
         (Some(p), None) => Some(p),
         (None, c) => c,
     }
-}
-
-/// `s` quoted for a POSIX shell: single quotes when it has no control characters, otherwise
-/// `$'…'` with escapes, so a newline in a value never becomes a line break in the command.
-fn shell_quote(s: &str) -> String {
-    if !s.chars().any(|c| c.is_control()) {
-        return format!("'{}'", s.replace('\'', "'\\''"));
-    }
-    let mut out = String::from("$'");
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let mut buf = [0u8; 4];
-                for b in c.encode_utf8(&mut buf).bytes() {
-                    out.push_str(&format!("\\x{b:02x}"));
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('\'');
-    out
 }
 
 /// A cURL command sending `method` `url` with `headers` and `body`, one option per line joined

@@ -74,9 +74,9 @@ cargo +nightly fuzz build --sanitizer none --fuzz-dir .
 ```
 
 A crash is written to `artifacts/`; run the target on that file (`RUST_BACKTRACE=1`) to see
-where. Fix it with a unit test that reproduces it (the `fuzz_found` tests in `db.rs` and `ai.rs`
-started that way). The targets reach private functions through each module's `fuzz` module,
-which only a `cargo fuzz` build (`--cfg fuzzing`) has.
+where. Fix it with a unit test that reproduces it (the `fuzz_found` tests in `data/db.rs` and
+`ai/mask.rs` started that way). The targets reach private functions through each module's `fuzz`
+module, which only a `cargo fuzz` build (`--cfg fuzzing`) has.
 
 ## Load tests
 

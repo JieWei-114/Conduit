@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { launchBrowser, startConduit } from './lib/conduit.mjs';
 
-const guide = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'src-tauri', 'src', 'server', 'guide.json'), 'utf8'));
+const guide = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'src-tauri', 'src', 'server', 'ai', 'mcp', 'tools', 'guide.json'), 'utf8'));
 
 let c;
 let browser;

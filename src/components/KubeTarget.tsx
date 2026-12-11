@@ -11,7 +11,7 @@ export interface KubeTarget {
 
 export const BLANK_TARGET: KubeTarget = { kubeconfig: '', context: '', namespace: '', deployment: '' };
 
-export interface DeploymentRow {
+interface DeploymentRow {
   name: string;
   replicas: number;
   ready: number;
@@ -41,7 +41,7 @@ export function targetProd(t: KubeTarget): boolean {
 
 /** The contexts of a kubeconfig, and the namespaces and Deployments of the one chosen, loaded as
  *  each is filled in. A list the account may not read leaves the field free to type in. */
-export function useKubeLists(t: KubeTarget) {
+function useKubeLists(t: KubeTarget) {
   const [contexts, setContexts] = useState<{ name: string; namespace?: string | null }[]>([]);
   const [current, setCurrent] = useState<string | null>(null);
   const [namespaces, setNamespaces] = useState<string[]>([]);

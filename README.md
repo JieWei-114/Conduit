@@ -660,50 +660,66 @@ supported yet; what it needs, for when it is:
 
 ## Architecture
 
-Rust backend (axum) in `src-tauri/src/server/`, one module per protocol, all
-mounted under `/api/*` and served on loopback by the Tauri shell:
+Rust backend (axum) in `src-tauri/src/server/`, one module per protocol or panel, grouped by
+what it works on, all mounted under `/api/*` and served on loopback by the Tauri shell:
 
 ```
 src-tauri/src/
   main.rs                 Tauri shell — spawns the axum server, opens the window
   lib.rs                  library root (the server is shared by the app and bin/serve.rs)
   bin/serve.rs            headless server for development (feature `devserve`)
-  server/mod.rs           router; the loopback/cross-site/tunnel guard; main and webhook-receiver listeners
-  server/grpc.rs          /api/grpc/*         pure-Rust proto encode/decode; gateway (gRPC-Web) or direct (tonic)
-  server/grpc_reflect.rs  /api/grpc/reflect*  server reflection → prost-reflect dynamic encode/decode
-  server/grpc_status.rs   google.rpc.Status error details
-  server/http.rs          /api/http/*         server-side reqwest proxy (no CORS)
-  server/attempt.rs       what a failed call went through (DNS, TCP, TLS) and why
-  server/db.rs            /api/db/*           tokio-postgres / mysql_async / mongodb / clickhouse (HTTP)
-  server/kafka.rs         /api/kafka/*        rdkafka produce/consume (SSE) + topics
-  server/redis.rs         /api/redis/*        redis-rs: browse, batch cmds, pub/sub, INFO
-  server/redis_conn.rs    Redis connections, cluster detection
-  server/pulsar.rs        /api/pulsar/*       pulsar-rs produce/consume + admin API
-  server/ws.rs            /api/ws/proxy       WebSocket proxy (header/subprotocol passthrough)
-  server/sse.rs           /api/sse/proxy      Server-Sent-Events passthrough proxy
-  server/webhook.rs       /api/webhook/*      inbound request capture + SSE feed (receiver on its own port)
-  server/diag.rs          /api/diag/*         TCP / TLS / DNS / HTTP-ping
-  server/ops/             /api/ops/*          the recipe engine
-  server/aipanel/         /api/ai-panel/*     the AI panel's store (SQLite): tasks, inbox, notes, rules, sessions, agents, overview; live SSE
-  server/mcp.rs           /mcp, /api/mcp/info the MCP server, its token and its tools
-  server/ai.rs            /api/ai/*           what the assistant prepares, its results and activity
-  server/commands.rs      /api/commands/*     registered commands: run once, or stream their lines
-  server/logs.rs          /api/logs/*         log files followed as they grow; lines kept for the assistant
-  server/config.rs        /api/config/*       settings files and command output read into flat keys
-  server/metrics.rs       /api/metrics/*      Prometheus scrapes, PromQL, command tables; the assistant's reads and waits
-  server/settings.rs      /api/settings       ports and the data folder (conduit-settings.json)
-  server/store.rs         /api/store          file-backed settings store (conduit-data.json)
-  server/static_files.rs  the embedded UI
+  server/
+    mod.rs                router; the loopback/cross-site/tunnel guard; main and webhook-receiver listeners
+    attempt.rs            what a failed call went through (DNS, TCP, TLS) and why
+    keychain.rs           secrets kept out of the data file (macOS Keychain)
+    notify.rs             /api/notify, /api/open  macOS notifications; pages opened in the browser
+    settings.rs           /api/settings       ports and the data folder (conduit-settings.json)
+    store.rs              /api/store          file-backed settings store (conduit-data.json)
+    stream_ticket.rs      tickets for the streams a panel opens with EventSource
+    static_files.rs       the embedded UI
+    protocols/
+      http.rs             /api/http/*         server-side reqwest proxy (no CORS)
+      grpc/mod.rs         /api/grpc/*         pure-Rust proto encode/decode; gateway (gRPC-Web) or direct (tonic)
+      grpc/reflect.rs     /api/grpc/reflect*  server reflection → prost-reflect dynamic encode/decode
+      grpc/status.rs      google.rpc.Status error details
+      ws.rs               /api/ws/proxy       WebSocket proxy (header/subprotocol passthrough)
+      sse.rs              /api/sse/proxy      Server-Sent-Events passthrough proxy
+      webhook.rs          /api/webhook/*      inbound request capture + SSE feed (receiver on its own port)
+    data/
+      db.rs               /api/db/*           tokio-postgres / mysql_async / mongodb / clickhouse (HTTP)
+      redis/mod.rs        /api/redis/*        redis-rs: browse, batch cmds, pub/sub, INFO
+      redis/connection.rs Redis connections, cluster detection
+      kafka.rs            /api/kafka/*        rdkafka produce/consume (SSE) + topics
+      pulsar.rs           /api/pulsar/*       pulsar-rs produce/consume + admin API
+      broker_payload.rs   how a Kafka or Pulsar message's bytes are shown (text, base64, protobuf)
+    observe/
+      logs.rs             /api/logs/*         log files followed as they grow; lines kept for the assistant
+      sls.rs              Alibaba Cloud SLS log sources
+      metrics.rs          /api/metrics/*      Prometheus scrapes, PromQL, command tables; the assistant's reads and waits
+      config.rs           /api/config/*       settings files and command output read into flat keys
+      diag.rs             /api/diag/*         TCP / TLS / DNS / HTTP-ping
+    operate/
+      kube.rs             /api/deploy/k8s/*   Kubernetes Deployments: rollouts, restarts, scaling
+      ci.rs               /api/deploy/ci/*    CI pipelines: runs, triggers, cancels
+      commands.rs         /api/commands/*     registered commands: run once, or stream their lines
+      recipes/            /api/ops/*          the recipe engine (Utils recipes, request variables)
+    ai/
+      assistant.rs        /api/ai/*           what the assistant prepares, its results and activity; what it may read
+      mask.rs             what the assistant sees with secrets masked
+      panel/              /api/ai-panel/*     the AI panel's store (SQLite): tasks, inbox, notes, rules, sessions, agents, overview; live SSE
+      mcp/                /mcp, /api/mcp/*    the MCP server: its token, instructions, prompts and tools (tools/, one file per area)
 src/
   main.tsx                startup: loads the settings store, mirrors saves to it
   App.tsx                 tab shell (panels stay mounted across switches)
-  <X>Panel.tsx            one panel per protocol; AuthBox + JsonTree shared
-  aipanel/                the AI panel: one file per page, api.ts (types, calls, live changes), ui.tsx
-  ui.tsx                  shared components
-  ops.ts, RecipeEditor.tsx  recipes
-  storeStatus.ts          the "data is not being saved" banner
-  types.ts                shared request/response types
+  style.css               every style
+  panels/<name>/          one folder per panel: <Name>Panel.tsx with its own helpers and tests
+  panels/streams/         the live feed, tabs and views the Kafka and Pulsar panels share
+  ai/                     the assistant's side of the window: prepared requests (assistant.ts), notes, flags
+  ai/panel/               the AI panel: one file per page, api.ts (types, calls, live changes), ui.tsx
+  components/             shared UI (ui.tsx, AttemptLog, AuthBox, SaveAs, SavedSources, LineChart…)
+  hooks/                  shared React hooks
+  lib/                    pure helpers and shared types (json, url, share, vars, recipes, types…)
 ```
 
-Adding a protocol = one `src-tauri/src/server/<x>.rs` route module + one
-`<X>Panel.tsx`, mounted in `server/mod.rs` and `App.tsx`.
+Adding a protocol = one route module under `src-tauri/src/server/` + one
+`src/panels/<x>/<X>Panel.tsx`, mounted in `server/mod.rs` and `App.tsx`.

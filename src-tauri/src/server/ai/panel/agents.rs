@@ -124,7 +124,7 @@ fn check_name(v: &Option<String>) -> Result<(), String> {
     Ok(())
 }
 
-pub fn save_agent(id: Option<&str>, d: &AgentDraft) -> Result<Agent, String> {
+fn save_agent(id: Option<&str>, d: &AgentDraft) -> Result<Agent, String> {
     check_name(&d.name)?;
     for (v, what) in [
         (&d.description, "what it does"),
@@ -355,7 +355,7 @@ pub fn save_skill(id: Option<&str>, d: &SkillDraft) -> Result<Skill, String> {
     Ok(s)
 }
 
-pub fn delete_skill(id: &str) -> Result<(), String> {
+fn delete_skill(id: &str) -> Result<(), String> {
     db::with(|c| {
         let tx = c.unchecked_transaction()?;
         let name: Option<String> = tx
@@ -416,7 +416,7 @@ pub fn templates() -> Vec<Value> {
 
 /// An agent as a Claude Code agent file (`.claude/agents/<name>.md`), so Claude Code can run it
 /// as a subagent.
-pub fn as_claude_agent(a: &Agent) -> String {
+fn as_claude_agent(a: &Agent) -> String {
     // Claude Code names an agent in lower-case letters, digits and hyphens: a name in another
     // script goes by its id
     let slug = a

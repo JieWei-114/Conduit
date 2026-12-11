@@ -37,41 +37,18 @@ export interface AiTag {
   at?: number;
 }
 
-export interface AiEntry {
-  id: number;
-  at: string;
-  what: string;
-  summary: string;
-  ok: boolean;
-  detail: unknown;
-}
-
 const handlers = new Map<AiTarget, (tag: AiTag, data: any) => void>();
-let entries: AiEntry[] = [];
-const listeners = new Set<() => void>();
 /** Brings a panel forward, named by its id or its tab's label; its label, or null when there is
  *  no such panel. */
 let onOpenPanel: ((panel: string) => string | null) | null = null;
 
-function setEntries(next: AiEntry[]) {
-  entries = next;
-  listeners.forEach((l) => l());
-}
-
 /** Start listening, once, for the whole app. `openPanel` brings a panel forward. */
 export function startAi(openPanel: (panel: string) => string | null) {
   onOpenPanel = openPanel;
-  // the whole list again on every (re)connect, so nothing done while the stream was down is lost
-  const reload = () =>
-    fetch('/api/ai/activity')
-      .then((r) => r.json())
-      .then((d) => Array.isArray(d?.entries) && setEntries(d.entries))
-      .catch(() => undefined);
   let es: EventSource | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const connect = () => {
     es = new EventSource('/api/ai/events');
-    es.onopen = () => void reload();
     es.onmessage = (e) => {
       let m: any;
       try {
@@ -79,8 +56,6 @@ export function startAi(openPanel: (panel: string) => string | null) {
       } catch {
         return;
       }
-      if (m.type === 'activity' && m.entry && !entries.some((x) => x.id === m.entry.id))
-        setEntries([m.entry, ...entries].slice(0, 100));
       // opened only by the window that takes it first: another window, or this one seeing it
       // again after a reconnect, leaves it
       if (m.type === 'prepare' && handlers.has(m.target) && typeof m.id === 'string')
@@ -129,7 +104,7 @@ export interface AiArrived {
 }
 
 /** What the assistant prepared that the user has not acted on yet, as the panels hold it. */
-export interface AiWaiting extends AiTag {
+interface AiWaiting extends AiTag {
   target: AiTarget;
 }
 interface Holder {
@@ -179,7 +154,7 @@ export function useAiWaiting(): AiWaiting[] {
 }
 
 /** What the assistant reads when the user turns down what it prepared. */
-export const DECLINED = { opened: false, error: 'the user said not now; nothing was run or saved' };
+const DECLINED = { opened: false, error: 'the user said not now; nothing was run or saved' };
 
 /** Go to what the assistant prepared in `target`: its panel, and the tab holding `id`. */
 export function aiOpen(target: AiTarget, id?: string) {
@@ -205,17 +180,6 @@ export function useAiPrepare(target: AiTarget, fn: (tag: AiTag, data: any) => vo
   }, [target, stable]);
 }
 
-/** Everything the assistant did this session, newest first. */
-export function useAiActivity(): AiEntry[] {
-  return useSyncExternalStore(
-    (l) => {
-      listeners.add(l);
-      return () => listeners.delete(l);
-    },
-    () => entries,
-  );
-}
-
 /** What the assistant reads of an item it prepared that a newer one replaced before the user acted. */
 export const REPLACED = { opened: false, error: 'a newer item you prepared replaced it before the user acted on it' };
 /** What it reads when the user put back what was there before it. */
@@ -232,7 +196,7 @@ export function reportAiResult(tag: AiTag, result: unknown, live = false) {
 }
 
 /** The most of a body sent to the assistant, as the server caps it too. */
-export const AI_BODY_MAX = 64 * 1024;
+const AI_BODY_MAX = 64 * 1024;
 
 /** `text` cut to what the assistant is sent, saying so when cut. */
 export function forAi(text: string): { text: string; cut: boolean } {

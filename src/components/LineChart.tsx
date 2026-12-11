@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import type { Point } from '../panels/metrics/metricsMath';
+import type { Point } from '../lib/types';
 import { zoneOf } from '../lib/feed';
 
 export interface Line {
@@ -20,7 +20,7 @@ export function fmtNumber(v: number): string {
 
 /** A time on the chart: the clock, and the day too when the chart spans more than 12 hours or
  *  crosses midnight (6h and 24h ranges), where the same clock time could be either day. */
-export function fmtClock(t: number, withDate: boolean): string {
+function fmtClock(t: number, withDate: boolean): string {
   const clock = new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   return withDate ? `${new Date(t).toLocaleDateString([], { month: 'short', day: 'numeric' })} ${clock}` : clock;
 }

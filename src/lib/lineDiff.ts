@@ -1,6 +1,6 @@
 // A line-by-line diff (Myers): the fewest lines removed and added to turn `a` into `b`.
 
-export interface DiffLine {
+interface DiffLine {
   op: ' ' | '-' | '+';
   text: string;
   /** its line number in a (for ' ' and '-') and in b (for ' ' and '+'), from 1 */

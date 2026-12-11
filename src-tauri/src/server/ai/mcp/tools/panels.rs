@@ -11,8 +11,9 @@ use serde_json::{json, Value};
 use crate::server::ai::{assistant, panel};
 
 use super::recipes::op_catalog;
-use crate::server::ai::mcp::answer::{counted, refused, result};
+use crate::server::ai::mcp::answer::{refused, result};
 use crate::server::ai::mcp::Conduit;
+use crate::server::text::counted;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct GuideArgs {

@@ -9,6 +9,7 @@ import { AiReadToggle, Empty, LongField, PanelHead, ReqTabs, SavedStart, Section
 import { EXAMPLES } from '../../lib/examples';
 import { CopyButton, OutcomeView, type Outcome } from '../../components/AttemptLog';
 import { downloadJson, downloadText } from '../../lib/share';
+import { plural } from '../../lib/text';
 import { formatJson } from '../../lib/json';
 import type { AttemptError, AttemptLog } from '../../lib/types';
 import { forAi, reportAiResult, useAiHeld, useAiPrepare, type AiTag } from '../../ai/assistant';
@@ -114,8 +115,6 @@ const QUERY_LIMIT_S = 60;
 const RUN_KEY = navigator.platform.includes('Mac') ? '⌘↵' : 'Ctrl↵';
 /** Ids for runs, so Cancel names the one to stop. */
 let runSeq = 0;
-
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 /** What a query came to, in one line: "20 rows", "First 500 of 1234 rows", "3 rows affected". */
 function resultText(r: DbRes): string {

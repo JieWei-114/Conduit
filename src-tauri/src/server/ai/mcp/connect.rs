@@ -8,15 +8,12 @@ use axum::{
 };
 use serde_json::{json, Value};
 
+use crate::server::ai::mask::MASK;
 use crate::server::ai::panel;
+use crate::server::text::shell_quote;
 
 use super::auth::{replace_token, token, token_file};
 use super::{slim_tool, Conduit};
-
-/// `s` as one single-quoted shell word.
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
 
 /// What the UI shows to connect a client: the endpoint, and (the development server only) a
 /// command that reads the token from its file, so the token is in neither this answer nor the
@@ -93,7 +90,7 @@ async fn claude_add() -> Json<Value> {
             String::from_utf8_lossy(&o.stdout),
             String::from_utf8_lossy(&o.stderr)
         );
-        text.replace(token.as_str(), "•••").trim().to_string()
+        text.replace(token.as_str(), MASK).trim().to_string()
     };
     // none there yet is fine
     let _ = run(remove).await;
@@ -230,8 +227,6 @@ async fn test_route() -> Json<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn claude_code_gets_conduit_for_every_project_replacing_an_older_entry() {
         let [remove, add] = super::claude_add_args("http://localhost:7788/mcp", "tok-1");
@@ -248,11 +243,5 @@ mod tests {
                 "Authorization: Bearer tok-1"
             ]
         );
-    }
-
-    #[test]
-    fn the_connect_command_quotes_the_token_path() {
-        assert_eq!(shell_quote("/a b/c"), "'/a b/c'");
-        assert_eq!(shell_quote("/it's"), "'/it'\\''s'");
     }
 }

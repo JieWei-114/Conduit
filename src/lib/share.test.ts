@@ -6,7 +6,6 @@ import {
   isSensitiveHeader,
   MASK,
   maskDeep,
-  maskHeaderLines,
   maskHeaders,
   maskHeaderValue,
   maskQuery,
@@ -97,10 +96,6 @@ describe('maskUrl', () => {
 });
 
 describe('header masking', () => {
-  it('blanks credential lines and keeps the rest', () => {
-    expect(maskHeaderLines('Authorization: Bearer abc\naccept: */*\nbad line')).toBe(`Authorization: ${MASK}\naccept: */*\nbad line`);
-  });
-
   it('keeps the auth scheme word so the shape stays readable', () => {
     expect(maskHeaderValue('Authorization', 'Bearer abc.def')).toBe(`Bearer ${MASK}`);
     expect(maskHeaderValue('Authorization', 'Basic dXNlcjpw')).toBe(`Basic ${MASK}`);

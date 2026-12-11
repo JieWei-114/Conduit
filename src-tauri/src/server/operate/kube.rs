@@ -276,7 +276,7 @@ fn revision_of(meta: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta
 
 /// Where a rollout is, as `kubectl rollout status` decides it: `progressing`, `complete`,
 /// `failed` (past its progress deadline) or `paused`, and why, in words.
-pub fn rollout_state(d: &Deployment) -> (&'static str, String) {
+fn rollout_state(d: &Deployment) -> (&'static str, String) {
     let spec = d.spec.clone().unwrap_or_default();
     let s = d.status.clone().unwrap_or_default();
     let want = spec.replicas.unwrap_or(1);
@@ -500,7 +500,7 @@ fn pod_view(
 }
 
 /// The whole rollout now: see [`snapshot_at`].
-pub fn snapshot(
+fn snapshot(
     d: &Deployment,
     rss: &[Arc<ReplicaSet>],
     pods: &[Arc<Pod>],
@@ -511,7 +511,7 @@ pub fn snapshot(
 
 /// The whole rollout at `now`: the Deployment and its state, its ReplicaSets (newest first),
 /// their pods, and the events about any of them (newest first).
-pub fn snapshot_at(
+fn snapshot_at(
     d: &Deployment,
     rss: &[Arc<ReplicaSet>],
     pods: &[Arc<Pod>],
@@ -676,7 +676,7 @@ pub fn snapshot_at(
 
 /// A pod state that will not get better by waiting: it crashes, cannot pull its image, cannot
 /// create its container, or ran out of memory.
-pub fn failing_state(state: &str) -> bool {
+fn failing_state(state: &str) -> bool {
     [
         "BackOff",
         "Err",

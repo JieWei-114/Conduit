@@ -593,7 +593,7 @@ fn kube_secret_data(
 
 /// `text` with every secret value in it masked: as parsed, line by line for one over several
 /// lines (a PEM in a YAML block), and as JSON or a .env writes it with escapes.
-pub fn masked_text(text: &str, entries: &[Entry]) -> String {
+fn masked_text(text: &str, entries: &[Entry]) -> String {
     let mut forms: Vec<String> = Vec::new();
     for e in entries.iter().filter(|e| e.secret) {
         let v = e.value.as_str();
@@ -617,7 +617,7 @@ pub fn masked_text(text: &str, entries: &[Entry]) -> String {
 /// private key's lines between its BEGIN and END are masked, and what looks like a credential in
 /// any other line (a URL's password, a long token) is masked where it stands. Never the text as
 /// it is: with "Show secrets" off the window shows this.
-pub fn masked_unparsed(text: &str) -> String {
+fn masked_unparsed(text: &str) -> String {
     let indent = |l: &str| l.len() - l.trim_start().len();
     let mut out = Vec::new();
     let mut in_key = false;
@@ -739,9 +739,7 @@ pub struct Read {
 
 /// Read and parse a source; the parsing runs off the server's threads, so a hard file cannot
 /// hold them.
-pub async fn read_source(
-    source: &Source,
-) -> Result<Read, (String, Option<(String, &'static str)>)> {
+async fn read_source(source: &Source) -> Result<Read, (String, Option<(String, &'static str)>)> {
     let (text, name) = text_of(source).await.map_err(|e| (e, None))?;
     let format = format_of(&source.format, &name, &text);
     let t = text.clone();

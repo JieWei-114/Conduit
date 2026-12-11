@@ -8,7 +8,8 @@ import { callConnect } from './connectCall';
 import { withoutSecretValues } from '../../components/VarList';
 import { useFlash } from '../../hooks/useFlash';
 import { Empty, LongField, PanelHead, ReqTabs, Section, SEND_KEY, persistLater } from '../../components/ui';
-import { EXAMPLES, useExample } from '../../lib/examples';
+import { EXAMPLES } from '../../lib/examples';
+import { useExample } from '../../hooks/useExample';
 import { aiBody, aiHeaders, aiSecrets, preparedVars, reportAiResult, secretRefs, useAiHeld, useAiPrepare, type AiTag, type PreparedVars } from '../../ai/assistant';
 import { AiNote } from '../../ai/AiNote';
 import { addFlags, tabScope, useFlagGuard, useFlagTabs } from '../../ai/AiFlags';
@@ -32,7 +33,7 @@ import type {
   RpcDef,
 } from '../../lib/types';
 import { joinUrl } from '../../lib/url';
-import { fmtBytes, isSensitiveHeader, maskDeep, maskHeaderValue, maskUrl, shellQuote } from '../../lib/share';
+import { fmtBytes, isSensitiveHeader, MASK, maskDeep, maskHeaderValue, maskUrl, shellQuote } from '../../lib/share';
 import { OPEN_GRPC_REQUEST } from '../../lib/nav';
 import { authLineOverridden, grpcurlOf, headersOf, portProblem, timeoutProblem } from './grpcForm';
 
@@ -2488,7 +2489,7 @@ function HeaderTable({
             {entries.map(([k, v]) => (
               <tr key={k}>
                 <td>{k}</td>
-                <td>{blankCredentials && isSensitiveHeader(k) ? '•••' : maskSecrets(v, mask)}</td>
+                <td>{blankCredentials && isSensitiveHeader(k) ? MASK : maskSecrets(v, mask)}</td>
               </tr>
             ))}
           </tbody>

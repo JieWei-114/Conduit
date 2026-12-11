@@ -3,12 +3,12 @@ import { useFlash } from '../../hooks/useFlash';
 import { CopyButton } from '../../components/AttemptLog';
 import { Empty, PanelHead, SavedStart, Section } from '../../components/ui';
 import { diffLines } from '../../lib/lineDiff';
+import { MASK } from '../../lib/share';
 import { columnNames } from './columnNames';
 import { RegisteredCommandPicker, SavedBar, loadJson, placeholders, useRegistered, useSavedSources } from '../../components/SavedSources';
 
 const LS_SOURCES = 'conduit.config.sources.v1';
 const LS_FORM = 'conduit.config.form.v1';
-const MASK = '•••';
 /** Rows the compare table draws at first, and adds each time the reader scrolls to its end. */
 const ROWS_STEP = 300;
 const FORMATS = ['auto', 'env', 'properties', 'yaml', 'json', 'toml'] as const;

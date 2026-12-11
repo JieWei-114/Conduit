@@ -9,7 +9,7 @@ import { rates, type History, type KeptSeries, type Labels } from './metricsMath
 const ROWS_STEP = 200;
 /** PromQL results charted at once; the rest are counted in a note. */
 const MAX_QUERIED = 20;
-export const RANGES: [string, number][] = [
+const RANGES: [string, number][] = [
   ['15m', 15],
   ['1h', 60],
   ['6h', 360],
@@ -43,7 +43,7 @@ export function labelText(l: Labels): string {
   return parts.length ? `{${parts.join(', ')}}` : '';
 }
 
-export const num = (s?: string) => (s == null || s.trim() === '' || !Number.isFinite(Number(s)) ? undefined : Number(s));
+const num = (s?: string) => (s == null || s.trim() === '' || !Number.isFinite(Number(s)) ? undefined : Number(s));
 export const valueOf = (v: number | string) => (typeof v === 'number' ? v : v === '+Inf' ? Infinity : v === '-Inf' ? -Infinity : Number(v));
 
 /** Whether a kept series is one of the buckets a quantile chart of `base` and `group` reads: its
@@ -53,7 +53,7 @@ export function isBucketOf(c: { base: string; group: Labels }, k: KeptSeries): b
 }
 
 /** Every line whose latest value is past a line to watch, with by how much; null when none is. */
-export function crossed(lines: Line[], above?: string, below?: string): string | null {
+function crossed(lines: Line[], above?: string, below?: string): string | null {
   const a = num(above);
   const b = num(below);
   const out: string[] = [];

@@ -234,7 +234,7 @@ pub fn ask(
 }
 
 /// The user's answer to a question: the options picked (by index) and any words.
-pub fn answer_question(id: &str, picked: &[usize], text: &str) -> Result<(), String> {
+fn answer_question(id: &str, picked: &[usize], text: &str) -> Result<(), String> {
     let it = get(id)?.ok_or("there is no such item")?;
     if it.kind != "question" {
         return Err("only a question is answered".into());
@@ -317,7 +317,7 @@ pub fn fields(panel: &str, fields: &[(String, String)], by: &Actor) -> Result<St
 }
 
 /// Done with something: fields filled, or an item the user drops.
-pub fn dismiss(id: &str) -> Result<(), String> {
+fn dismiss(id: &str) -> Result<(), String> {
     let _one = DECIDING.lock().unwrap_or_else(|e| e.into_inner());
     let it = get(id)?.ok_or("there is no such item")?;
     close(
@@ -655,7 +655,7 @@ pub fn approve(id: &str, edited: Option<Value>) -> Result<Value, String> {
     Ok(result)
 }
 
-pub fn reject(id: &str, why: &str) -> Result<(), String> {
+fn reject(id: &str, why: &str) -> Result<(), String> {
     let _one = DECIDING.lock().unwrap_or_else(|e| e.into_inner());
     close(id, "rejected", json!({ "why": why }))
 }
@@ -683,7 +683,7 @@ struct Batch {
 
 /// Many proposals decided at once, each on its own as if decided one by one: one that cannot be
 /// applied (handled already, gone) says why, and the others still go through.
-pub fn decide_many(ids: &[String], action: &str, why: &str) -> Result<Vec<Value>, String> {
+fn decide_many(ids: &[String], action: &str, why: &str) -> Result<Vec<Value>, String> {
     if ids.is_empty() || ids.len() > 500 {
         return Err("choose 1 to 500 items".into());
     }

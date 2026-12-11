@@ -22,6 +22,7 @@ use rdkafka::producer::{FutureProducer, FutureRecord};
 
 use super::broker_payload::{bytes_view, ProtoAsk, ProtoDecoder};
 use crate::server::attempt::{chain, describe, failure, Attempt, Reply};
+use crate::server::text::counted;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1396,7 +1397,7 @@ async fn consume(
                     }
                     format!(" \u{b7} topic not available yet ({why}); its records show once it is created")
                 }
-                TopicState::Ready(parts) => format!(" \u{b7} {}", plural(parts.len(), "partition")),
+                TopicState::Ready(parts) => format!(" \u{b7} {}", counted(parts.len(), "partition")),
                 TopicState::Refused(_) => String::new(),
             };
             if let Err(e) = c.subscribe(&[&topic]) {
@@ -1428,7 +1429,7 @@ async fn consume(
                     match planned {
                         Ok(moved) => {
                             assigned = match start { Start::Offset(p, _) => vec![p], _ => parts.clone() };
-                            let n = plural(parts.len(), "partition");
+                            let n = counted(parts.len(), "partition");
                             let moved = moved.map(|m| format!(" ({m})")).unwrap_or_default();
                             format!(" \u{b7} {n} \u{b7} {}{moved}", start.describe())
                         }
@@ -1489,7 +1490,7 @@ async fn consume(
                     }
                     match consumer.incremental_assign(&tpl) {
                         Ok(()) => {
-                            let what = if waiting { "the topic was created".to_string() } else { format!("{} added", plural(new.len(), "partition")) };
+                            let what = if waiting { "the topic was created".to_string() } else { format!("{} added", counted(new.len(), "partition")) };
                             let notice = json!({ "at": chrono::Utc::now().to_rfc3339(), "notice": format!("{what}: reading from its start") });
                             yield Ok(Event::default().event("notice").data(notice.to_string()));
                             assigned.extend(new);
@@ -1509,10 +1510,6 @@ async fn consume(
         }
     };
     Sse::new(stream).keep_alive(crate::server::keep_alive())
-}
-
-fn plural(n: usize, word: &str) -> String {
-    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
 #[cfg(test)]

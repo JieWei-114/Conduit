@@ -228,7 +228,7 @@ fn exec(s: &Step, vars: &Vars, input: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct RenderReq {
+struct RenderReq {
     #[serde(default)]
     pub vars: HashMap<String, String>,
     #[serde(default)]
@@ -240,7 +240,7 @@ pub struct RenderReq {
 /// Run `recipes`, then render every template. The first failure — a recipe or a template —
 /// is the error, naming what failed. `computed` holds each named recipe's output as text, so
 /// the caller can mask the secret ones wherever it shows what was sent.
-pub fn render_all(req: &RenderReq, stop: &AtomicBool) -> Result<Rendered, String> {
+fn render_all(req: &RenderReq, stop: &AtomicBool) -> Result<Rendered, String> {
     let (vars, results) = run_recipes_until(&req.vars, &req.recipes, stop);
     if let Some(failed) = results.iter().find(|r| !r.ok) {
         let what = if failed.name.is_empty() {
@@ -275,7 +275,7 @@ pub fn render_all(req: &RenderReq, stop: &AtomicBool) -> Result<Rendered, String
 
 /// What `render_all` produces.
 #[derive(Debug)]
-pub struct Rendered {
+struct Rendered {
     /// The templates, filled in, by their keys.
     pub rendered: HashMap<String, String>,
     /// Each named recipe's output as text.

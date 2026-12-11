@@ -1,8 +1,7 @@
 /** The gRPC panel's pure pieces: the metadata a form sends, the checks on what is typed, and the
  *  grpcurl command for a direct call. Kept apart from the panel so they are tested on their own. */
 import { authHeader, type AuthState } from '../../components/AuthBox';
-import { parseJson, stringifyJson } from '../../lib/json';
-import { maskDeep, maskHeaderValue, maskProtoText, shellQuote } from '../../lib/share';
+import { maskDeep, maskHeaderValue, maskJsonBody, maskProtoText, shellQuote } from '../../lib/share';
 
 /**
  * Request metadata: the extra `name: value` lines, names lowercased as gRPC sends them, then the
@@ -38,17 +37,8 @@ export function portProblem(host: string, port: string): string {
 }
 
 /** A request body with credential-named fields blanked: JSON by its keys, protobuf text by its names. */
-export function maskedBody(body: string): string {
-  if (body.trim().startsWith('{')) {
-    try {
-      const parsed = parseJson(body);
-      const masked = maskDeep(parsed, [], true);
-      return stringifyJson(masked) === stringifyJson(parsed) ? body : stringifyJson(masked, 2);
-    } catch {
-      return body;
-    }
-  }
-  return maskProtoText(body);
+function maskedBody(body: string): string {
+  return body.trim().startsWith('{') ? maskJsonBody(body) : maskProtoText(body);
 }
 
 /**

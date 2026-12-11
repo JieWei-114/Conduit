@@ -95,7 +95,7 @@ pub fn end(id: &str) -> Result<bool, String> {
 
 /// How long a session waits, with no call, for its assistant to come back (after Conduit
 /// restarted, or a connection idle as long as rmcp keeps one).
-pub const RESUMABLE: std::time::Duration = std::time::Duration::from_secs(8 * 3600);
+const RESUMABLE: std::time::Duration = std::time::Duration::from_secs(8 * 3600);
 
 /// Conduit is quitting: its sessions stay open, for their assistants to carry on with once it is
 /// back (a connection going as Conduit quits does not end its session).
@@ -518,7 +518,7 @@ pub fn delete(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn delete_call(id: i64) -> Result<(), String> {
+fn delete_call(id: i64) -> Result<(), String> {
     db::with(|c| c.execute("DELETE FROM calls WHERE id = ?1", [id]))?;
     changed("activity");
     Ok(())

@@ -12,6 +12,7 @@ pub mod settings;
 pub mod static_files;
 pub mod store;
 pub mod stream_ticket;
+pub mod text;
 
 use std::future::IntoFuture;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -61,7 +62,7 @@ pub fn receiver_port() -> Result<u16, String> {
 /// The webhook receiver: the capture routes and nothing else, on a port of its own. It is the one
 /// part of Conduit meant for callers elsewhere (through a tunnel pointed at this port), so it
 /// takes any request; everything else, on the main port, answers only this machine.
-pub fn receiver_app() -> Router {
+fn receiver_app() -> Router {
     Router::new().nest("/api/webhook", protocols::webhook::receiver_routes())
 }
 

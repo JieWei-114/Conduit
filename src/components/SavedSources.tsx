@@ -48,7 +48,7 @@ export function useRegistered(streams = false): Registered[] {
   }, [raw, streams]);
 }
 
-export type Saved<F> = F & { name: string; aiRead?: boolean };
+type Saved<F> = F & { name: string; aiRead?: boolean };
 
 /** A list of saved sources kept under `key`: which one is open, and saving, deleting and marking
  *  one "AI can read". `loose` names the fields a source can change without counting as another

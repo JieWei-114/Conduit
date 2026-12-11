@@ -5,9 +5,11 @@ import { SaveAs } from '../../components/SaveAs';
 import { useArmedConfirm } from '../../hooks/useArmedConfirm';
 import type { RedisKeyView, RedisType } from '../../lib/types';
 import { AiReadToggle, ConnPill, Empty, FeedRow, LongField, PanelHead, SavedStart, Section, tryJson, useStableCallback } from '../../components/ui';
-import { EXAMPLES, useExample } from '../../lib/examples';
+import { EXAMPLES } from '../../lib/examples';
+import { useExample } from '../../hooks/useExample';
 import { CopyButton, OutcomeView, type Outcome } from '../../components/AttemptLog';
 import { downloadJson, fmtBytes } from '../../lib/share';
+import { plural } from '../../lib/text';
 import { PUT_BACK, REPLACED, reportAiResult, useAiHeld, useAiPrepare, type AiTag } from '../../ai/assistant';
 import { AiNote } from '../../ai/AiNote';
 import { rowKeyDown, rowTabIndex } from '../../lib/rowNav';
@@ -32,9 +34,6 @@ const succeeded = (r: any, text: string): Outcome => ({ ok: true, text, ms: r?.d
 
 /** An operation still running, said as `text` ("Scanning…"). */
 const running = (text: string): Outcome => ({ ok: true, busy: true, text });
-
-/** `n` and the noun, plural when it is not 1: "1 key", "3 keys". */
-const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /** The modifier key's name for keyboard hints. */
 const MOD_KEY = navigator.platform.includes('Mac') ? '⌘↵' : 'Ctrl↵';

@@ -5,7 +5,7 @@ import { useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { CopyButton } from '../../components/AttemptLog';
 import { SecretField } from '../../components/SecretField';
 import { looksProd } from '../../components/KubeTarget';
-import { isSensitiveHeader } from '../../lib/share';
+import { isSensitiveHeader, MASK } from '../../lib/share';
 import { AiReadToggle, Empty, PanelHead, Section } from '../../components/ui';
 import rules from './command-rules.json';
 import { stripAnsi, writesThings } from './commandRules';
@@ -329,7 +329,7 @@ export default function CommandsPanel() {
   // the command as it will run, values in place (secret-looking ones hidden): what Run asks about
   const preview = form.command.replace(/\{\{[ \t]*([A-Za-z0-9_.-]+)[ \t]*\}\}/g, (_, p: string) => {
     const v = values[p] ?? '';
-    return v ? (isSensitiveHeader(p) ? '•••' : v) : `{{${p}}}`;
+    return v ? (isSensitiveHeader(p) ? MASK : v) : `{{${p}}}`;
   });
   const prod = looksProd(preview) || looksProd(form.cwd);
   const checkFolder = async () => {

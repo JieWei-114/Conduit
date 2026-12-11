@@ -18,7 +18,7 @@ use super::db::{self, new_id, now};
 use super::tasks::{fts_query, topic_id};
 use super::{changed, Actor};
 
-pub const KINDS: [&str; 4] = ["knowledge", "lesson", "question", "note"];
+const KINDS: [&str; 4] = ["knowledge", "lesson", "question", "note"];
 const MAX_TITLE: usize = 300;
 const MAX_TEXT: usize = 20_000;
 const MAX_NOTES: i64 = 20_000;
@@ -496,7 +496,7 @@ impl Outcome {
 
 /// Whether what the assistant learns (knowledge, a lesson) is written at once rather than
 /// proposed: the user's to allow (Rules).
-pub fn assistant_writes_directly() -> bool {
+fn assistant_writes_directly() -> bool {
     db::with(|c| super::tasks::setting_bool(c, "notes.aiDirect", false)).unwrap_or(false)
 }
 

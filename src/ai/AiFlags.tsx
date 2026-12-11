@@ -5,7 +5,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 
-export interface Flag {
+interface Flag {
   /** the panel, as its tab reads ("HTTP", "Metrics") */
   panel: string;
   field: string;
@@ -65,7 +65,7 @@ export function addFlags(panel: string, asked: { field: string; note: string }[]
   set([...kept.filter((f) => !fields.some((n) => same(f, { panel, field: n.field, scope }))), ...fields.map((n) => ({ panel, field: n.field, note: n.note, scope }))]);
 }
 
-export function removeFlag(flag: Flag) {
+function removeFlag(flag: Flag) {
   load();
   set(flags.filter((f) => !same(f, flag)));
 }
@@ -211,7 +211,7 @@ interface Hit {
 }
 
 /** The control `field` names inside `root`. */
-export function findField(root: HTMLElement, field: string): Hit | null {
+function findField(root: HTMLElement, field: string): Hit | null {
   const want = norm(field);
   for (const label of root.querySelectorAll<HTMLLabelElement>('label')) {
     if (norm(labelText(label)) !== want) continue;
@@ -246,7 +246,7 @@ export function findField(root: HTMLElement, field: string): Hit | null {
 
 /** What `root` has to fill in, by the names `findField` reads: labels, else names given to the
  *  control itself, and the names of the rows of its lists. */
-export function fieldsOf(root: HTMLElement): string[] {
+function fieldsOf(root: HTMLElement): string[] {
   const out = new Set<string>();
   for (const l of root.querySelectorAll<HTMLLabelElement>('label')) {
     const t = labelText(l);

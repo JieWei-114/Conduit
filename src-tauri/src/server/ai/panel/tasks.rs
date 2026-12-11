@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use super::db::{self, new_id, now};
 use super::{changed, inbox, Actor};
 
-pub const STATUSES: &[&str] = &["open", "in_progress", "blocked", "done", "wont_do"];
+const STATUSES: &[&str] = &["open", "in_progress", "blocked", "done", "wont_do"];
 const MAX_TITLE: usize = 300;
 const MAX_DETAILS: usize = 20_000;
 const MAX_TEXT: usize = 2_000;
@@ -1164,7 +1164,7 @@ pub fn delete(id: &str, subtasks: bool) -> Result<(), String> {
 }
 
 /// Delete one history entry, or (`entry` None) all of a task's history.
-pub fn delete_history(task: &str, entry: Option<i64>) -> Result<usize, String> {
+fn delete_history(task: &str, entry: Option<i64>) -> Result<usize, String> {
     let task = &db::canon("tasks", 'T', task)?;
     let n = db::with(|c| match entry {
         Some(e) => c.execute(
@@ -1318,13 +1318,13 @@ pub fn trim_closed(days: i64) -> Result<usize, String> {
 }
 
 /// What a name taken by another topic answers a rename with: the window then offers to merge.
-pub const TOPIC_TAKEN: &str = "there is a topic named";
+const TOPIC_TAKEN: &str = "there is a topic named";
 
 /// Rename topic `old` to `new`. `new` naming another topic: refused, unless `merge`, when `old`'s
 /// tasks, memory, notes, instructions and agents' links go to it, its summaries too when
 /// `keep_summaries` (else they go: they told of `old`, and the newest would read as the merged
 /// topic's), and `old` goes.
-pub fn rename_topic(old: &str, new: &str, merge: bool, keep_summaries: bool) -> Result<(), String> {
+fn rename_topic(old: &str, new: &str, merge: bool, keep_summaries: bool) -> Result<(), String> {
     let new = new.trim();
     if new.is_empty() || new.chars().count() > 80 {
         return Err("a topic's name is 1 to 80 characters".into());
@@ -1474,7 +1474,7 @@ pub(crate) fn rename_in_agents(
 
 /// Delete a topic with what is its own (its memory, instructions and summaries); its tasks stay,
 /// with no topic, and agents no longer list it (so a new topic of that name is not taken for it).
-pub fn delete_topic(name: &str) -> Result<(), String> {
+fn delete_topic(name: &str) -> Result<(), String> {
     db::with(|c| {
         let tx = c.transaction()?;
         let id: Option<String> = tx
@@ -1737,7 +1737,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// Each test on its own store. The store is process-wide, so the tests that use it hold this.
-    pub(crate) static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A test's own store, held for the test: its files go when the test is done, before the
     /// next test may take the store (fields drop in order).

@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 /// The schema id of bytes framed for the Confluent Schema Registry: a zero byte, then the id as a
 /// 4-byte big-endian number, then the Avro, Protobuf or JSON Schema data.
-pub fn schema_id(b: &[u8]) -> Option<u32> {
+fn schema_id(b: &[u8]) -> Option<u32> {
     (b.len() >= 5 && b[0] == 0).then(|| u32::from_be_bytes([b[1], b[2], b[3], b[4]]))
 }
 

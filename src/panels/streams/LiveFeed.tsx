@@ -2,7 +2,8 @@ import type { ReactNode } from 'react';
 import { ConnPill, Empty, FeedRow } from '../../components/ui';
 import { OutcomeView } from '../../components/AttemptLog';
 import { downloadJson } from '../../lib/share';
-import { filterFeed, isFeedNotice, isFeedRecord, isFeedWarning, plural, streamText, type FeedNotice, type FeedWarning, type StreamState } from '../../lib/feed';
+import { filterFeed, isFeedNotice, isFeedRecord, isFeedWarning, streamText, type FeedNotice, type FeedWarning, type StreamState } from '../../lib/feed';
+import { plural } from '../../lib/text';
 
 /** A tab's Connect / Disconnect, and Cancel while it connects. */
 export function ConnectButton({ state, consuming, connectBlock, onToggle }: { state?: StreamState; consuming: boolean; connectBlock: string; onToggle: () => void }) {

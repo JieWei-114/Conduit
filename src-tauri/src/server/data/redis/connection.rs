@@ -425,7 +425,7 @@ pub(crate) fn shown(bytes: Vec<u8>, binary: &mut bool) -> String {
 }
 
 /// `bytes` escaped for display: printable ASCII as it is, `\\` for a backslash, `\xNN` otherwise.
-pub(crate) fn escape_bytes(bytes: &[u8]) -> String {
+fn escape_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         match b {

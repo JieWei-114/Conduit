@@ -4,6 +4,7 @@ import { AiNote } from '../../ai/AiNote';
 import { Empty, LongField, PanelHead } from '../../components/ui';
 import { OutcomeView, type Outcome } from '../../components/AttemptLog';
 import { downloadJson } from '../../lib/share';
+import { plural } from '../../lib/text';
 import { splitTarget } from './hostInput';
 import { SavedBar, loadJson, useSavedSources } from '../../components/SavedSources';
 import { useFlash } from '../../hooks/useFlash';
@@ -56,8 +57,6 @@ function healthOf(r: any): 'healthy' | 'redirect' | 'unhealthy' | 'error' {
   const v = r.verdict ?? (r.status >= 300 && r.status < 400 ? 'redirect' : r.status < 300 ? 'healthy' : 'unhealthy');
   return v;
 }
-
-const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
 
 /** How long `seconds` is in words, rounded down: "3 days", "1 day", "5 hours", "less than an hour". */
 function howLong(seconds: number): string {

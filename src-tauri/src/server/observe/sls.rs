@@ -11,7 +11,7 @@ pub const POLL: Duration = Duration::from_secs(30);
 /// A wait asks more often: it is waiting for one line.
 pub const WAIT_POLL: Duration = Duration::from_secs(15);
 /// The most lines one query gives (the API's own limit).
-pub const LINES_MAX: u32 = 100;
+const LINES_MAX: u32 = 100;
 /// The most lines one look gathers, page by page: what a source may ask to start with, and what
 /// a followed query takes from one look before it says lines were skipped.
 pub const PAGED_MAX: u32 = 1000;
@@ -92,7 +92,7 @@ impl Query {
 }
 
 /// The longest window one query may look at.
-pub const SPAN_MAX_SECS: i64 = 7 * 24 * 3600;
+const SPAN_MAX_SECS: i64 = 7 * 24 * 3600;
 
 /// A time as the assistant gives it: seconds since the epoch, an RFC 3339 time
 /// (`2026-12-09T03:00:00Z`, or with an offset), or how long ago (`15m`, `2h`, `1d`; `now`).
@@ -364,7 +364,7 @@ fn quoted(text: &str) -> String {
 /// One SLS log as a line: its time (UTC, so lines from other sources sort with it), its level,
 /// the container and pod it came from, and its message; a log with no message field shows its
 /// fields.
-pub fn line_of(row: &Value) -> Line {
+fn line_of(row: &Value) -> Line {
     let num = |k: &str| match &row[k] {
         Value::String(s) => s.parse().unwrap_or(0),
         Value::Number(n) => n.as_i64().unwrap_or(0),

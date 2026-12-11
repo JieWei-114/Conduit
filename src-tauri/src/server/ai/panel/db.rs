@@ -431,7 +431,7 @@ const MIGRATIONS: &[&str] = &[
 ];
 
 /// The open store, and the file it is.
-pub struct Db {
+struct Db {
     pub conn: Connection,
     pub path: PathBuf,
 }
@@ -452,7 +452,7 @@ fn store_path() -> PathBuf {
 }
 
 /// Open (creating, owner-only, and bringing up to the current schema) the store at `path`.
-pub fn open_at(path: &Path) -> Result<Db, String> {
+fn open_at(path: &Path) -> Result<Db, String> {
     let conn = Connection::open(path)
         .map_err(|e| format!("{} could not be opened ({e})", path.display()))?;
     // WAL: readers do not wait for a writer; another process on the same file waits its turn
@@ -503,7 +503,7 @@ fn migrate(conn: &Connection) -> Result<(), String> {
 /// Run `f` on the store, opening it in the data folder on first use (or again when the data
 /// folder moved). Errors come back as text for the panel and the assistant.
 /// How many daily copies of the store are kept.
-pub const BACKUPS_KEPT: usize = 7;
+const BACKUPS_KEPT: usize = 7;
 
 /// A copy of the store a day, in `backups/` beside it (owner-only): tasks, notes, rules and all
 /// are the user's long memory, and one disk error should not take them. The newest

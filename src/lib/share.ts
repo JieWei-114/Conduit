@@ -1,4 +1,4 @@
-import { BigNumber } from './json';
+import { BigNumber, parseJson, stringifyJson } from './json';
 import { maskSecrets } from './vars';
 
 export const MASK = '•••';
@@ -88,17 +88,6 @@ export function maskUrl(url: string): string {
   return out;
 }
 
-/** `name: value` lines with credential values blanked. */
-export function maskHeaderLines(text: string): string {
-  return text
-    .split('\n')
-    .map((line) => {
-      const i = line.indexOf(':');
-      return i > 0 && isSensitiveHeader(line.slice(0, i).trim()) ? `${line.slice(0, i)}: ${MASK}` : line;
-    })
-    .join('\n');
-}
-
 /**
  * Protobuf text (`name: "value"`, as a gRPC answer decoded from a .proto reads) with the values of
  * credential-named fields blanked, at any depth.
@@ -120,6 +109,20 @@ export function maskHeaders(h: Record<string, string>): Record<string, string> {
 }
 
 /** Masks inside the data, never its JSON text, so a secret like `true` cannot break the JSON. */
+/** A JSON body (object or array) with its credential fields blanked, for a copy that should not
+ *  carry them; unchanged when it is not JSON or has nothing to blank (its own layout kept). */
+export function maskJsonBody(body: string): string {
+  const t = body.trim();
+  if (!(t.startsWith('{') || t.startsWith('['))) return body;
+  try {
+    const parsed = parseJson(t);
+    const masked = maskDeep(parsed, [], true);
+    return stringifyJson(masked) === stringifyJson(parsed) ? body : stringifyJson(masked, 2);
+  } catch {
+    return body;
+  }
+}
+
 export function maskDeep(value: unknown, secrets: string[], blankKeys = false): unknown {
   if (typeof value === 'string') return maskSecrets(value, secrets);
   if (value instanceof BigNumber) return value;

@@ -1,6 +1,3 @@
-import { useEffect } from 'react';
-import { useStableCallback } from '../components/ui';
-
 export type ExampleTarget = 'http' | 'grpc' | 'redis' | 'utils';
 
 export const EXAMPLES = {
@@ -12,19 +9,3 @@ export const EXAMPLES = {
   sse: { url: 'https://stream.wikimedia.org/v2/stream/recentchange' },
   utils: { template: 'hmac' },
 };
-
-const handlers = new Map<ExampleTarget, (data: unknown) => void>();
-
-export function runExample(target: ExampleTarget, data: unknown = EXAMPLES[target]) {
-  handlers.get(target)?.(data);
-}
-
-export function useExample<T>(target: ExampleTarget, fn: (data: T) => void) {
-  const stable = useStableCallback(fn as (d: unknown) => void);
-  useEffect(() => {
-    handlers.set(target, stable);
-    return () => {
-      if (handlers.get(target) === stable) handlers.delete(target);
-    };
-  }, [target, stable]);
-}

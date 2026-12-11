@@ -204,7 +204,7 @@ pub fn private_key(pem: &str) -> Result<RsaPrivateKey, String> {
 
 /// A public key from PEM (`BEGIN PUBLIC KEY` or `BEGIN RSA PUBLIC KEY`), or the public half of
 /// a private key.
-pub fn public_key(pem: &str) -> Result<RsaPublicKey, String> {
+fn public_key(pem: &str) -> Result<RsaPublicKey, String> {
     let pem = pem.trim();
     RsaPublicKey::from_public_key_pem(pem)
         .or_else(|_| RsaPublicKey::from_pkcs1_pem(pem))

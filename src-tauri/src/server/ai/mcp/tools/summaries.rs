@@ -9,8 +9,9 @@ use serde_json::{json, Value};
 
 use crate::server::ai::{assistant, mask, panel};
 
-use crate::server::ai::mcp::answer::{counted, result};
+use crate::server::ai::mcp::answer::result;
 use crate::server::ai::mcp::Conduit;
+use crate::server::text::counted;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SummaryReadArgs {

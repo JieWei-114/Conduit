@@ -2,7 +2,7 @@ import { opensslFor, randomText, type RandomFormat } from './random';
 import { useState } from 'react';
 import { Empty, LongField, PanelHead } from '../../components/ui';
 import { CopyButton } from '../../components/AttemptLog';
-import { useExample } from '../../lib/examples';
+import { useExample } from '../../hooks/useExample';
 import RecipeEditor from './RecipeEditor';
 import { useAiPrepare, type AiTag } from '../../ai/assistant';
 import { addFlags } from '../../ai/AiFlags';

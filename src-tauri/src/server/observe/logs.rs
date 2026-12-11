@@ -48,7 +48,7 @@ const PODS_EVERY: Duration = Duration::from_secs(5);
 
 /// One line a source printed: when it arrived (ms since the epoch) and its text.
 #[derive(Clone, Debug)]
-pub struct LogLine {
+struct LogLine {
     pub at: i64,
     pub text: String,
 }

@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::broker_payload::{bytes_view, ProtoAsk, ProtoDecoder};
+use crate::server::ai::mask::MASK;
 use crate::server::attempt::{chain, describe, failure, redact_url, Attempt, Reply};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -109,7 +110,7 @@ fn snip(text: &str, max: usize) -> String {
 fn logged_headers(bearer: Option<&str>) -> HashMap<String, String> {
     let mut h = HashMap::new();
     if bearer.is_some_and(|t| !t.is_empty()) {
-        h.insert("authorization".to_string(), "Bearer •••".to_string());
+        h.insert("authorization".to_string(), format!("Bearer {MASK}"));
     }
     h
 }

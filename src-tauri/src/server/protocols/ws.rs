@@ -27,7 +27,7 @@ use crate::server::attempt::{self, Attempt, Reply};
 
 /// How long the upstream handshake (DNS, TCP, TLS, HTTP upgrade) may take, unless the caller
 /// asks for another time within [`TIMEOUT_RANGE_MS`].
-pub(super) const HANDSHAKE_TIMEOUT_MS: u64 = 20_000;
+const HANDSHAKE_TIMEOUT_MS: u64 = 20_000;
 const TIMEOUT_RANGE_MS: std::ops::RangeInclusive<u64> = 1_000..=300_000;
 /// The keepalive ping interval a caller may ask for, in seconds.
 const PING_RANGE_S: std::ops::RangeInclusive<u64> = 1..=3_600;

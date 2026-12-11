@@ -12,8 +12,9 @@ use std::collections::BTreeMap;
 use crate::server::ai::assistant;
 
 use super::requests::{vars_problem, VarArg, VarsArgs};
-use crate::server::ai::mcp::answer::{counted, refused, result};
+use crate::server::ai::mcp::answer::{refused, result};
 use crate::server::ai::mcp::Conduit;
+use crate::server::text::counted;
 
 #[derive(Debug, Deserialize, serde::Serialize, schemars::JsonSchema)]
 struct StepArg {

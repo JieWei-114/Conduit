@@ -34,7 +34,7 @@ function keep(key: string, v: unknown) {
 const flush = () => void (window as unknown as { __conduitFlush?: () => Promise<void> }).__conduitFlush?.();
 
 /** How long ago, short: "40s", "5m", "3h", "2d". */
-export function ago(iso?: string | null, now = Date.now()): string {
+function ago(iso?: string | null, now = Date.now()): string {
   if (!iso) return '';
   const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000));
   if (!Number.isFinite(s)) return '';
@@ -45,7 +45,7 @@ export function ago(iso?: string | null, now = Date.now()): string {
 }
 
 /** How long something took, short: "45s", "3m 20s", "1h 5m". */
-export function took(from?: string | null, to?: string | null): string {
+function took(from?: string | null, to?: string | null): string {
   if (!from) return '';
   const ms = (to ? Date.parse(to) : Date.now()) - Date.parse(from);
   if (!Number.isFinite(ms) || ms < 0) return '';
@@ -350,7 +350,7 @@ const openPage = (url: string) => void post('/api/open', { url });
 
 /** An error for the assistant: the provider's or cluster's text, without the values that are
  *  the user's own (the kubeconfig path, a token). The server masks what looks like a secret too. */
-const forAssistant = (text: string, own: string[]) => own.filter((x) => x && x.length >= 4).reduce((t, x) => t.split(x).join('•••'), text);
+const forAssistant = (text: string, own: string[]) => own.filter((x) => x && x.length >= 4).reduce((t, x) => t.split(x).join(MASK), text);
 
 async function runConfirmed() {
   const c = kube.get().confirm;

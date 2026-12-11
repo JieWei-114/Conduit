@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use crate::server::ai::mask::MASK;
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct Attempt {
@@ -587,7 +589,7 @@ fn redact_keywords(raw: &str) -> String {
             key
         };
         out.push_str(if is_secret_name(key) {
-            "•••"
+            MASK
         } else {
             &after[..end]
         });
@@ -604,14 +606,14 @@ pub fn redact_url(raw: &str) -> String {
         return redact_keywords(raw);
     };
     if url.password().is_some() {
-        let _ = url.set_password(Some("•••"));
+        let _ = url.set_password(Some(MASK));
     }
     if url.query().is_some() {
         let pairs: Vec<(String, String)> = url
             .query_pairs()
             .map(|(k, v)| {
                 let v = if is_secret_name(&k) {
-                    "•••".to_string()
+                    MASK.to_string()
                 } else {
                     v.into_owned()
                 };

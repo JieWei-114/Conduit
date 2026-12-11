@@ -189,7 +189,7 @@ pub fn instructions() -> Result<Vec<Value>, String> {
 }
 
 #[derive(Deserialize)]
-pub struct InstructionSet {
+struct InstructionSet {
     pub scope: String,
     /// The topic's or agent's name.
     #[serde(default)]
@@ -198,7 +198,7 @@ pub struct InstructionSet {
     pub body: String,
 }
 
-pub fn set_instructions(i: &InstructionSet) -> Result<(), String> {
+fn set_instructions(i: &InstructionSet) -> Result<(), String> {
     if i.body.chars().count() > 20_000 {
         return Err("instructions are at most 20 000 characters".into());
     }
@@ -282,7 +282,7 @@ fn hash(token: &str) -> String {
 }
 
 /// A new token: shown once to the user; only its hash is kept.
-pub fn make_token(name: &str, agent: Option<&str>) -> Result<Value, String> {
+fn make_token(name: &str, agent: Option<&str>) -> Result<Value, String> {
     let made = db::with(|c| make_token_in(c, name, agent))??;
     changed("rules");
     Ok(made)
@@ -346,7 +346,7 @@ pub fn tokens() -> Result<Vec<Value>, String> {
     })
 }
 
-pub fn revoke_token(id: &str) -> Result<(), String> {
+fn revoke_token(id: &str) -> Result<(), String> {
     let n = db::with(|c| {
         c.execute(
             "UPDATE tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",

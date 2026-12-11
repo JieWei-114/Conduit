@@ -1,7 +1,7 @@
 // The Utils panel's JWT tool: a token read apart in this window, never sent anywhere. The
 // signature is not checked here (that needs the key: a recipe's JWT verify step does it).
 
-export interface Jwt {
+interface Jwt {
   header: Record<string, unknown>;
   payload: Record<string, unknown>;
   /** the signature part as written; empty for an unsigned (`alg: none`) token */
@@ -48,7 +48,7 @@ export function readJwt(input: string): Jwt {
 /** The registered claims that are times, in seconds since the epoch. */
 export const TIME_CLAIMS = ['exp', 'iat', 'nbf', 'auth_time'] as const;
 
-export type JwtState =
+type JwtState =
   | { kind: 'valid'; until?: number }
   | { kind: 'expired'; at: number }
   | { kind: 'not-yet'; from: number };

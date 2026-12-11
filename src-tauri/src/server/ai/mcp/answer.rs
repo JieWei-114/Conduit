@@ -73,11 +73,6 @@ pub(super) fn mask_answer(text: &str, notes: bool) -> String {
     }
 }
 
-/// `n` and the word, one or many: "1 step", "3 steps".
-pub(super) fn counted(n: usize, one: &str) -> String {
-    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
-}
-
 /// An error about a saved Metrics or Config source as the assistant reads it: the source's URL
 /// (with the path and query after it) and its file path named by the source's name instead, as
 /// `connections` keeps them from it; the user's window shows them as they are.

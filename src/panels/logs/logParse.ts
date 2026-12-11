@@ -75,7 +75,7 @@ const DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:[.,](\
 
 /** How to read a time that names no zone: as this machine's local time (`local`), or at a fixed
  *  offset from UTC in minutes (0 for UTC, 480 for UTC+8), as the source writes it. */
-export type Zone = 'local' | number;
+type Zone = 'local' | number;
 
 function dateTime(s: string, zoneless: Zone = 'local'): number | null {
   const m = DATE_TIME.exec(s);
