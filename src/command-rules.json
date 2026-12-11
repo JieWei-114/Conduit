@@ -1,0 +1,48 @@
+{
+  "about": "When a registered command can run a {{parameter}}'s value as code or as a command. Read by the Commands panel (a warning) and by the server (commands::evaluates: the assistant may not run such a command). Each rule is a regular expression matched, ignoring case, against the command with its quotes and backslashes removed. Best effort: a tool can read any argument as code; this names the common ways.",
+  "rules": [
+    "(?:^|[;&|(\\n\\x60{!]|\\$\\(|\\b(?:then|do|else|elif|if|while|until|exec|command|sudo|doas|env|time|nice|nohup|timeout|stdbuf|setsid|caffeinate)\\b)(?:\\s+-[-\\w]*(?:\\s+[^\\s{-]\\S*)?|\\s*\\w+=\\S*|\\s+\\d+\\w*)*\\s*(?:\\{\\{|(?:eval|let|declare|typeset|local|readonly|source|ssh|scp|sftp|watch|xargs|parallel|exec)\\b|\\.\\s)",
+    "\\[\\[|\\(\\(|\\$\\[|\\$\\{[^}]*\\{\\{",
+    "\\b(?:sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|nu|pwsh|powershell)\\b[^;&|\\n]*?\\s(?:-\\w*c\\w*|--?command)\\b",
+    "\\b(?:python[\\d.]*|node(?:js)?|deno|bun|perl|ruby|php|lua(?:jit)?|rscript|osascript|npx|tclsh|expect|gdb|lldb)\\b[^;&|\\n]*\\s(?:-[a-z]*[cer]\\b|-p\\b|--eval\\b|--print\\b|-command\\b|eval\\b)",
+    "\\bgit\\b[^;&|\\n]*(?:\\s-c\\s*\\S*\\{\\{|--(?:upload-pack|receive-pack|exec|config-env)\\S*\\s*\\{\\{)",
+    "\\btar\\b[^;&|\\n]*(?:\\s-I\\s*|--(?:use-compress-program|to-command|checkpoint-action|info-script|new-volume-script)[= ]\\s*)\\{\\{",
+    "\\brsync\\b[^;&|\\n]*(?:\\s-e\\s*|--(?:rsh|rsync-path)[= ]\\s*)\\{\\{",
+    "\\bzip\\b[^;&|\\n]*(?:-TT|--unzip-command)[= ]?\\s*\\{\\{",
+    "\\bfind\\b[^;&|\\n]*\\s-(?:exec|execdir|ok|okdir)\\s+\\{\\{",
+    "--(?:pager|editor|command|eval|exec|filter|password-command|post-hook|pre-hook)(?:\\s+|=)\\{\\{",
+    "(?:proxycommand|localcommand|remotecommand)\\s*[= ]\\s*\\{\\{",
+    "\\b(?:sed|gsed|awk|gawk|mawk|nawk|bc|dc|ed|sqlite3|duckdb)\\b[^;&|\\n]*\\{\\{",
+    "\\b(?:mysql|mariadb|psql|mongosh|mongo|redis-cli|clickhouse(?:-client)?|cqlsh|sqlcmd)\\b[^;&|\\n]*\\{\\{",
+    "(?:\\[|\\btest)\\s+(?:!\\s+)?-v\\s+\\{\\{|\\bprintf\\s+-v\\b",
+    "\\b(?:kubectl|oc)\\s+exec\\b[^;&|\\n]*\\s--\\s[^;&|\\n]*\\{\\{",
+    "\\b(?:docker|podman|nerdctl)\\s+(?:exec|run)\\b[^;&|\\n]*\\{\\{"
+  ],
+  "writesAbout": "When a registered command looks like it changes things (deletes, deploys, writes a file, pushes), whatever its parameters. Read by the Commands panel (a warning) and by the server (commands::writes): the assistant may not run such a command unless the user marked it as one that only reads. `writes` is matched, ignoring case, against the command with its quotes and backslashes removed; `writesOutsideQuotes` against the command with its quoted text removed and redirections to /dev/null or another stream (`2>&1`) taken out. Best effort, so a reminder rather than a guard: the user decides.",
+  "writes": [
+    "(?:^|[;&|(\\n\\x60{]|\\$\\()\\s*(?:(?:sudo|doas|env|nohup|time|nice|xargs|exec)\\s+(?:-\\S+\\s+)*)*(?:rm|rmdir|mv|cp|dd|mkfs\\S*|shred|truncate|chmod|chown|chgrp|ln|kill|pkill|killall|shutdown|reboot|halt|launchctl|systemctl|service|crontab|mkdir|touch|tee|install|unlink|rsync|scp)\\b",
+    "\\b(?:kubectl|oc)(?:\\s+-\\S+(?:\\s+[^-\\s;&|]\\S*)?)*\\s+(?:delete|apply|create|replace|patch|edit|scale|autoscale|rollout\\s+(?:restart|undo|pause|resume)|drain|cordon|uncordon|taint|label|annotate|set|cp|exec|run|expose|attach|debug)\\b",
+    "\\bhelm(?:\\s+-\\S+(?:\\s+[^-\\s;&|]\\S*)?)*\\s+(?:install|upgrade|uninstall|delete|del|rollback|push|repo\\s+(?:add|remove|rm|update)|plugin\\s+(?:install|uninstall|update))\\b",
+    "\\bgit(?:\\s+-\\S+(?:\\s+[^-\\s;&|]\\S*)?)*\\s+(?:push|commit|reset|rebase|merge|checkout|switch|restore|clean|rm|mv|cherry-pick|revert|pull|am|apply|gc|prune|filter-branch|update-ref|init|clone|stash\\s+(?:drop|clear|pop|push)|branch\\s+-[dDmMcC]|tag\\s+-d|remote\\s+(?:add|remove|rm|rename|set-url))\\b",
+    "\\b(?:docker|podman|nerdctl)(?:\\s+-\\S+(?:\\s+[^-\\s;&|]\\S*)?)*\\s+(?:rm|rmi|kill|stop|start|restart|run|exec|push|pull|build|buildx|tag|create|pause|unpause|update|rename|commit|cp|load|import|login|prune|(?:system|volume|network|image|container|builder)\\s+(?:rm|prune|create|stop|kill|start|restart)|compose(?:\\s+-\\S+(?:\\s+[^-\\s;&|]\\S*)?)*\\s+(?:up|down|rm|stop|start|restart|build|pull|push|kill|run|exec|create))\\b",
+    "\\b(?:terraform|tofu|pulumi|cdk|serverless)\\b[^;&|\\n]*\\s(?:apply|destroy|import|taint|untaint|up|deploy|refresh|state\\s+(?:rm|mv|push))\\b",
+    "\\b(?:drop\\s+(?:table|database|schema|index|view|user|role|collection|keyspace)|truncate\\s+table|delete\\s+from|insert\\s+(?:into|overwrite)|replace\\s+into|update\\s+\\S+\\s+set|alter\\s+(?:table|database|schema|user|role|system)|create\\s+(?:table|database|schema|index|user|role|view)|grant\\s+\\w+(?:\\s*,\\s*\\w+)*\\s+on|revoke\\s+\\w+(?:\\s*,\\s*\\w+)*\\s+on|merge\\s+into)\\b",
+    "\\.(?:drop|dropDatabase|dropIndex|dropIndexes|deleteOne|deleteMany|insert|insertOne|insertMany|updateOne|updateMany|replaceOne|remove|findOneAndUpdate|findOneAndDelete|findOneAndReplace|findAndModify|bulkWrite|renameCollection|createIndex|createCollection)\\s*\\(",
+    "\\bredis-cli\\b[^;&|\\n]*\\s(?:del|unlink|flushall|flushdb|set|setex|setnx|mset|hset|hmset|hdel|lpush|rpush|lpop|rpop|sadd|srem|zadd|zrem|expire|persist|rename|incr|incrby|decr|xadd|xdel|publish|config\\s+set|shutdown)\\b",
+    "\\bcurl\\b[^;&|\\n]*\\s(?:-X\\s*|--request[= ]\\s*)(?:POST|PUT|PATCH|DELETE)\\b",
+    "\\bcurl\\b[^;&|\\n]*\\s(?:-[a-zA-Z]*[do]\\b|--data\\S*|--form\\S*|--json\\b|--upload-file\\b|--output\\b|--remote-name\\S*|--dump-header\\b)",
+    "\\bwget\\b",
+    "\\b(?:https?|xh)\\s+(?:-\\S+\\s+)*(?:POST|PUT|PATCH|DELETE)\\b",
+    "\\baws\\s+(?:--?\\S+\\s+(?:[^-\\s]\\S*\\s+)?)*\\S+\\s+(?:delete|put|create|update|remove|terminate|stop|start|reboot|modify|attach|detach|run|invoke|cp|mv|rm|sync|send|publish|deregister|register|restore|tag|untag|reset|set|enable|disable|import|associate|disassociate|cancel|purge|rb|mb)[\\w-]*\\b",
+    "\\b(?:gcloud|az|doctl|flyctl|heroku|vercel|netlify)\\b[^;&|\\n]*\\s(?:delete|create|update|deploy|set|add|remove|stop|start|restart|reset|resize|scale|destroy|apply|import|upgrade|rollback|release|promote|purge)\\b",
+    "\\b(?:npm|pnpm|yarn|bun|pip3?|pipx|uv|poetry|brew|cargo|go|apt-get|apt|yum|dnf|apk|gem|composer)\\s+(?:-\\S+\\s+)*(?:install|i|add|remove|uninstall|rm|un|publish|upgrade|update|up|unpublish|deprecate|link|unlink|tap|untap|cleanup|autoremove|purge)\\b",
+    "\\b(?:g?sed|perl)\\b[^;&|\\n]*\\s(?:-[a-zA-Z]*i|--in-place)",
+    "\\bkafka-[\\w-]+\\b[^;&|\\n]*\\s--(?:delete|create|alter|reset-offsets|execute|delete-offsets)\\b|\\bkafka-console-producer\\b",
+    "\\bpulsar-(?:admin|client)\\b[^;&|\\n]*\\s(?:delete|create|update|set\\S*|remove\\S*|produce|unload|reset-cursor|skip\\S*|clear-backlog|expire-messages\\S*|terminate|compact|offload|grant\\S*|revoke\\S*)\\b"
+  ],
+  "writesOutsideQuotes": [
+    "(?:^|[^-=<>])>>?\\s*[^&\\s>]\\S*"
+  ],
+  "writesStrip": "[0-9&]?>>?\\s*/dev/(?:null|stdout|stderr|tty|fd/[0-9]+)\\b|[0-9]?>&\\s*[0-9-]",
+  "quoted": "'[^']*'|\\\"(?:[^\\\"\\\\]|\\\\.)*\\\""
+}

@@ -1,0 +1,61 @@
+[package]
+name = "conduit-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+conduit-tauri = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "metrics_text"
+path = "fuzz_targets/metrics_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_text"
+path = "fuzz_targets/config_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql_read_only"
+path = "fuzz_targets/sql_read_only.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "command_text"
+path = "fuzz_targets/command_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secrets_text"
+path = "fuzz_targets/secrets_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "db_replies"
+path = "fuzz_targets/db_replies.rs"
+test = false
+doc = false
+bench = false

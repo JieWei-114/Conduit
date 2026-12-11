@@ -1,5 +1,6 @@
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
+import { configDefaults } from 'vitest/config';
 
 export default defineConfig({
   plugins: [react()],
@@ -11,4 +12,6 @@ export default defineConfig({
       '/api': 'http://localhost:7788',
     },
   },
+  // e2e/ runs under node:test against a real backend (pnpm e2e), not here
+  test: { exclude: [...configDefaults.exclude, 'e2e/**'] },
 });

@@ -190,10 +190,15 @@ pub fn run(op: &str, p: &Params, input: &[u8]) -> Result<Vec<u8>, String> {
             enc.finish().map_err(|e| e.to_string())
         }
         "gunzip" => {
+            // a few KB of gzip can unpack to gigabytes: stop past what any real payload needs
             let mut out = Vec::new();
             flate2::read::GzDecoder::new(input)
+                .take(GUNZIP_MAX + 1)
                 .read_to_end(&mut out)
                 .map_err(|_| "the input is not gzip data".to_string())?;
+            if out.len() as u64 > GUNZIP_MAX {
+                return Err(format!("it unpacks to more than {} MB", GUNZIP_MAX >> 20));
+            }
             Ok(out)
         }
 
@@ -201,6 +206,8 @@ pub fn run(op: &str, p: &Params, input: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+/// The most `gunzip` unpacks.
+const GUNZIP_MAX: u64 = 64 << 20;
 fn pretty(v: &Value) -> Result<String, String> {
     serde_json::to_string_pretty(v).map_err(|e| e.to_string())
 }
@@ -432,6 +439,20 @@ mod tests {
             hex::encode(mac),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    #[test]
+    fn gunzip_stops_at_a_bomb() {
+        // ~65 KB of gzip that unpacks past the limit
+        let bomb = run(
+            "gzip",
+            &Params::new(),
+            &vec![0u8; (GUNZIP_MAX + 1) as usize],
+        )
+        .unwrap();
+        assert!(bomb.len() < 1 << 20);
+        let e = run("gunzip", &Params::new(), &bomb).unwrap_err();
+        assert!(e.contains("more than 64 MB"), "{e}");
     }
 
     #[test]

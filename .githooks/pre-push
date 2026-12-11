@@ -1,0 +1,9 @@
+#!/bin/sh
+# Before every push: the unit tests, then the end-to-end and attack tests (e2e/README.md).
+# A failing attack test means a protection broke: put it back rather than skip this hook.
+# Real databases and brokers are tested too when their CONDUIT_E2E_* variables are set.
+set -e
+cd "$(git rev-parse --show-toplevel)"
+pnpm test
+cargo test --manifest-path src-tauri/Cargo.toml --features devserve --lib
+pnpm e2e

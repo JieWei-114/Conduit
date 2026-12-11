@@ -56,25 +56,22 @@ const CONNECT_TIMEOUT_MS: u64 = 8000;
 async fn connect(
     target: &str,
     plaintext: Option<bool>,
+    tls: &super::grpc::TlsOpts,
 ) -> Result<tonic::transport::Channel, UnaryErr> {
-    use super::attempt::{chain, describe};
-    let uri = endpoint_uri(target, plaintext);
-    let mut ep = tonic::transport::Channel::from_shared(uri).map_err(|e| {
-        UnaryErr::NotSent(format!("bad target {:?}: {}", target.trim(), describe(&e)))
-    })?;
-    if plaintext == Some(false) {
-        ep = ep
-            .tls_config(tonic::transport::ClientTlsConfig::new().with_native_roots())
-            .map_err(|e| UnaryErr::NotSent(format!("TLS setup failed: {}", describe(&e))))?;
-    }
+    use super::grpc::ChannelErr;
     // a host that never answers would otherwise hold the request for the OS connect timeout
-    ep.connect_timeout(std::time::Duration::from_millis(CONNECT_TIMEOUT_MS))
-        .connect()
-        .await
-        .map_err(|e| UnaryErr::Failed {
-            chain: chain(&e),
-            timed_out: super::grpc::conduit_timed_out(&e),
-        })
+    super::grpc::open_channel(
+        target,
+        plaintext != Some(false),
+        tls,
+        std::time::Duration::from_millis(CONNECT_TIMEOUT_MS),
+        None,
+    )
+    .await
+    .map_err(|e| match e {
+        ChannelErr::NotSent(m) => UnaryErr::NotSent(m),
+        ChannelErr::Failed { chain, timed_out } => UnaryErr::Failed { chain, timed_out },
+    })
 }
 
 /// The response for a call that did not get an answer from the server: refused before it was
@@ -116,15 +113,27 @@ enum ReflectItem {
     Error(String),
 }
 
+/// One reflection question. The request's metadata goes with it: a server that guards
+/// reflection behind auth answers UNAUTHENTICATED without it.
 async fn reflect_query(
     channel: tonic::transport::Channel,
     req: V1Req,
+    headers: &HashMap<String, String>,
 ) -> Result<ReflectItem, String> {
-    match reflect_query_v1(channel.clone(), req.clone()).await {
+    match reflect_query_v1(channel.clone(), req.clone(), headers).await {
         Ok(item) => Ok(item),
-        Err(e) if is_unimplemented(&e) => reflect_query_alpha(channel, to_alpha(req)).await,
+        Err(e) if is_unimplemented(&e) => {
+            reflect_query_alpha(channel, to_alpha(req), headers).await
+        }
         Err(e) => Err(e),
     }
+}
+
+/// A reflection request carrying the caller's metadata.
+fn with_metadata<T>(body: T, headers: &HashMap<String, String>) -> Result<Request<T>, String> {
+    let mut r = Request::new(body);
+    super::grpc::apply_metadata(r.metadata_mut(), headers)?;
+    Ok(r)
 }
 
 fn is_unimplemented(msg: &str) -> bool {
@@ -150,6 +159,7 @@ fn to_alpha(req: V1Req) -> AlphaReq {
 async fn reflect_query_v1(
     channel: tonic::transport::Channel,
     req: V1Req,
+    headers: &HashMap<String, String>,
 ) -> Result<ReflectItem, String> {
     let mut client = V1Client::new(channel);
     let request = V1Request {
@@ -158,7 +168,7 @@ async fn reflect_query_v1(
     };
     let stream = tokio_stream::iter(vec![request]);
     let resp = client
-        .server_reflection_info(Request::new(stream))
+        .server_reflection_info(with_metadata(stream, headers)?)
         .await
         .map_err(|s| status_string(&s))?;
     let mut inbound = resp.into_inner();
@@ -187,6 +197,7 @@ async fn reflect_query_v1(
 async fn reflect_query_alpha(
     channel: tonic::transport::Channel,
     req: AlphaReq,
+    headers: &HashMap<String, String>,
 ) -> Result<ReflectItem, String> {
     let mut client = AlphaClient::new(channel);
     let request = AlphaRequest {
@@ -195,7 +206,7 @@ async fn reflect_query_alpha(
     };
     let stream = tokio_stream::iter(vec![request]);
     let resp = client
-        .server_reflection_info(Request::new(stream))
+        .server_reflection_info(with_metadata(stream, headers)?)
         .await
         .map_err(|s| status_string(&s))?;
     let mut inbound = resp.into_inner();
@@ -233,6 +244,7 @@ fn status_string(s: &Status) -> String {
 async fn collect_pool(
     channel: &tonic::transport::Channel,
     symbol: &str,
+    headers: &HashMap<String, String>,
 ) -> Result<DescriptorPool, String> {
     let mut by_name: HashMap<String, FileDescriptorProto> = HashMap::new();
     let mut pending: HashSet<String> = HashSet::new();
@@ -240,6 +252,7 @@ async fn collect_pool(
     let first = reflect_query(
         channel.clone(),
         V1Req::FileContainingSymbol(symbol.to_string()),
+        headers,
     )
     .await?;
     ingest(first, &mut by_name, &mut pending)?;
@@ -252,7 +265,12 @@ async fn collect_pool(
         if by_name.contains_key(&name) {
             continue;
         }
-        let item = reflect_query(channel.clone(), V1Req::FileByFilename(name.clone())).await?;
+        let item = reflect_query(
+            channel.clone(),
+            V1Req::FileByFilename(name.clone()),
+            headers,
+        )
+        .await?;
         ingest(item, &mut by_name, &mut pending)?;
     }
 
@@ -293,7 +311,16 @@ fn build_template(md: &MessageDescriptor, depth: usize) -> Value {
     if depth > 4 {
         return Value::Object(obj);
     }
+    // only one member of a oneof may be set: the template fills the first, so it sends as written
+    let mut oneofs_seen: HashSet<String> = HashSet::new();
     for f in md.fields() {
+        if let Some(o) = f.containing_oneof() {
+            // proto3 `optional` is a oneof of one field: not a choice
+            let synthetic = o.fields().len() == 1 && f.field_descriptor_proto().proto3_optional();
+            if !synthetic && !oneofs_seen.insert(o.name().to_string()) {
+                continue;
+            }
+        }
         let v = if f.is_map() {
             json!({})
         } else if f.is_list() {
@@ -324,10 +351,63 @@ fn sample(kind: &Kind, depth: usize) -> Value {
 struct ReflectReq {
     target: Option<String>,
     plaintext: Option<bool>,
+    /// The request's metadata (its auth among it): reflection is often behind the same guard.
+    headers: Option<HashMap<String, String>>,
+    #[serde(rename = "timeoutMs")]
+    timeout_ms: Option<u64>,
+    #[serde(flatten)]
+    tls: super::grpc::TlsOpts,
+}
+
+/// How long a whole listing may take when the caller names no timeout: a server that accepts and
+/// then stalls must not leave "Reflecting…" up for good.
+const REFLECT_TIMEOUT_MS: u64 = 20_000;
+
+/// The descriptors each service's reflection gave, kept so a call does not ask for them again
+/// every time. A listing (Reflect, Refresh) always asks afresh and replaces them.
+static POOLS: once_cell::sync::Lazy<
+    std::sync::Mutex<HashMap<String, (std::time::Instant, DescriptorPool)>>,
+> = once_cell::sync::Lazy::new(Default::default);
+
+/// How long kept descriptors are used before a call asks the server again.
+const POOL_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn pool_key(
+    target: &str,
+    plaintext: Option<bool>,
+    tls: &super::grpc::TlsOpts,
+    service: &str,
+) -> String {
+    format!(
+        "{}|{}|{}|{}|{service}",
+        target.trim(),
+        plaintext != Some(false),
+        tls.skip_verify,
+        tls.authority.as_deref().unwrap_or("").trim()
+    )
+}
+
+fn keep_pool(key: String, pool: &DescriptorPool) {
+    if let Ok(mut m) = POOLS.lock() {
+        m.retain(|_, (at, _)| at.elapsed() < POOL_TTL);
+        m.insert(key, (std::time::Instant::now(), pool.clone()));
+    }
+}
+
+fn kept_pool(key: &str) -> Option<DescriptorPool> {
+    let m = POOLS.lock().ok()?;
+    m.get(key)
+        .filter(|(at, _)| at.elapsed() < POOL_TTL)
+        .map(|(_, p)| p.clone())
 }
 
 async fn reflect(Json(req): Json<ReflectReq>) -> Json<Value> {
     let target = req.target.unwrap_or_default();
+    let headers = req.headers.unwrap_or_default();
+    let timeout_ms = req
+        .timeout_ms
+        .filter(|&t| t > 0)
+        .unwrap_or(REFLECT_TIMEOUT_MS);
     let url = format!(
         "{}/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
         endpoint_uri(&target, req.plaintext).trim_end_matches('/')
@@ -335,7 +415,7 @@ async fn reflect(Json(req): Json<ReflectReq>) -> Json<Value> {
     let attempt = Attempt::start(
         "POST (gRPC reflect)",
         &url,
-        HashMap::new(),
+        headers.clone(),
         json!({ "listServices": "" }),
         0,
     );
@@ -343,7 +423,7 @@ async fn reflect(Json(req): Json<ReflectReq>) -> Json<Value> {
         let e = UnaryErr::NotSent("target host:port required".into());
         return Json(unreachable(&attempt, e, CONNECT_TIMEOUT_MS).await);
     }
-    let channel = match connect(&target, req.plaintext).await {
+    let channel = match connect(&target, req.plaintext, &req.tls).await {
         Ok(c) => c,
         Err(e) => return Json(unreachable(&attempt, e, CONNECT_TIMEOUT_MS).await),
     };
@@ -358,43 +438,67 @@ async fn reflect(Json(req): Json<ReflectReq>) -> Json<Value> {
             json!({ "ok": false, "stage": "reflection", "error": hint(&e), "detail": error, "durationMs": duration_ms, "log": log }),
         )
     };
-    let names = match reflect_query(channel.clone(), V1Req::ListServices(String::new())).await {
-        Ok(ReflectItem::Services(n)) => n,
-        Ok(ReflectItem::Error(e)) | Err(e) => return listing_failed(e).await,
-        Ok(_) => return listing_failed("unexpected reflection response".into()).await,
-    };
-
-    let mut services = Vec::new();
-    for svc in names.into_iter().filter(|s| !is_internal(s)) {
-        match collect_pool(&channel, &svc).await {
-            Ok(pool) => match pool.get_service_by_name(&svc) {
-                Some(sd) => {
-                    let methods: Vec<Value> = sd
-                        .methods()
-                        .map(|m| {
-                            let input = m.input();
-                            let template = serde_json::to_string_pretty(&build_template(&input, 0))
-                                .unwrap_or_else(|_| "{}".into());
-                            json!({
-                                "name": m.name(),
-                                "path": format!("/{}/{}", svc, m.name()),
-                                "requestType": input.full_name(),
-                                "responseType": m.output().full_name(),
-                                "requestStream": m.is_client_streaming(),
-                                "responseStream": m.is_server_streaming(),
-                                "template": template,
-                            })
-                        })
-                        .collect();
-                    services.push(json!({ "service": svc, "methods": methods }));
+    let listing = async {
+        let names = match reflect_query(
+            channel.clone(),
+            V1Req::ListServices(String::new()),
+            &headers,
+        )
+        .await
+        {
+            Ok(ReflectItem::Services(n)) => n,
+            Ok(ReflectItem::Error(e)) | Err(e) => return Err(e),
+            Ok(_) => return Err("unexpected reflection response".to_string()),
+        };
+        let mut services = Vec::new();
+        for svc in names.into_iter().filter(|s| !is_internal(s)) {
+            match collect_pool(&channel, &svc, &headers).await {
+                Ok(pool) => {
+                    keep_pool(pool_key(&target, req.plaintext, &req.tls, &svc), &pool);
+                    services.push(service_json(&pool, &svc));
                 }
-                None => services.push(json!({ "service": svc, "methods": [], "error": "service not found in descriptors" })),
-            },
-            Err(e) => services.push(json!({ "service": svc, "methods": [], "error": e })),
+                Err(e) => {
+                    services.push(json!({ "service": svc, "methods": [], "error": hint(&e) }))
+                }
+            }
         }
-    }
-
+        Ok(services)
+    };
+    let services =
+        match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), listing).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return listing_failed(e).await,
+            Err(_) => {
+                let e = UnaryErr::conduit_timeout("full reflection answer", timeout_ms);
+                return Json(unreachable(attempt, e, timeout_ms).await);
+            }
+        };
     Json(json!({ "ok": true, "services": services }))
+}
+
+/// A service and its methods as the panel lists them, each with a request template.
+fn service_json(pool: &DescriptorPool, svc: &str) -> Value {
+    let Some(sd) = pool.get_service_by_name(svc) else {
+        return json!({ "service": svc, "methods": [], "error": "service not found in descriptors" });
+    };
+    let methods: Vec<Value> = sd
+        .methods()
+        .map(|m| {
+            let input = m.input();
+            let template = serde_json::to_string_pretty(&build_template(&input, 0))
+                .unwrap_or_else(|_| "{}".into());
+            json!({
+                "name": m.name(),
+                "path": format!("/{}/{}", svc, m.name()),
+                "requestType": input.full_name(),
+                "responseType": m.output().full_name(),
+                "requestStream": m.is_client_streaming(),
+                "responseStream": m.is_server_streaming(),
+                "template": template,
+            })
+        })
+        .collect();
+    json!({ "service": svc, "methods": methods })
 }
 
 fn hint(msg: &str) -> String {
@@ -454,7 +558,7 @@ struct UnaryOk {
 }
 
 /// How a call failed.
-enum UnaryErr {
+pub(super) enum UnaryErr {
     /// Refused before anything was sent: a bad target, the TLS setup, a bad method path.
     NotSent(String),
     /// Broke in Conduit or on the way, never answered by the server: the cause chain, and
@@ -499,12 +603,12 @@ impl UnaryErr {
 }
 
 /// The messages of a server-streaming call, with its headers and trailers.
-struct StreamOk {
-    messages: Vec<Vec<u8>>,
-    headers: HashMap<String, String>,
-    trailers: HashMap<String, String>,
+pub(super) struct StreamOk {
+    pub messages: Vec<Vec<u8>>,
+    pub headers: HashMap<String, String>,
+    pub trailers: HashMap<String, String>,
     /// Why the stream was cut short, when it was: a cap, or the deadline on an open stream.
-    note: Option<String>,
+    pub note: Option<String>,
 }
 
 /// More messages, or more bytes, than any interactive look needs; the rest is dropped.
@@ -586,7 +690,7 @@ async fn unary(
 
 /// A server-streaming call: every message until the stream ends, up to `STREAM_MAX`. The
 /// deadline covers the whole stream.
-async fn server_stream(
+pub(super) async fn server_stream(
     channel: tonic::transport::Channel,
     path: &str,
     payload: Vec<u8>,
@@ -704,6 +808,8 @@ async fn server_stream(
 struct CallReq {
     target: Option<String>,
     plaintext: Option<bool>,
+    #[serde(flatten)]
+    tls: super::grpc::TlsOpts,
     service: Option<String>,
     method: Option<String>,
     #[serde(rename = "requestJson")]
@@ -742,7 +848,7 @@ async fn reflect_call(Json(req): Json<CallReq>) -> Json<Value> {
         let e = UnaryErr::NotSent("target, service and method are required".into());
         return Json(unreachable(&connecting, e, CONNECT_TIMEOUT_MS).await);
     }
-    let channel = match connect(&target, req.plaintext).await {
+    let channel = match connect(&target, req.plaintext, &req.tls).await {
         Ok(c) => c,
         Err(e) => return Json(unreachable(&connecting, e, CONNECT_TIMEOUT_MS).await),
     };
@@ -755,9 +861,26 @@ async fn reflect_call(Json(req): Json<CallReq>) -> Json<Value> {
         )
     };
 
-    let pool = match collect_pool(&channel, &service).await {
-        Ok(p) => p,
-        Err(e) => return not_sent(e),
+    // the descriptors a listing kept, else asked for now, within the call's own timeout
+    let key = pool_key(&target, req.plaintext, &req.tls, &service);
+    let pool = match kept_pool(&key) {
+        Some(p) => p,
+        None => match tokio::time::timeout(
+            std::time::Duration::from_millis(timeout_ms),
+            collect_pool(&channel, &service, &headers),
+        )
+        .await
+        {
+            Ok(Ok(p)) => {
+                keep_pool(key, &p);
+                p
+            }
+            Ok(Err(e)) => return not_sent(e),
+            Err(_) => {
+                let e = UnaryErr::conduit_timeout("reflection answer", timeout_ms);
+                return Json(unreachable(&connecting, e, timeout_ms).await);
+            }
+        },
     };
 
     let sd = match pool.get_service_by_name(&service) {
@@ -910,6 +1033,8 @@ async fn failed(
 struct HealthReq {
     target: Option<String>,
     plaintext: Option<bool>,
+    #[serde(flatten)]
+    tls: super::grpc::TlsOpts,
     /// The service to ask about; empty asks about the server as a whole.
     #[serde(default)]
     service: String,
@@ -957,7 +1082,7 @@ async fn health(Json(req): Json<HealthReq>) -> Json<Value> {
         let e = UnaryErr::NotSent("target host:port required".into());
         return Json(unreachable(&attempt, e, CONNECT_TIMEOUT_MS).await);
     }
-    let channel = match connect(&target, req.plaintext).await {
+    let channel = match connect(&target, req.plaintext, &req.tls).await {
         Ok(c) => c,
         Err(e) => return Json(unreachable(&attempt, e, CONNECT_TIMEOUT_MS).await),
     };
@@ -1075,5 +1200,75 @@ mod tests {
         assert_eq!(out["ok"], false);
         assert_eq!(out["detail"]["kind"], "request");
         assert!(out["log"].is_object());
+    }
+
+    #[test]
+    fn a_template_fills_one_member_of_each_oneof() {
+        use prost_types::{
+            field_descriptor_proto::{Label, Type},
+            DescriptorProto, FieldDescriptorProto, OneofDescriptorProto,
+        };
+        // Arrange: oneof by { name, id } and a proto3 `optional` note
+        let field =
+            |name: &str, n: i32, ty: Type, oneof: Option<i32>, opt: bool| FieldDescriptorProto {
+                name: Some(name.into()),
+                number: Some(n),
+                label: Some(Label::Optional as i32),
+                r#type: Some(ty as i32),
+                oneof_index: oneof,
+                proto3_optional: opt.then_some(true),
+                ..Default::default()
+            };
+        let file = FileDescriptorProto {
+            name: Some("t.proto".into()),
+            package: Some("t".into()),
+            syntax: Some("proto3".into()),
+            message_type: vec![DescriptorProto {
+                name: Some("Req".into()),
+                field: vec![
+                    field("name", 1, Type::String, Some(0), false),
+                    field("id", 2, Type::Int64, Some(0), false),
+                    field("note", 3, Type::String, Some(1), true),
+                ],
+                oneof_decl: vec![
+                    OneofDescriptorProto {
+                        name: Some("by".into()),
+                        ..Default::default()
+                    },
+                    OneofDescriptorProto {
+                        name: Some("_note".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut pool = DescriptorPool::new();
+        pool.add_file_descriptor_protos([file]).unwrap();
+        // Act
+        let t = build_template(&pool.get_message_by_name("t.Req").unwrap(), 0);
+        // Assert
+        assert_eq!(t, json!({ "name": "", "note": "" }));
+    }
+
+    #[test]
+    fn kept_descriptors_are_per_target_and_tls_choice() {
+        let tls = super::super::grpc::TlsOpts::default();
+        let skip = super::super::grpc::TlsOpts {
+            skip_verify: true,
+            authority: None,
+        };
+        assert_ne!(
+            pool_key("h:1", None, &tls, "a.S"),
+            pool_key("h:1", None, &skip, "a.S")
+        );
+        assert_ne!(
+            pool_key("h:1", Some(false), &tls, "a.S"),
+            pool_key("h:1", None, &tls, "a.S")
+        );
+        keep_pool(pool_key("h:1", None, &tls, "a.S"), &DescriptorPool::new());
+        assert!(kept_pool(&pool_key("h:1", None, &tls, "a.S")).is_some());
+        assert!(kept_pool(&pool_key("h:2", None, &tls, "a.S")).is_none());
     }
 }

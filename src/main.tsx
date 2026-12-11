@@ -1,20 +1,115 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
-import { reportSaved, reportSaveFailed } from './storeStatus';
+import { RESET_FLAG, reportNotice, reportSaved, reportSaveFailed } from './storeStatus';
 import { flushPending, isDiscarded, onDiscard } from './ui';
 import './style.css';
 
-/** localStorage is hydrated from the server's store on boot and mirrored back to it on every write. */
-async function boot() {
+/** What stays in the webview's own storage on disk: the theme (index.html applies it before
+ *  anything loads) and whether the welcome was seen. Everything else, secrets included, lives in
+ *  memory only, filled from the server at start: the server keeps the data, and its secrets in the
+ *  Keychain, so nothing secret is left in the webview's files. */
+const ON_DISK = new Set(['conduit.theme.v1', 'conduit.welcomed.v1']);
+
+/** `localStorage` replaced by one in memory that writes only the `ON_DISK` keys through. What an
+ *  earlier Conduit left in the webview's storage is removed from disk. */
+function keepStorageInMemory() {
+  let disk: Storage;
   try {
-    const blob = await fetch('/api/store').then((r) => r.json());
-    if (blob && typeof blob === 'object')
-      for (const [k, v] of Object.entries(blob))
-        if (typeof v === 'string') localStorage.setItem(k, v);
+    disk = window.localStorage;
+    for (let i = disk.length - 1; i >= 0; i--) {
+      const k = disk.key(i);
+      if (k !== null && !ON_DISK.has(k)) disk.removeItem(k);
+    }
   } catch {
-    /* no server store yet: plain localStorage */
+    return; // no storage at all: nothing on disk to keep out
   }
+  const mem = new Map<string, string>();
+  for (const k of ON_DISK) {
+    const v = disk.getItem(k);
+    if (v !== null) mem.set(k, v);
+  }
+  const storage: Storage = {
+    get length() {
+      return mem.size;
+    },
+    key: (i: number) => [...mem.keys()][i] ?? null,
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      const value = String(v);
+      mem.set(k, value);
+      if (ON_DISK.has(k)) disk.setItem(k, value);
+    },
+    removeItem: (k: string) => {
+      mem.delete(k);
+      if (ON_DISK.has(k)) disk.removeItem(k);
+    },
+    clear: () => {
+      mem.clear();
+      for (const k of ON_DISK) disk.removeItem(k);
+    },
+  };
+  Object.defineProperty(window, 'localStorage', { value: storage, configurable: true });
+}
+
+/** The reset asked for before this load, if one was: the saved data deleted (the Keychain's
+ *  secrets with it) and what this window keeps on disk cleared. Why it is not complete, if not. */
+async function resetIfAsked(): Promise<string> {
+  try {
+    if (!sessionStorage.getItem(RESET_FLAG)) return '';
+    sessionStorage.removeItem(RESET_FLAG);
+  } catch {
+    return '';
+  }
+  localStorage.clear();
+  const wiped = await fetch('/api/store', { method: 'DELETE' })
+    .then((r) => r.json())
+    .catch((e) => ({ ok: false, error: `Conduit's server did not answer (${e?.message ?? e})` }));
+  return wiped?.ok ? '' : `The saved data (conduit-data.json) could not be deleted, so the reset is not complete: ${wiped?.error ?? 'unknown error'}`;
+}
+
+/** localStorage is hydrated from the server's store on boot and mirrored back to it on every write.
+ *  Every save writes the whole of localStorage over the file, so when the file could not be loaded
+ *  whole, nothing is saved this launch: a partial copy would otherwise replace the full file. */
+async function boot() {
+  keepStorageInMemory();
+  const resetFailed = await resetIfAsked();
+  let blocked = '';
+  try {
+    const r = await fetch('/api/store');
+    const text = await r.text();
+    let blob: unknown;
+    try {
+      blob = JSON.parse(text);
+    } catch {
+      blob = null;
+    }
+    if (!r.ok || !blob || typeof blob !== 'object') {
+      blocked = (blob as { error?: string } | null)?.error ?? `the server answered ${r.status} ${r.statusText}`.trim();
+    } else {
+      const warning = r.headers.get('x-conduit-store-warning');
+      if (warning) reportNotice(warning);
+      // The file is the whole truth: a key it lacks was deleted. Without this, a key left in this
+      // window's storage from an earlier run (each port has its own) would come back on the next
+      // save, a deleted connection and its secret with it.
+      localStorage.clear();
+      for (const [k, v] of Object.entries(blob as Record<string, unknown>)) {
+        if (typeof v !== 'string') continue;
+        try {
+          localStorage.setItem(k, v);
+        } catch {
+          const mb = (new Blob([text]).size / 1e6).toFixed(1);
+          blocked = `the saved data file (${mb} MB) is larger than this window can hold, so it is left as it is. Move it aside to start fresh, or remove large saved items from it.`;
+          break;
+        }
+      }
+    }
+  } catch (e) {
+    blocked = `Conduit's server did not answer (${(e as Error)?.message ?? e})`;
+  }
+  // The banner already says nothing is being saved; the reason says what to do.
+  if (blocked) reportSaveFailed(blocked, () => location.reload());
+  if (resetFailed) reportNotice(resetFailed);
 
   // index.html applies the cached theme early; the stored one only settles here, after hydration
   const savedTheme = localStorage.getItem('conduit.theme.v1');
@@ -46,7 +141,13 @@ async function boot() {
   };
 
   const send = (body: string, flushId?: number): Promise<void> =>
-    fetch(flushId ? `/api/store?flush=${flushId}` : '/api/store', {
+    blocked
+      ? // nothing is saved this launch; a flush from the desktop shell is answered at once so
+        // closing the window does not wait for a save that will never come
+        flushId
+        ? fetch(`/api/store/flushed?flush=${flushId}`, { method: 'POST' }).then(() => undefined, () => undefined)
+        : Promise.resolve()
+      : fetch(flushId ? `/api/store?flush=${flushId}` : '/api/store', {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body,
@@ -110,7 +211,7 @@ async function boot() {
   (window as unknown as { __conduitFlush: (id?: number) => Promise<void> }).__conduitFlush = saveNow;
   // a beacon is still delivered after the page is gone, which a fetch is not guaranteed to be
   const beacon = () => {
-    if (isDiscarded() || typeof navigator.sendBeacon !== 'function') return;
+    if (blocked || isDiscarded() || typeof navigator.sendBeacon !== 'function') return;
     flushPending();
     const body = snapshot();
     if (body === lastSaved) return;

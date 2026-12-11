@@ -7,7 +7,9 @@ import type { KeyboardEvent } from 'react';
  * Without this a 200-row listing would put 200 tab stops in front of whatever
  * control comes next.
  *
- * Pair with `rowTabIndex(i)` and `role="button"` on each row.
+ * Pair with `rowTabIndex(i)` and `role="button"` on each row. A row that sits beside its own
+ * buttons goes in a wrapper marked `data-row-item`: the wrappers are then the list's items, so no
+ * button is nested inside a row.
  */
 export function rowKeyDown(activate: () => void) {
   return (e: KeyboardEvent<HTMLElement>) => {
@@ -19,9 +21,9 @@ export function rowKeyDown(activate: () => void) {
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
     e.preventDefault();
     const el = e.currentTarget;
-    const next = (e.key === 'ArrowDown' ? el.nextElementSibling : el.previousElementSibling) as
-      | HTMLElement
-      | null;
+    const item = el.parentElement?.hasAttribute('data-row-item') ? el.parentElement : el;
+    const sib = (e.key === 'ArrowDown' ? item.nextElementSibling : item.previousElementSibling) as HTMLElement | null;
+    const next = sib?.hasAttribute('data-row-item') ? (sib.querySelector(':scope > [tabindex]') as HTMLElement | null) : sib;
     if (!next || !next.hasAttribute('tabindex')) return;
     el.tabIndex = -1;
     next.tabIndex = 0;

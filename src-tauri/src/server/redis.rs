@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::Query,
@@ -9,6 +9,8 @@ use axum::{
 };
 use futures_util::stream::Stream;
 use redis::{AsyncCommands, Value as RedisValue};
+
+use super::redis_conn::shown;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_stream::StreamExt;
@@ -31,8 +33,9 @@ pub fn routes() -> Router {
         .route("/info", post(info))
         .route("/export", post(export))
         .route("/cmd-batch", post(cmd_batch))
+        .route("/cmd-cancel", post(cmd_cancel))
         .route("/publish", post(publish))
-        .route("/subscribe", get(subscribe))
+        .route("/subscribe", get(subscribe).post(subscribe_start))
 }
 
 /// One server or a cluster, whichever `raw` points at.
@@ -150,40 +153,48 @@ fn reply_hints(chain: &[String]) -> Vec<String> {
     out
 }
 
+/// A reply as JSON, for the console: text as it is, bytes that are not text escaped the way
+/// `redis-cli` writes them.
 fn resp_to_json(v: &RedisValue) -> Value {
+    resp_shown(v, &mut false)
+}
+
+/// [`resp_to_json`], setting `binary` when any part is not text.
+fn resp_shown(v: &RedisValue, binary: &mut bool) -> Value {
     match v {
         RedisValue::Nil => Value::Null,
         RedisValue::Int(i) => json!(i),
-        RedisValue::BulkString(b) => Value::String(String::from_utf8_lossy(b).to_string()),
+        RedisValue::BulkString(b) => Value::String(shown(b.clone(), binary)),
         RedisValue::SimpleString(s) => Value::String(s.clone()),
         RedisValue::Okay => Value::String("OK".into()),
         RedisValue::Double(d) => json!(d),
         RedisValue::Boolean(b) => json!(b),
         RedisValue::BigNumber(n) => Value::String(n.to_string()),
         RedisValue::Array(a) | RedisValue::Set(a) => {
-            Value::Array(a.iter().map(resp_to_json).collect())
+            Value::Array(a.iter().map(|x| resp_shown(x, binary)).collect())
         }
         RedisValue::Map(m) => {
             let mut out = Vec::new();
             for (k, val) in m {
-                out.push(resp_to_json(k));
-                out.push(resp_to_json(val));
+                out.push(resp_shown(k, binary));
+                out.push(resp_shown(val, binary));
             }
             Value::Array(out)
         }
         RedisValue::VerbatimString { text, .. } => Value::String(text.clone()),
-        RedisValue::Attribute { data, .. } => resp_to_json(data),
+        RedisValue::Attribute { data, .. } => resp_shown(data, binary),
         RedisValue::Push { kind, data } => {
             let mut out = vec![Value::String(format!("{:?}", kind))];
-            out.extend(data.iter().map(resp_to_json));
+            out.extend(data.iter().map(|x| resp_shown(x, binary)));
             Value::Array(out)
         }
         RedisValue::ServerError(e) => Value::String(format!("{:?}", e)),
     }
 }
 
-/// `XRANGE` entries as `{ id, fields: [[field, value], …] }`.
-fn stream_entries(raw: &RedisValue) -> Vec<Value> {
+/// `XRANGE` entries as `{ id, fields: [[field, value], …] }`, setting `binary` when a field or
+/// value is not text.
+fn stream_entries(raw: &RedisValue, binary: &mut bool) -> Vec<Value> {
     let RedisValue::Array(entries) = raw else {
         return Vec::new();
     };
@@ -193,8 +204,11 @@ fn stream_entries(raw: &RedisValue) -> Vec<Value> {
             let RedisValue::Array(parts) = e else {
                 return None;
             };
-            let id = resp_to_json(parts.first()?);
-            let flat = parts.get(1).map(resp_to_json).unwrap_or(Value::Null);
+            let id = resp_shown(parts.first()?, binary);
+            let flat = parts
+                .get(1)
+                .map(|x| resp_shown(x, binary))
+                .unwrap_or(Value::Null);
             let fields: Vec<Value> = flat
                 .as_array()
                 .map(|a| {
@@ -248,12 +262,26 @@ async fn ping(Json(b): Json<PingReq>) -> Json<Value> {
 
 /// What `TYPE` says about `key`, or why it could not say: an ACL that denies the key, or a
 /// cluster key on a node that cannot be reached, is not the same as a key that does not exist.
-async fn key_type(c: &mut Conn, key: &str) -> Result<String, String> {
+async fn key_type(c: &mut Conn, key: &[u8]) -> Result<String, String> {
     redis::cmd("TYPE")
         .arg(key)
         .query_async::<String>(c)
         .await
         .map_err(|e| Failure::from(e).context("TYPE").message())
+}
+
+/// Requests in flight at once on one connection when every listed key is asked about: they go
+/// out together, so a level of 5,000 keys takes a few round trips, not 5,000.
+const IN_FLIGHT: usize = 256;
+
+/// [`key_type`] for each of `keys`, in order, asked all at once on clones of `c`.
+async fn key_types(c: &Conn, keys: &[Vec<u8>]) -> Vec<Result<String, String>> {
+    // owned keys and connections: each request is a future of its own, borrowing nothing
+    let asked = futures_util::stream::iter(keys.iter().cloned().map(|k| {
+        let mut c = c.clone();
+        async move { key_type(&mut c, &k).await }
+    }));
+    futures_util::StreamExt::collect(futures_util::StreamExt::buffered(asked, IN_FLIGHT)).await
 }
 
 /// `entry` with `type` set, or with `type: null` and the `error` that kept it unknown.
@@ -265,6 +293,39 @@ fn put_type(entry: &mut Value, t: Result<String, String>) {
             entry["error"] = json!(why);
         }
     }
+}
+
+/// A key name for the panel: `key` as it is shown, plus `keyHex`, its exact bytes, when it is
+/// not text. The shown form is escaped (`\xff`) and could equal a real text key's name, so the
+/// panel sends `keyHex` back to address such a key.
+fn key_entry(name: &[u8]) -> Value {
+    let mut binary = false;
+    let key = redis_conn::shown(name.to_vec(), &mut binary);
+    if binary {
+        json!({ "key": key, "keyHex": hex::encode(name) })
+    } else {
+        json!({ "key": key })
+    }
+}
+
+/// The bytes a request names: `key_hex` when given (a name that is not text), else `key`.
+fn key_bytes(key: &str, key_hex: Option<&str>) -> Result<Vec<u8>, Failure> {
+    match key_hex {
+        Some(h) => hex::decode(h).map_err(|_| Failure::Invalid(vec!["keyHex is not hex".into()])),
+        None => Ok(key.as_bytes().to_vec()),
+    }
+}
+
+/// `p` with the characters `SCAN MATCH` treats as a pattern escaped, so it matches only itself.
+fn glob_escape(p: &str) -> String {
+    let mut out = String::with_capacity(p.len());
+    for ch in p.chars() {
+        if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn has_glob(p: &str) -> bool {
@@ -321,9 +382,9 @@ async fn scan(Json(b): Json<ScanReq>) -> Json<Value> {
     };
 
     let mut keys = Vec::with_capacity(found.len());
-    for k in &found {
-        let mut entry = json!({ "key": k });
-        put_type(&mut entry, key_type(&mut c, k).await);
+    for (k, t) in found.iter().zip(key_types(&c, &found).await) {
+        let mut entry = key_entry(k);
+        put_type(&mut entry, t);
         keys.push(entry);
     }
 
@@ -334,29 +395,46 @@ async fn scan(Json(b): Json<ScanReq>) -> Json<Value> {
     )
 }
 
+/// A page of `key`'s value, its element count, the cursor for the next page, and whether any
+/// of it is not text (shown escaped, see `redis_conn::shown`). Values are read as bytes, so a
+/// binary value opens rather than failing.
 async fn read_value(
     c: &mut Conn,
-    key: &str,
+    key: &[u8],
     ty: &str,
     cursor: Option<&str>,
+) -> Result<(Value, i64, Value, bool), Failure> {
+    let mut binary = false;
+    let (value, total, next) = read_value_shown(c, key, ty, cursor, &mut binary).await?;
+    Ok((value, total, next, binary))
+}
+
+async fn read_value_shown(
+    c: &mut Conn,
+    key: &[u8],
+    ty: &str,
+    cursor: Option<&str>,
+    binary: &mut bool,
 ) -> Result<(Value, i64, Value), Failure> {
+    let mut text = |b: Vec<u8>| shown(b, binary);
     match ty {
         "string" => {
-            let v: Option<String> = c.get(key).await?;
-            Ok((json!(v), 1, Value::Null))
+            let v: Option<Vec<u8>> = c.get(key).await?;
+            Ok((json!(v.map(&mut text)), 1, Value::Null))
         }
         "hash" => {
             let total: i64 = c.hlen(key).await?;
             let mut pairs: Vec<Value> = Vec::new();
             let mut cur = cursor.unwrap_or("0").to_string();
             loop {
-                let (next, flat): (String, Vec<String>) = redis::cmd("HSCAN")
+                let (next, flat): (String, Vec<Vec<u8>>) = redis::cmd("HSCAN")
                     .arg(key)
                     .arg(&cur)
                     .arg("COUNT")
                     .arg(200)
                     .query_async(c)
                     .await?;
+                let flat: Vec<String> = flat.into_iter().map(&mut text).collect();
                 let mut i = 0;
                 while i + 1 < flat.len() {
                     pairs.push(json!([flat[i], flat[i + 1]]));
@@ -374,13 +452,14 @@ async fn read_value(
             let total: i64 = c.zcard(key).await?;
             let off: isize = cursor.and_then(|s| s.parse().ok()).unwrap_or(0);
             // WITHSCORES answers member, score, member, score…: rows are [member, score]
-            let flat: Vec<String> = redis::cmd("ZRANGE")
+            let flat: Vec<Vec<u8>> = redis::cmd("ZRANGE")
                 .arg(key)
                 .arg(off)
                 .arg(off + ELEM_MAX - 1)
                 .arg("WITHSCORES")
                 .query_async(c)
                 .await?;
+            let flat: Vec<String> = flat.into_iter().map(&mut text).collect();
             let mut page: Vec<Value> = Vec::new();
             let mut i = 0;
             while i + 1 < flat.len() {
@@ -398,7 +477,8 @@ async fn read_value(
         "list" => {
             let total: i64 = c.llen(key).await?;
             let off: isize = cursor.and_then(|s| s.parse().ok()).unwrap_or(0);
-            let page: Vec<String> = c.lrange(key, off, off + ELEM_MAX - 1).await?;
+            let page: Vec<Vec<u8>> = c.lrange(key, off, off + ELEM_MAX - 1).await?;
+            let page: Vec<String> = page.into_iter().map(&mut text).collect();
             let consumed = off + page.len() as isize;
             let nc = if (consumed as i64) < total {
                 json!(consumed.to_string())
@@ -412,14 +492,14 @@ async fn read_value(
             let mut members: Vec<String> = Vec::new();
             let mut cur = cursor.unwrap_or("0").to_string();
             loop {
-                let (next, batch): (String, Vec<String>) = redis::cmd("SSCAN")
+                let (next, batch): (String, Vec<Vec<u8>>) = redis::cmd("SSCAN")
                     .arg(key)
                     .arg(&cur)
                     .arg("COUNT")
                     .arg(200)
                     .query_async(c)
                     .await?;
-                members.extend(batch);
+                members.extend(batch.into_iter().map(&mut text));
                 cur = next;
                 if cur == "0" || members.len() >= ELEM_MAX as usize {
                     break;
@@ -442,7 +522,7 @@ async fn read_value(
                 .arg(ELEM_MAX)
                 .query_async(c)
                 .await?;
-            let page = stream_entries(&raw);
+            let page = stream_entries(&raw, binary);
             let nc = if page.len() == ELEM_MAX as usize {
                 page.last().map(|e| e["id"].clone()).unwrap_or(Value::Null)
             } else {
@@ -458,6 +538,8 @@ async fn read_value(
 struct GetReq {
     url: Option<String>,
     key: Option<String>,
+    #[serde(default, rename = "keyHex")]
+    key_hex: Option<String>,
     #[serde(default)]
     cursor: Option<String>,
 }
@@ -466,11 +548,15 @@ async fn get_key(Json(b): Json<GetReq>) -> Json<Value> {
     let url = b.url.unwrap_or_default();
     let key = b.key.unwrap_or_default();
     let a = begin(&url, "READ KEY", json!({ "key": key, "cursor": b.cursor }));
+    let kb = match key_bytes(&key, b.key_hex.as_deref()) {
+        Ok(k) => k,
+        Err(f) => return fail(&a, f).await,
+    };
     let mut c = match conn(&url).await {
         Ok(c) => c,
         Err(f) => return fail(&a, f).await,
     };
-    let ty: String = match redis::cmd("TYPE").arg(&key).query_async(&mut c).await {
+    let ty: String = match redis::cmd("TYPE").arg(&kb).query_async(&mut c).await {
         Ok(t) => t,
         Err(e) => return fail(&a, Failure::from(e).context("TYPE")).await,
     };
@@ -479,24 +565,33 @@ async fn get_key(Json(b): Json<GetReq>) -> Json<Value> {
         let mut out = done(
             &a,
             json!("none"),
-            json!({ "missing": true, "error": "key does not exist" }),
+            json!({
+                "missing": true,
+                "error": if key.contains("\\x") && b.key_hex.is_none() {
+                    "key does not exist; if this name came from the key list, it is not text (shown escaped, as redis-cli writes it): open it from the list instead of by name"
+                } else {
+                    "key does not exist"
+                }
+            }),
         );
         out.0["ok"] = json!(false);
         return out;
     }
-    let ttl: i64 = match redis::cmd("TTL").arg(&key).query_async(&mut c).await {
+    let ttl: i64 = match redis::cmd("TTL").arg(&kb).query_async(&mut c).await {
         Ok(t) => t,
         Err(e) => return fail(&a, Failure::from(e).context("TTL")).await,
     };
-    match read_value(&mut c, &key, &ty, b.cursor.as_deref()).await {
-        Ok((value, total, next_cursor)) => {
+    match read_value(&mut c, &kb, &ty, b.cursor.as_deref()).await {
+        Ok((value, total, next_cursor, binary)) => {
             let view = json!({
                 "key": key,
+                "keyHex": b.key_hex,
                 "type": ty,
                 "ttl": ttl,
                 "value": value,
                 "total": total,
-                "nextCursor": next_cursor
+                "nextCursor": next_cursor,
+                "binary": binary
             });
             done(&a, view.clone(), json!({ "view": view }))
         }
@@ -508,6 +603,8 @@ async fn get_key(Json(b): Json<GetReq>) -> Json<Value> {
 struct SetReq {
     url: Option<String>,
     key: Option<String>,
+    #[serde(default, rename = "keyHex")]
+    key_hex: Option<String>,
     r#type: Option<String>,
     value: Option<Value>,
     field: Option<String>,
@@ -531,24 +628,30 @@ async fn set(Json(b): Json<SetReq>) -> Json<Value> {
     let key = b.key.unwrap_or_default();
     let ty = b.r#type.clone().unwrap_or_default();
     let a = begin(&url, "SET VALUE", json!({ "key": key, "type": ty }));
+    let kb = match key_bytes(&key, b.key_hex.as_deref()) {
+        Ok(k) => k,
+        Err(f) => return fail(&a, f).await,
+    };
     let mut c = match conn(&url).await {
         Ok(c) => c,
         Err(f) => return fail(&a, f).await,
     };
 
+    // a string written over keeps its expiry: a plain SET would make a session key permanent
+    let mut ttl_kept = false;
     let res: Result<(), Failure> = async {
         match ty.as_str() {
             "string" => {
-                let _: () = c.set(&key, as_str(&b.value)).await?;
+                ttl_kept = set_keep_ttl(&mut c, &kb, &as_str(&b.value)).await?;
             }
             "hash" => {
                 let _: () = c
-                    .hset(&key, b.field.clone().unwrap_or_default(), as_str(&b.value))
+                    .hset(&kb, b.field.clone().unwrap_or_default(), as_str(&b.value))
                     .await?;
             }
             "zset" => {
                 let _: () = redis::cmd("ZADD")
-                    .arg(&key)
+                    .arg(&kb)
                     .arg(as_str(&b.score))
                     .arg(b.member.clone().unwrap_or_default())
                     .query_async(&mut c)
@@ -557,13 +660,13 @@ async fn set(Json(b): Json<SetReq>) -> Json<Value> {
             "list" => {
                 let cmd = if b.left { "LPUSH" } else { "RPUSH" };
                 let _: () = redis::cmd(cmd)
-                    .arg(&key)
+                    .arg(&kb)
                     .arg(as_str(&b.value))
                     .query_async(&mut c)
                     .await?;
             }
             "set" => {
-                let _: () = c.sadd(&key, b.member.clone().unwrap_or_default()).await?;
+                let _: () = c.sadd(&kb, b.member.clone().unwrap_or_default()).await?;
             }
             _ => return Err(Failure::Invalid(vec![format!("unsupported type {}", ty)])),
         }
@@ -581,19 +684,52 @@ async fn set(Json(b): Json<SetReq>) -> Json<Value> {
     });
     if let Some(t) = ttl {
         if t > 0 {
-            if let Err(e) = c.expire::<_, i64>(&key, t).await {
+            if let Err(e) = c.expire::<_, i64>(&kb, t).await {
                 return fail(&a, Failure::from(e).context("EXPIRE")).await;
             }
         }
     }
 
-    done(&a, json!("OK"), json!({}))
+    done(&a, json!("OK"), json!({ "ttlKept": ttl_kept }))
+}
+
+/// `SET key value` keeping the key's expiry, if it has one: `KEEPTTL` on Redis 6 and later; on an
+/// older server, which does not know it, the expiry read first and put back. Whether one was kept.
+async fn set_keep_ttl(c: &mut Conn, key: &[u8], value: &str) -> Result<bool, Failure> {
+    let pttl: i64 = redis::cmd("PTTL").arg(key).query_async(&mut *c).await?;
+    let keep = redis::cmd("SET")
+        .arg(key)
+        .arg(value)
+        .arg("KEEPTTL")
+        .query_async::<()>(&mut *c)
+        .await;
+    match keep {
+        Ok(()) => Ok(pttl > 0),
+        Err(e) if e.to_string().to_ascii_lowercase().contains("syntax error") => {
+            let _: () = redis::cmd("SET")
+                .arg(key)
+                .arg(value)
+                .query_async(&mut *c)
+                .await?;
+            if pttl > 0 {
+                let _: i64 = redis::cmd("PEXPIRE")
+                    .arg(key)
+                    .arg(pttl)
+                    .query_async(&mut *c)
+                    .await?;
+            }
+            Ok(pttl > 0)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[derive(Deserialize)]
 struct DelReq {
     url: Option<String>,
     key: Option<String>,
+    #[serde(default, rename = "keyHex")]
+    key_hex: Option<String>,
     r#type: Option<String>,
     member: Option<String>,
 }
@@ -606,6 +742,10 @@ async fn del(Json(b): Json<DelReq>) -> Json<Value> {
         "DELETE",
         json!({ "key": key, "type": b.r#type, "member": b.member }),
     );
+    let kb = match key_bytes(&key, b.key_hex.as_deref()) {
+        Ok(k) => k,
+        Err(f) => return fail(&a, f).await,
+    };
     let mut c = match conn(&url).await {
         Ok(c) => c,
         Err(f) => return fail(&a, f).await,
@@ -614,12 +754,12 @@ async fn del(Json(b): Json<DelReq>) -> Json<Value> {
     // how many were removed: 0 means the member (or key) was not there
     let res: Result<i64, Failure> = async {
         Ok(match (b.member.as_deref(), b.r#type.as_deref()) {
-            (Some(m), Some("hash")) => c.hdel(&key, m).await?,
-            (Some(m), Some("zset")) => c.zrem(&key, m).await?,
-            (Some(m), Some("set")) => c.srem(&key, m).await?,
+            (Some(m), Some("hash")) => c.hdel(&kb, m).await?,
+            (Some(m), Some("zset")) => c.zrem(&kb, m).await?,
+            (Some(m), Some("set")) => c.srem(&kb, m).await?,
             (Some(m), Some("list")) => {
                 redis::cmd("LREM")
-                    .arg(&key)
+                    .arg(&kb)
                     .arg(1)
                     .arg(m)
                     .query_async(&mut c)
@@ -628,12 +768,12 @@ async fn del(Json(b): Json<DelReq>) -> Json<Value> {
             // a stream entry goes by its id
             (Some(id), Some("stream")) => {
                 redis::cmd("XDEL")
-                    .arg(&key)
+                    .arg(&kb)
                     .arg(id)
                     .query_async(&mut c)
                     .await?
             }
-            _ => c.del(&key).await?,
+            _ => c.del(&kb).await?,
         })
     }
     .await;
@@ -648,6 +788,8 @@ async fn del(Json(b): Json<DelReq>) -> Json<Value> {
 struct ExpireReq {
     url: Option<String>,
     key: Option<String>,
+    #[serde(default, rename = "keyHex")]
+    key_hex: Option<String>,
     ttl: Option<Value>,
 }
 
@@ -655,6 +797,10 @@ async fn expire(Json(b): Json<ExpireReq>) -> Json<Value> {
     let url = b.url.unwrap_or_default();
     let key = b.key.unwrap_or_default();
     let a = begin(&url, "EXPIRE", json!({ "key": key, "ttl": b.ttl }));
+    let kb = match key_bytes(&key, b.key_hex.as_deref()) {
+        Ok(k) => k,
+        Err(f) => return fail(&a, f).await,
+    };
     // a TTL that is not a whole number must never reach EXPIRE as 0, which deletes the key
     let ttl = match parse_ttl(b.ttl.as_ref()) {
         Ok(t) => t,
@@ -671,12 +817,12 @@ async fn expire(Json(b): Json<ExpireReq>) -> Json<Value> {
     };
     let res = if ttl < 0 {
         redis::cmd("PERSIST")
-            .arg(&key)
+            .arg(&kb)
             .query_async::<i64>(&mut c)
             .await
     } else {
         redis::cmd("EXPIRE")
-            .arg(&key)
+            .arg(&kb)
             .arg(ttl)
             .query_async::<i64>(&mut c)
             .await
@@ -711,6 +857,407 @@ struct CmdReq {
     args: Option<Vec<Value>>,
 }
 
+/// Commands that only read, for the AI assistant: a key's value, type and expiry, a bounded
+/// scan, and the server's own description. Anything that writes, blocks, runs a script,
+/// subscribes or reconfigures is not here; nor is PFCOUNT, which writes the count it caches
+/// back into the key.
+const READ_COMMANDS: [&str; 52] = [
+    "get",
+    "mget",
+    "strlen",
+    "getrange",
+    "exists",
+    "type",
+    "ttl",
+    "pttl",
+    "expiretime",
+    "hget",
+    "hmget",
+    "hgetall",
+    "hkeys",
+    "hvals",
+    "hlen",
+    "hexists",
+    "hstrlen",
+    "hscan",
+    "lrange",
+    "llen",
+    "lindex",
+    "smembers",
+    "scard",
+    "sismember",
+    "smismember",
+    "sscan",
+    "zrange",
+    "zrangebyscore",
+    "zrevrange",
+    "zrevrangebyscore",
+    "zrangebylex",
+    "zrevrangebylex",
+    "zscore",
+    "zmscore",
+    "zcard",
+    "zcount",
+    "zrank",
+    "zrevrank",
+    "zscan",
+    "xrange",
+    "xrevrange",
+    "xlen",
+    "xinfo",
+    "xpending",
+    "scan",
+    "dbsize",
+    "info",
+    "bitcount",
+    "object",
+    "lpos",
+    "srandmember",
+    "hrandfield",
+];
+
+/// The most elements one read for the assistant may bring back.
+const READ_ELEMENTS_MAX: i64 = 1000;
+/// The largest single value a read for the assistant fetches whole: Redis holds strings of up
+/// to 512 MB, and only the first 64 KB would reach the assistant anyway.
+const READ_VALUE_MAX: i64 = 1024 * 1024;
+
+/// `args` as they may run for the assistant: a scan's COUNT capped, and a read of a whole
+/// collection, or a range of one, refused when it would bring back more than
+/// [`READ_ELEMENTS_MAX`] elements (which would hold up Redis and fill memory before the answer
+/// is cut). Why not, otherwise.
+async fn bounded(c: &mut Conn, mut args: Vec<String>) -> Result<Vec<String>, String> {
+    // for the sizes asked all at once (MGET, HMGET); `c` itself goes to the one-at-a-time ones
+    let shared = c.clone();
+    let name = args[0].to_lowercase();
+    let key = args.get(1).cloned().unwrap_or_default();
+    // HSTRLEN takes the field as well
+    let field = args.get(2).cloned().unwrap_or_default();
+    let size = |cmd: &'static str| {
+        let key = key.clone();
+        let field = field.clone();
+        async move {
+            let mut q = redis::cmd(cmd);
+            q.arg(&key);
+            if cmd == "HSTRLEN" {
+                q.arg(&field);
+            }
+            q.query_async::<i64>(&mut *c)
+                .await
+                .map_err(|e| Failure::from(e).context(cmd).message())
+        }
+    };
+    let too_many = |n: i64, hint: &str| {
+        format!(
+            "{} would bring back {n} elements, more than {READ_ELEMENTS_MAX}; {hint}",
+            name.to_uppercase()
+        )
+    };
+    // the elements an index range covers in a collection of `len`
+    let span = |len: i64, start: &str, stop: &str| -> i64 {
+        let at = |i: i64| if i < 0 { (len + i).max(0) } else { i.min(len) };
+        match (start.parse::<i64>(), stop.parse::<i64>()) {
+            (Ok(a), Ok(b)) => (at(b).min(len - 1) - at(a) + 1).max(0),
+            _ => len,
+        }
+    };
+    let options = |from: usize, with_values: &[(&str, usize)]| options(&args, from, with_values);
+    // a count Redis reads as "no limit" (negative) or cannot read counts as everything
+    let count_at = |i: usize, len: i64| -> i64 {
+        match args.get(i).and_then(|v| v.parse::<i64>().ok()) {
+            Some(n) if n >= 0 => n.min(len),
+            _ => len,
+        }
+    };
+    let sub = args
+        .get(1)
+        .map(|a| a.to_ascii_lowercase())
+        .unwrap_or_default();
+    match name.as_str() {
+        "scan" | "hscan" | "sscan" | "zscan" => clamp_scan_counts(&mut args),
+        // what is known about a key, not its value
+        "object"
+            if !matches!(
+                sub.as_str(),
+                "encoding" | "idletime" | "freq" | "refcount" | "help"
+            ) =>
+        {
+            return Err("OBJECT reads only with ENCODING, IDLETIME, FREQ or REFCOUNT".into());
+        }
+        "xinfo" => {
+            if !matches!(sub.as_str(), "stream" | "groups" | "consumers" | "help") {
+                return Err("XINFO reads with STREAM, GROUPS or CONSUMERS".into());
+            }
+            // FULL lists entries and pending ones: COUNT (default 10) bounds them, 0 means all
+            let full = args.iter().skip(3).any(|a| a.eq_ignore_ascii_case("full"));
+            let count = options(3, &[("count", 1)])
+                .iter()
+                .rev()
+                .find(|(o, _)| o == "count")
+                .and_then(|(_, at)| args.get(*at).and_then(|v| v.parse::<i64>().ok()));
+            if full && matches!(count, Some(n) if n <= 0 || n > READ_ELEMENTS_MAX) {
+                return Err(format!("XINFO STREAM … FULL with COUNT 0 or more than {READ_ELEMENTS_MAX} lists every entry; give COUNT 100"));
+            }
+        }
+        // the extended form: key group [IDLE ms] start end count [consumer]
+        "xpending" if args.len() > 3 => {
+            let at = if args.get(3).is_some_and(|a| a.eq_ignore_ascii_case("idle")) {
+                7
+            } else {
+                5
+            };
+            match args.get(at).and_then(|v| v.parse::<i64>().ok()) {
+                Some(n) if (0..=READ_ELEMENTS_MAX).contains(&n) => {}
+                _ => {
+                    return Err(format!(
+                    "XPENDING lists at most {READ_ELEMENTS_MAX} entries: give a count up to that"
+                ))
+                }
+            }
+        }
+        "lpos" => {
+            // COUNT 0 is every match; MAXLEN bounds how far it looks, not what comes back
+            let count = options(3, &[("rank", 1), ("count", 1), ("maxlen", 1)])
+                .iter()
+                .rev()
+                .find(|(o, _)| o == "count")
+                .map(|(_, at)| args.get(*at).and_then(|v| v.parse::<i64>().ok()));
+            if let Some(c) = count {
+                let n = match c {
+                    Some(n) if n > 0 => n,
+                    _ => size("LLEN").await?,
+                };
+                if n > READ_ELEMENTS_MAX {
+                    return Err(too_many(n, "give COUNT 100"));
+                }
+            }
+        }
+        "srandmember" | "hrandfield" => {
+            // a negative count may repeat elements: its size is what comes back either way
+            if let Some(n) = args.get(2).and_then(|v| v.parse::<i64>().ok()) {
+                if n.unsigned_abs() > READ_ELEMENTS_MAX as u64 {
+                    return Err(too_many(n.abs(), "ask for fewer"));
+                }
+            }
+        }
+        "getrange" => {
+            let len = size("STRLEN").await?;
+            let n = span(
+                len,
+                args.get(2).map_or("0", |s| s),
+                args.get(3).map_or("-1", |s| s),
+            );
+            if n > READ_VALUE_MAX {
+                return Err(format!(
+                    "GETRANGE would bring back {n} bytes, more than {READ_VALUE_MAX}; read a part of it, e.g. GETRANGE key 0 65535"
+                ));
+            }
+        }
+        "mget" | "hmget" => {
+            if args.len() as i64 - 1 > READ_ELEMENTS_MAX {
+                return Err(format!(
+                    "{} of more than {READ_ELEMENTS_MAX} values; ask for fewer",
+                    name.to_uppercase()
+                ));
+            }
+            // each value's size, asked all at once; a key of another type reads as nothing
+            let (cmd, first) = if name == "mget" {
+                ("STRLEN", 1)
+            } else {
+                ("HSTRLEN", 2)
+            };
+            let sizes = futures_util::stream::iter(args[first..].iter().cloned().map(|item| {
+                let mut c = shared.clone();
+                let key = key.clone();
+                async move {
+                    let mut q = redis::cmd(cmd);
+                    if cmd == "HSTRLEN" {
+                        q.arg(&key);
+                    }
+                    q.arg(&item);
+                    q.query_async::<i64>(&mut c).await.unwrap_or(0)
+                }
+            }));
+            let total: i64 = futures_util::StreamExt::collect::<Vec<i64>>(
+                futures_util::StreamExt::buffered(sizes, IN_FLIGHT),
+            )
+            .await
+            .into_iter()
+            .sum();
+            if total > READ_VALUE_MAX {
+                return Err(format!(
+                    "{} would bring back {total} bytes, more than {READ_VALUE_MAX}; ask for fewer, or read part of a value with GETRANGE",
+                    name.to_uppercase()
+                ));
+            }
+        }
+        "get" | "hget" => {
+            let n = size(if name == "get" { "STRLEN" } else { "HSTRLEN" }).await?;
+            if n > READ_VALUE_MAX {
+                return Err(format!(
+                    "{} would bring back a value of {n} bytes, more than {READ_VALUE_MAX}; read part of it with GETRANGE key 0 65535",
+                    name.to_uppercase()
+                ));
+            }
+        }
+        "hgetall" | "hkeys" | "hvals" => {
+            let n = size("HLEN").await?;
+            if n > READ_ELEMENTS_MAX {
+                return Err(too_many(
+                    n,
+                    "use HSCAN with a COUNT, or HGET the fields you need",
+                ));
+            }
+        }
+        "smembers" => {
+            let n = size("SCARD").await?;
+            if n > READ_ELEMENTS_MAX {
+                return Err(too_many(n, "use SSCAN with a COUNT, or SISMEMBER"));
+            }
+        }
+        "lrange" => {
+            let len = size("LLEN").await?;
+            let n = span(
+                len,
+                args.get(2).map_or("0", |s| s),
+                args.get(3).map_or("-1", |s| s),
+            );
+            if n > READ_ELEMENTS_MAX {
+                return Err(too_many(n, "ask for a smaller range"));
+            }
+        }
+        "zrange" | "zrevrange" | "zrangebyscore" | "zrevrangebyscore" | "zrangebylex"
+        | "zrevrangebylex" => {
+            let len = size("ZCARD").await?;
+            let opts = options(4, &[("limit", 2)]);
+            let by_value = name.contains("byscore")
+                || name.contains("bylex")
+                || opts.iter().any(|(o, _)| o == "byscore" || o == "bylex");
+            let limit = opts
+                .iter()
+                .rev()
+                .find(|(o, _)| o == "limit")
+                .map(|(_, at)| at + 1);
+            let n = if by_value {
+                limit.map_or(len, |at| count_at(at, len))
+            } else {
+                span(
+                    len,
+                    args.get(2).map_or("0", |s| s),
+                    args.get(3).map_or("-1", |s| s),
+                )
+            };
+            if n > READ_ELEMENTS_MAX {
+                return Err(too_many(
+                    n,
+                    "ask for a smaller range, or add LIMIT offset count",
+                ));
+            }
+        }
+        "xrange" | "xrevrange" => {
+            let len = size("XLEN").await?;
+            let n = options(4, &[("count", 1)])
+                .iter()
+                .rev()
+                .find(|(o, _)| o == "count")
+                .map_or(len, |(_, at)| count_at(*at, len));
+            if n > READ_ELEMENTS_MAX {
+                return Err(too_many(n, "add COUNT 100"));
+            }
+        }
+        _ => {}
+    }
+    Ok(args)
+}
+
+/// The options of `args` from index `from`, read word by word with their values as Redis reads
+/// them: a key or a pattern named `count` or `limit` is not an option, and when an option comes
+/// twice the last one counts. `(option, index of its first value)` for each.
+fn options(args: &[String], from: usize, with_values: &[(&str, usize)]) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let mut i = from;
+    while i < args.len() {
+        let w = args[i].to_ascii_lowercase();
+        let n = with_values
+            .iter()
+            .find(|(o, _)| *o == w)
+            .map_or(0, |(_, n)| *n);
+        out.push((w, i + 1));
+        i += 1 + n;
+    }
+    out
+}
+
+/// A SCAN-family command with every COUNT cut to 1 ..= [`READ_ELEMENTS_MAX`].
+fn clamp_scan_counts(args: &mut [String]) {
+    let from = if args[0].eq_ignore_ascii_case("scan") {
+        2
+    } else {
+        3
+    };
+    let counts: Vec<usize> = options(args, from, &[("match", 1), ("count", 1), ("type", 1)])
+        .into_iter()
+        .filter(|(o, _)| o == "count")
+        .map(|(_, at)| at)
+        .collect();
+    for at in counts {
+        if let Some(v) = args.get_mut(at) {
+            let n = v.parse::<i64>().unwrap_or(READ_ELEMENTS_MAX);
+            *v = n.clamp(1, READ_ELEMENTS_MAX).to_string();
+        }
+    }
+}
+
+/// How long one read for the assistant may take.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run `args` when it is a command that only reads, within bounds (see [`bounded`]); why not
+/// otherwise.
+pub(crate) async fn read_command(url: String, args: Vec<String>) -> Json<Value> {
+    let name = args.first().map(|a| a.to_lowercase()).unwrap_or_default();
+    if READ_COMMANDS.contains(&name.as_str()) {
+        let checked = match conn(&url).await {
+            Ok(mut c) => bounded(&mut c, args.clone()).await,
+            Err(f) => Err(f.message()),
+        };
+        let args = match checked {
+            Ok(a) => a,
+            Err(why) => {
+                let a = begin(&url, "COMMAND (read)", json!(logged_args(&args)));
+                return fail(&a, Failure::Invalid(vec![why])).await;
+            }
+        };
+        let run = cmd(Json(CmdReq {
+            url: Some(url.clone()),
+            args: Some(args.iter().cloned().map(Value::String).collect()),
+        }));
+        return match tokio::time::timeout(READ_TIMEOUT, run).await {
+            Ok(out) => out,
+            Err(_) => {
+                let a = begin(&url, "COMMAND (read)", json!(logged_args(&args)));
+                fail(
+                    &a,
+                    Failure::Invalid(vec![format!(
+                        "no answer within {}s",
+                        READ_TIMEOUT.as_secs()
+                    )]),
+                )
+                .await
+            }
+        };
+    }
+    let a = begin(&url, "COMMAND (read)", json!(logged_args(&args)));
+    fail(
+        &a,
+        Failure::Invalid(vec![format!(
+            "{} is not one of the commands that only read: {}",
+            name.to_uppercase(),
+            READ_COMMANDS.join(", ").to_uppercase()
+        )]),
+    )
+    .await
+}
+
 async fn cmd(Json(b): Json<CmdReq>) -> Json<Value> {
     let url = b.url.unwrap_or_default();
     let strs = arg_strings(&b.args.unwrap_or_default());
@@ -728,11 +1275,95 @@ async fn cmd(Json(b): Json<CmdReq>) -> Json<Value> {
     }
     match command.query_async::<RedisValue>(&mut c).await {
         Ok(v) => {
-            let reply = resp_to_json(&v);
-            done(&a, reply.clone(), json!({ "reply": reply }))
+            let (reply, cut) = capped_reply(resp_to_json(&v));
+            let mut body = json!({ "reply": reply });
+            if let Some(bytes) = cut {
+                body["cut"] = json!(bytes);
+            }
+            done(&a, reply, body)
         }
         Err(e) => fail(&a, e.into()).await,
     }
+}
+
+/// The most of one reply sent to the window: a `KEYS *` or the GET of a 100 MB string is cut,
+/// not sent whole and drawn.
+const REPLY_MAX: usize = 1024 * 1024;
+
+/// `reply` within [`REPLY_MAX`] bytes as JSON: a string cut, a list cut to the elements that
+/// fit. The size it had in all when it was cut.
+fn capped_reply(reply: Value) -> (Value, Option<usize>) {
+    let size = reply.to_string().len();
+    if size <= REPLY_MAX {
+        return (reply, None);
+    }
+    let cut = match reply {
+        Value::String(t) => {
+            let mut end = REPLY_MAX.min(t.len());
+            while !t.is_char_boundary(end) {
+                end -= 1;
+            }
+            Value::String(t[..end].to_string())
+        }
+        Value::Array(items) => {
+            let mut used = 2;
+            let mut kept = Vec::new();
+            for it in items {
+                used += it.to_string().len() + 1;
+                if used > REPLY_MAX {
+                    break;
+                }
+                kept.push(it);
+            }
+            Value::Array(kept)
+        }
+        other => Value::String(other.to_string().chars().take(REPLY_MAX / 4).collect()),
+    };
+    (cut, Some(size))
+}
+
+/// How long one command in the Commands tab may wait for its reply.
+const CMD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Commands the Commands tab does not run: they turn the connection into a feed of pushed
+/// messages that never ends, which a list of replies cannot show.
+fn feed_only(name: &str) -> Option<&'static str> {
+    match name {
+        "subscribe" | "psubscribe" | "ssubscribe" | "unsubscribe" | "punsubscribe"
+        | "sunsubscribe" => Some(
+            "not run here: it turns the connection into a feed of messages; use the Pub / Sub tab",
+        ),
+        "monitor" => {
+            Some("not run here: MONITOR streams every command the server runs, without end")
+        }
+        "sync" | "psync" => Some("not run here: it starts a replication stream"),
+        _ => None,
+    }
+}
+
+/// Batches the window may still cancel, by the id it gave each.
+static BATCHES: once_cell::sync::Lazy<
+    std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Notify>>>,
+> = once_cell::sync::Lazy::new(Default::default);
+
+fn batches() -> std::sync::MutexGuard<'static, HashMap<String, std::sync::Arc<tokio::sync::Notify>>>
+{
+    BATCHES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Deserialize)]
+struct CancelReq {
+    id: Option<String>,
+}
+
+/// Stop the batch the window started with `id`: the command waiting now is dropped with its
+/// connection (which unblocks a BLPOP on the server), and the rest are not run.
+async fn cmd_cancel(Json(b): Json<CancelReq>) -> Json<Value> {
+    let found = b.id.as_deref().and_then(|id| batches().remove(id));
+    if let Some(n) = &found {
+        n.notify_one();
+    }
+    Json(json!({ "ok": true, "cancelled": found.is_some() }))
 }
 
 #[derive(Deserialize)]
@@ -761,7 +1392,8 @@ async fn children(Json(b): Json<ChildrenReq>) -> Json<Value> {
         Err(f) => return fail(&a, f).await,
     };
 
-    let pat = format!("{}*", prefix);
+    // the prefix matched literally: `?`, `[` or `*` in it are part of the name, not a pattern
+    let pat = format!("{}*", glob_escape(&prefix));
     let limits = ScanLimits {
         count: 1000,
         want: 5000,
@@ -772,24 +1404,30 @@ async fn children(Json(b): Json<ChildrenReq>) -> Json<Value> {
         Err(f) => return fail(&a, f).await,
     };
 
+    // Known gap: a segment that is not text is shown escaped and cannot be browsed into (the
+    // prefix sent back is text); its keys open from the level above, by their exact bytes.
+    // Left so because such names are rare and a byte prefix would need its own address.
     struct Seg {
-        seg: String,
+        seg: Vec<u8>,
         has_children: bool,
         is_key: bool,
         count: i64,
     }
-    let mut order: Vec<String> = Vec::new();
-    let mut map: HashMap<String, Seg> = HashMap::new();
+    let (pre, sep_b) = (prefix.as_bytes(), sep.as_bytes());
+    let mut order: Vec<Vec<u8>> = Vec::new();
+    let mut map: HashMap<Vec<u8>, Seg> = HashMap::new();
     for k in &keys {
-        let rest = &k[prefix.len().min(k.len())..];
-        let (name, is_leaf) = match rest.find(&sep) {
-            Some(i) => (rest[..i].to_string(), false),
-            None => (rest.to_string(), true),
+        let Some(rest) = k.strip_prefix(pre) else {
+            continue;
+        };
+        let (name, is_leaf) = match rest.windows(sep_b.len()).position(|w| w == sep_b) {
+            Some(i) => (rest[..i].to_vec(), false),
+            None => (rest.to_vec(), true),
         };
         let e = map.entry(name.clone()).or_insert_with(|| {
             order.push(name.clone());
             Seg {
-                seg: name.clone(),
+                seg: name,
                 has_children: false,
                 is_key: false,
                 count: 0,
@@ -804,37 +1442,37 @@ async fn children(Json(b): Json<ChildrenReq>) -> Json<Value> {
     }
     order.sort();
 
-    let mut type_of: HashMap<String, Result<String, String>> = HashMap::new();
+    // the type of every segment that is a key, asked all at once
+    let typed: Vec<Vec<u8>> = order
+        .iter()
+        .filter(|n| map[*n].is_key)
+        .map(|n| [pre, &map[n].seg[..]].concat())
+        .collect();
+    let mut types: HashMap<Vec<u8>, Result<String, String>> = typed
+        .iter()
+        .cloned()
+        .zip(key_types(&c, &typed).await)
+        .collect();
+    let mut children: Vec<Value> = Vec::with_capacity(order.len());
     for name in &order {
         let e = &map[name];
-        if e.is_key {
-            let full = format!("{}{}", prefix, e.seg);
-            let t = key_type(&mut c, &full).await;
-            type_of.insert(full, t);
+        let full = [pre, &e.seg[..]].concat();
+        let shown = key_entry(&full);
+        let mut obj = json!({
+            "seg": key_entry(&e.seg)["key"],
+            "hasChildren": e.has_children,
+            "isKey": e.is_key,
+            "count": e.count,
+            "full": shown["key"],
+        });
+        if let Some(h) = shown.get("keyHex") {
+            obj["fullHex"] = h.clone();
         }
+        if let Some(t) = types.remove(&full) {
+            put_type(&mut obj, t);
+        }
+        children.push(obj);
     }
-
-    let children: Vec<Value> = order
-        .iter()
-        .map(|name| {
-            let e = &map[name];
-            let full = format!("{}{}", prefix, e.seg);
-            let mut obj = json!({
-                "seg": e.seg,
-                "hasChildren": e.has_children,
-                "isKey": e.is_key,
-                "count": e.count,
-                "full": full,
-            });
-            if e.is_key {
-                put_type(
-                    &mut obj,
-                    type_of.remove(&full).unwrap_or_else(|| Ok("none".into())),
-                );
-            }
-            obj
-        })
-        .collect();
 
     done(
         &a,
@@ -906,7 +1544,7 @@ struct ExportReq {
 
 /// One key for an export: its entry, and what went wrong reading it, if anything. A key that
 /// fails keeps whatever was read, and says why in `error`.
-async fn export_key(c: &mut Conn, key: &str) -> (Value, Option<String>) {
+async fn export_key(c: &mut Conn, key: &[u8]) -> (Value, Option<String>) {
     let ty: String = match redis::cmd("TYPE").arg(key).query_async(c).await {
         Ok(t) => t,
         Err(e) => {
@@ -921,9 +1559,12 @@ async fn export_key(c: &mut Conn, key: &str) -> (Value, Option<String>) {
         Err(e) => errors.push(Failure::from(e).context("TTL").message()),
     }
     match read_value(c, key, &ty, None).await {
-        Ok((value, total, _)) => {
+        Ok((value, total, _, binary)) => {
             entry["value"] = value;
             entry["total"] = json!(total);
+            if binary {
+                entry["binary"] = json!(true);
+            }
         }
         Err(f) => errors.push(f.context("read value").message()),
     }
@@ -934,6 +1575,9 @@ async fn export_key(c: &mut Conn, key: &str) -> (Value, Option<String>) {
     entry["error"] = json!(why);
     (entry, Some(why))
 }
+
+/// Keys an export reads at once: each makes three or more requests of its own.
+const EXPORT_IN_FLIGHT: usize = 32;
 
 async fn export(Json(b): Json<ExportReq>) -> Json<Value> {
     let url = b.url.unwrap_or_default();
@@ -967,15 +1611,33 @@ async fn export(Json(b): Json<ExportReq>) -> Json<Value> {
         Err(f) => return fail(&a, f).await,
     };
 
-    let slice: Vec<String> = keys.iter().take(cap).cloned().collect();
+    let slice = &keys[..keys.len().min(cap)];
     let mut data = serde_json::Map::new();
     let mut failed: Vec<Value> = Vec::new();
-    for k in &slice {
-        let (entry, why) = export_key(&mut c, k).await;
-        if let Some(why) = why {
-            failed.push(json!({ "key": k, "error": why }));
+    // each key's reads (TYPE, TTL, the value) one after another, many keys at once
+    let reads = futures_util::stream::iter(slice.iter().cloned().map(|k| {
+        let mut c = c.clone();
+        async move { export_key(&mut c, &k).await }
+    }));
+    let read: Vec<(Value, Option<String>)> = futures_util::StreamExt::collect(
+        futures_util::StreamExt::buffered(reads, EXPORT_IN_FLIGHT),
+    )
+    .await;
+    for (k, (mut entry, why)) in slice.iter().zip(read) {
+        let named = key_entry(k);
+        let name = named["key"].as_str().unwrap_or_default().to_string();
+        if let Some(h) = named.get("keyHex") {
+            entry["keyHex"] = h.clone();
         }
-        data.insert(k.clone(), entry);
+        if let Some(why) = why {
+            failed.push(json!({ "key": name, "error": why }));
+        }
+        // a name that is not text is shown escaped, and could be spelled like a text key
+        if data.contains_key(&name) {
+            failed.push(json!({ "key": name, "error": "another exported key is shown with the same name; open it from the key list" }));
+            continue;
+        }
+        data.insert(name, entry);
     }
 
     let truncated = keys.len() > cap || cur != "0";
@@ -995,6 +1657,8 @@ async fn export(Json(b): Json<ExportReq>) -> Json<Value> {
 struct CmdBatchReq {
     url: Option<String>,
     argvs: Option<Vec<Vec<Value>>>,
+    /// The window's own id for this batch, for `/cmd-cancel`.
+    id: Option<String>,
 }
 
 async fn cmd_batch(Json(b): Json<CmdBatchReq>) -> Json<Value> {
@@ -1005,37 +1669,91 @@ async fn cmd_batch(Json(b): Json<CmdBatchReq>) -> Json<Value> {
         .map(|argv| logged_args(&arg_strings(argv)))
         .collect();
     let a = begin(&url, "BATCH", json!(logged));
+    // a failure of the whole batch still names its commands, passwords masked, for the history
+    let failed_with = |mut out: Json<Value>| {
+        out.0["argvs"] = json!(logged);
+        out
+    };
     if argvs.is_empty() {
-        return fail(&a, Failure::Invalid(vec!["no commands".into()])).await;
+        return failed_with(fail(&a, Failure::Invalid(vec!["no commands".into()])).await);
     }
     let mut c = match conn(&url).await {
         Ok(c) => c,
-        Err(f) => return fail(&a, f).await,
+        Err(f) => return failed_with(fail(&a, f).await),
     };
+    let stop = std::sync::Arc::new(tokio::sync::Notify::new());
+    let id = b.id.filter(|i| !i.is_empty());
+    if let Some(id) = &id {
+        batches().insert(id.clone(), stop.clone());
+    }
     let mut results: Vec<Value> = Vec::with_capacity(argvs.len());
+    let mut cancelled = false;
+    // why the commands left are not run, once one is
+    let mut skip: Option<String> = None;
     for (argv, shown) in argvs.iter().zip(&logged) {
+        if let Some(why) = &skip {
+            results.push(json!({ "argv": shown, "ok": false, "error": why, "ms": 0 }));
+            continue;
+        }
         if argv.is_empty() {
             results.push(json!({ "argv": shown, "ok": false, "error": "empty command", "ms": 0 }));
             continue;
         }
         let strs = arg_strings(argv);
+        if let Some(why) = feed_only(&strs[0].to_ascii_lowercase()) {
+            results.push(json!({ "argv": shown, "ok": false, "error": why, "ms": 0 }));
+            continue;
+        }
         let mut command = redis::cmd(&strs[0]);
         for arg in &strs[1..] {
             command.arg(arg);
         }
         let t0 = Instant::now();
-        let r = command.query_async::<RedisValue>(&mut c).await;
+        let r = tokio::select! {
+            r = tokio::time::timeout(CMD_TIMEOUT, command.query_async::<RedisValue>(&mut c)) => Some(r),
+            _ = stop.notified() => None,
+        };
         let ms = t0.elapsed().as_millis();
         match r {
-            Ok(v) => results.push(json!({ "argv": shown, "ok": true, "reply": resp_to_json(&v), "ms": ms })),
-            Err(e) => results.push(json!({ "argv": shown, "ok": false, "error": Failure::from(e).message(), "ms": ms })),
+            Some(Ok(Ok(v))) => {
+                let (reply, cut) = capped_reply(resp_to_json(&v));
+                let mut row = json!({ "argv": shown, "ok": true, "reply": reply, "ms": ms });
+                if let Some(bytes) = cut {
+                    row["cut"] = json!(bytes);
+                }
+                results.push(row);
+            }
+            Some(Ok(Err(e))) => results.push(json!({ "argv": shown, "ok": false, "error": Failure::from(e).message(), "ms": ms })),
+            stopped => {
+                let why = if stopped.is_none() {
+                    cancelled = true;
+                    skip = Some("not run: the batch was cancelled".into());
+                    "cancelled: the connection was closed, so the server stops waiting on it".to_string()
+                } else {
+                    format!(
+                        "no reply within {} s: stopped (a blocking command such as BLPOP … 0 waits on the server until something arrives)",
+                        CMD_TIMEOUT.as_secs()
+                    )
+                };
+                results.push(json!({ "argv": shown, "ok": false, "error": why, "ms": ms }));
+                // the command still waits on the server: the rest go on a connection of their own
+                if !cancelled {
+                    match conn(&url).await {
+                        Ok(fresh) => c = fresh,
+                        Err(f) => skip = Some(format!("not run: could not connect again after that: {}", f.message())),
+                    }
+                }
+            }
         }
+    }
+    if let Some(id) = &id {
+        batches().remove(id);
     }
     let ok = results.iter().filter(|r| r["ok"] == true).count();
     done(
         &a,
-        json!({ "ok": ok, "failed": results.len() - ok }),
-        json!({ "results": results }),
+        json!({ "ok": ok, "failed": results.len() - ok, "cancelled": cancelled }),
+        json!({ "results": results, "cancelled": cancelled }),
     )
 }
 
@@ -1067,9 +1785,41 @@ async fn publish(Json(b): Json<PublishReq>) -> Json<Value> {
 
 #[derive(Deserialize)]
 struct SubQuery {
+    /// From `POST /subscribe`: the connection and channels it stands for.
+    token: Option<String>,
+}
+
+#[derive(Deserialize, Clone)]
+struct SubReq {
     url: Option<String>,
     channels: Option<String>,
     pattern: Option<String>,
+}
+
+/// Subscriptions asked for and not yet opened, by token: the URL (password and all) goes in a
+/// POST body, and the stream's own GET (an EventSource can send nothing else) carries only the
+/// token, so the password is never in a URL that a log or a history could keep.
+static SUB_TOKENS: once_cell::sync::Lazy<std::sync::Mutex<HashMap<String, (Instant, SubReq)>>> =
+    once_cell::sync::Lazy::new(Default::default);
+
+/// How long a subscription token may wait to be opened.
+const SUB_TOKEN_TTL: Duration = Duration::from_secs(60);
+
+/// The subscription a token stands for: once, and only while fresh.
+fn take_sub_token(token: Option<&str>) -> Option<SubReq> {
+    let (at, req) = SUB_TOKENS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(token?)?;
+    (at.elapsed() < SUB_TOKEN_TTL).then_some(req)
+}
+
+async fn subscribe_start(Json(b): Json<SubReq>) -> Json<Value> {
+    let token = uuid::Uuid::new_v4().to_string();
+    let mut all = SUB_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|_, (at, _)| at.elapsed() < SUB_TOKEN_TTL);
+    all.insert(token.clone(), (Instant::now(), b));
+    Json(json!({ "ok": true, "token": token }))
 }
 
 /// A pub/sub payload as `{ message, encoding }`: the text when it is UTF-8, otherwise base64
@@ -1187,6 +1937,11 @@ async fn error_event(a: &Attempt, f: Failure) -> Event {
 async fn subscribe(
     Query(q): Query<SubQuery>,
 ) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
+    let q = take_sub_token(q.token.as_deref()).unwrap_or(SubReq {
+        url: None,
+        channels: None,
+        pattern: None,
+    });
     let raw = q.url.unwrap_or_default();
     let url = normalize(&raw);
     let channels: Vec<String> = q
@@ -1204,6 +1959,13 @@ async fn subscribe(
     let a = begin(&raw, what, json!(channels));
 
     tokio::spawn(async move {
+        if raw.trim().is_empty() {
+            let gone = Failure::Invalid(vec![
+                "the subscription was not found or has expired: press Connect again".into(),
+            ]);
+            let _ = tx.send(error_event(&a, gone).await).await;
+            return;
+        }
         let client = match redis::Client::open(url) {
             Ok(c) => c,
             Err(e) => {
@@ -1249,8 +2011,45 @@ async fn subscribe(
     Sse::new(stream)
 }
 
+/// Entry points for the fuzz targets in `fuzz/`: built only by `cargo fuzz` (`--cfg fuzzing`).
+#[cfg(fuzzing)]
+pub mod fuzz {
+    pub fn options_and_counts(args: &[String]) {
+        let _ = super::options(args, 1, &[("count", 1), ("match", 1), ("type", 1)]);
+        let mut a = args.to_vec();
+        super::clamp_scan_counts(&mut a);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn every_scan_count_is_cut_wherever_it_comes() {
+        let cut = |a: &[&str]| {
+            let mut v: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+            clamp_scan_counts(&mut v);
+            v
+        };
+        assert_eq!(
+            cut(&["SCAN", "0", "MATCH", "count", "COUNT", "100000000"])[5],
+            "1000"
+        );
+        assert_eq!(
+            cut(&["SCAN", "0", "MATCH", "count", "COUNT", "100000000"])[3],
+            "count"
+        );
+        let twice = cut(&["SCAN", "0", "COUNT", "5", "COUNT", "100000000"]);
+        assert_eq!((twice[3].as_str(), twice[5].as_str()), ("5", "1000"));
+        // a key named count is the key, not the option
+        let h = cut(&["HSCAN", "count", "0", "COUNT", "100000000"]);
+        assert_eq!(
+            (h[1].as_str(), h[2].as_str(), h[4].as_str()),
+            ("count", "0", "1000")
+        );
+        assert_eq!(cut(&["SCAN", "0", "COUNT", "-5"])[3], "1");
+        assert_eq!(cut(&["SCAN", "0", "COUNT", "x"])[3], "1000");
+    }
 
     #[test]
     fn a_ttl_typo_never_becomes_expire_0() {
@@ -1286,13 +2085,42 @@ mod tests {
             RedisValue::Array(vec![bulk("2-0"), RedisValue::Array(vec![])]),
         ]);
         assert_eq!(
-            Value::Array(stream_entries(&raw)),
+            Value::Array(stream_entries(&raw, &mut false)),
             json!([
                 { "id": "1-0", "fields": [["a", "1"], ["b", "2"]] },
                 { "id": "2-0", "fields": [] }
             ])
         );
-        assert!(stream_entries(&RedisValue::Nil).is_empty());
+        assert!(stream_entries(&RedisValue::Nil, &mut false).is_empty());
+    }
+
+    #[test]
+    fn a_name_that_is_not_text_carries_its_bytes_and_is_addressed_by_them() {
+        // a text key spelled like an escaped name stays apart from the bytes it looks like
+        assert_eq!(key_entry(b"a\\xff"), json!({ "key": "a\\xff" }));
+        let binary = key_entry(&[b'a', 0xff]);
+        assert_eq!(binary, json!({ "key": "a\\xff", "keyHex": "61ff" }));
+        assert_eq!(key_bytes("a\\xff", Some("61ff")).unwrap(), vec![b'a', 0xff]);
+        assert_eq!(key_bytes("a\\xff", None).unwrap(), b"a\\xff".to_vec());
+        assert!(key_bytes("x", Some("zz")).is_err());
+    }
+
+    #[test]
+    fn a_prefix_is_matched_literally() {
+        assert_eq!(glob_escape("a?b[1]*\\:"), "a\\?b\\[1\\]\\*\\\\:");
+        assert_eq!(glob_escape("user:é"), "user:é");
+    }
+
+    #[test]
+    fn a_binary_stream_field_is_escaped_and_flagged() {
+        let raw = RedisValue::Array(vec![RedisValue::Array(vec![
+            bulk("1-0"),
+            RedisValue::Array(vec![RedisValue::BulkString(vec![0xff]), bulk("v")]),
+        ])]);
+        let mut binary = false;
+        let page = stream_entries(&raw, &mut binary);
+        assert_eq!(page[0]["fields"], json!([["\\xff", "v"]]));
+        assert!(binary);
     }
 
     #[test]
@@ -1301,7 +2129,10 @@ mod tests {
             bulk("1-0"),
             RedisValue::Array(vec![bulk("a")]),
         ])]);
-        assert_eq!(stream_entries(&raw)[0]["fields"], json!([["a", null]]));
+        assert_eq!(
+            stream_entries(&raw, &mut false)[0]["fields"],
+            json!([["a", null]])
+        );
     }
 
     #[test]
@@ -1396,6 +2227,49 @@ mod tests {
             vec!["ACL", "SETUSER", "bob", "on", ">•••", "~*"]
         );
         assert_eq!(a(&["GET", "auth"]), vec!["GET", "auth"]);
+    }
+
+    #[test]
+    fn a_huge_reply_is_cut_not_sent_whole() {
+        let (small, cut) = capped_reply(json!("ok"));
+        assert_eq!((small, cut), (json!("ok"), None));
+        let big = "x".repeat(REPLY_MAX * 3);
+        let (v, cut) = capped_reply(json!(big));
+        assert_eq!(v.as_str().unwrap().len(), REPLY_MAX);
+        assert_eq!(cut, Some(REPLY_MAX * 3 + 2));
+        let keys: Vec<Value> = (0..200_000)
+            .map(|i| json!(format!("key:{i:010}")))
+            .collect();
+        let (v, cut) = capped_reply(Value::Array(keys));
+        assert!(v.to_string().len() <= REPLY_MAX && cut.is_some());
+        assert_eq!(
+            v[0], "key:0000000000",
+            "the first elements are kept, in order"
+        );
+    }
+
+    #[test]
+    fn a_feed_command_is_pointed_elsewhere() {
+        assert!(feed_only("subscribe").unwrap().contains("Pub / Sub"));
+        assert!(feed_only("monitor").is_some());
+        assert!(feed_only("get").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_subscription_token_opens_once_and_carries_the_url() {
+        let Json(r) = subscribe_start(Json(SubReq {
+            url: Some("redis://:pw@127.0.0.1:1".into()),
+            channels: Some("a".into()),
+            pattern: None,
+        }))
+        .await;
+        let token = r["token"].as_str().unwrap().to_string();
+        assert_eq!(
+            take_sub_token(Some(&token)).unwrap().url.as_deref(),
+            Some("redis://:pw@127.0.0.1:1")
+        );
+        assert!(take_sub_token(Some(&token)).is_none(), "used once");
+        assert!(take_sub_token(Some("made-up")).is_none());
     }
 
     #[tokio::test]

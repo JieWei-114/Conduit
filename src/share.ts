@@ -1,3 +1,4 @@
+import { BigNumber } from './json';
 import { maskSecrets } from './vars';
 
 export const MASK = '•••';
@@ -98,6 +99,16 @@ export function maskHeaderLines(text: string): string {
     .join('\n');
 }
 
+/**
+ * Protobuf text (`name: "value"`, as a gRPC answer decoded from a .proto reads) with the values of
+ * credential-named fields blanked, at any depth.
+ */
+export function maskProtoText(text: string): string {
+  return text.replace(/^(\s*)([A-Za-z_][\w.]*)(\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s{}\[\]#]+)/gm, (m, pad: string, name: string, sep: string) =>
+    isSensitiveHeader(name) ? `${pad}${name}${sep}"${MASK}"` : m,
+  );
+}
+
 /** A header value with its credential blanked, keeping an auth scheme word: `Bearer •••`. */
 export function maskHeaderValue(name: string, value: string): string {
   if (!isSensitiveHeader(name)) return value;
@@ -111,6 +122,7 @@ export function maskHeaders(h: Record<string, string>): Record<string, string> {
 /** Masks inside the data, never its JSON text, so a secret like `true` cannot break the JSON. */
 export function maskDeep(value: unknown, secrets: string[], blankKeys = false): unknown {
   if (typeof value === 'string') return maskSecrets(value, secrets);
+  if (value instanceof BigNumber) return value;
   if (Array.isArray(value)) return value.map((v) => maskDeep(v, secrets, blankKeys));
   if (value && typeof value === 'object') {
     return Object.fromEntries(

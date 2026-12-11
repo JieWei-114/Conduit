@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Empty, Section } from './ui';
+import { AiReadToggle, Empty, Section } from './ui';
 import { OutputView } from './OutputView';
 import { SaveAs } from './SaveAs';
 import { SecretField } from './SecretField';
@@ -7,6 +7,8 @@ import { useArmedConfirm } from './useArmedConfirm';
 import { useFlash } from './useFlash';
 import { VarList, withoutSecretValues } from './VarList';
 import { provides, setSavedRecipes, useSavedRecipes, type SavedRecipe, type Var } from './vars';
+import { PUT_BACK, REPLACED, reportAiResult, useAiHeld, type AiTag } from './ai';
+import { AiNote } from './AiNote';
 import {
   groupOps,
   hasLiteral,
@@ -128,12 +130,35 @@ function fromStarter(st: Starter, ops: OpSpec[]): Draft {
   };
 }
 
-export default function RecipeEditor({ starter }: { starter?: { id: string; n: number } | null }) {
+/** A recipe's content as compared for a permission: its steps without the editor's ids. */
+const contentOf = (d: Draft) => JSON.stringify({ input: d.input, vars: d.vars, steps: d.steps.map(({ op, params, disabled }) => ({ op, params, disabled: !!disabled })) });
+
+export default function RecipeEditor({
+  starter,
+  prepared,
+}: {
+  starter?: { id: string; n: number } | null;
+  /** A recipe the AI assistant prepared, for the user to check and save. */
+  prepared?: { tag: AiTag; draft: Draft; n: number } | null;
+}) {
   const [ops, setOps] = useState<OpSpec[] | null>(null);
   const [catalogError, setCatalogError] = useState('');
   const [draft, setDraft] = useState<Draft>(() => withIds({ ...EMPTY, ...load<Partial<Draft>>(LS_DRAFT, {}) }));
   const saved = useSavedRecipes();
   const [picked, setPicked] = useState('');
+  const [aiTag, setAiTag] = useState<AiTag | null>(null);
+  // what was here before the assistant's recipe, for the user to put back
+  const [before, setBefore] = useState<{ draft: Draft; picked: string } | null>(null);
+  useAiHeld('utils', [aiTag], () => setAiTag(null));
+  useEffect(() => {
+    if (!prepared) return;
+    if (aiTag) reportAiResult(aiTag, REPLACED);
+    else setBefore({ draft, picked });
+    setPicked('');
+    setDraft(withIds({ ...EMPTY, ...prepared.draft }));
+    setAiTag(prepared.tag);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prepared?.n]);
   const [result, setResult] = useState<RecipeResult | null>(null);
   // the step ids the result was computed for, so a reordered card never shows another's output
   const [resultIds, setResultIds] = useState<string[]>([]);
@@ -264,6 +289,7 @@ export default function RecipeEditor({ starter }: { starter?: { id: string; n: n
           {saved.map((s) => (
             <option key={s.name} value={s.name}>
               {s.name}
+              {s.aiRun ? ' (AI can run)' : ''}
             </option>
           ))}
         </select>
@@ -275,10 +301,17 @@ export default function RecipeEditor({ starter }: { starter?: { id: string; n: n
               setReplacing(name);
               return { keepOpen: `"${name}" already exists. Press Save again to replace it.` };
             }
-            persistSaved([...saved.filter((s) => s.name !== name), { name, draft }]);
+            // the assistant's permission holds only for what the user saw it allowed
+            const old = saved.find((s) => s.name === name);
+            const aiRun = !!old?.aiRun && contentOf(old.draft) === contentOf(draft);
+            persistSaved([...saved.filter((s) => s.name !== name), { name, draft, aiRun }]);
             setPicked(name);
             setReplacing('');
-            return `Saved "${name}", secrets included`;
+            if (aiTag) {
+              reportAiResult(aiTag, { saved: name });
+              setAiTag(null);
+            }
+            return old?.aiRun && !aiRun ? `Saved "${name}"; changed, so the AI assistant may no longer run it until you allow it again` : `Saved "${name}", secrets included`;
           }}
           onMessage={flash}
         />
@@ -309,7 +342,49 @@ export default function RecipeEditor({ starter }: { starter?: { id: string; n: n
           New
         </button>
       </div>
-      <div className="hint">Saved recipes keep their secrets in conduit-data.json; the working draft does not.</div>
+      {picked && (() => {
+        // a permission is for the recipe as saved: with changes on screen, it waits for Save
+        const s = saved.find((x) => x.name === picked);
+        const changed = !!s && contentOf(s.draft as Draft) !== contentOf(draft);
+        return (
+          <AiReadToggle
+            name={picked}
+            label="AI can run"
+            checked={!!s?.aiRun}
+            disabled={changed}
+            onChange={(on) => persistSaved(saved.map((x) => (x.name === picked ? { ...x, aiRun: on } : x)))}
+            hint={
+              changed
+                ? 'Save your changes first: this is for the recipe as saved.'
+                : s?.aiRun
+                  ? `The assistant may run "${picked}" (recipe_run) with an input it gives, and gets the output; never the recipe's keys. Saving it changed takes this back.`
+                  : 'The assistant cannot run it; it can only prepare a new recipe for you to check.'
+            }
+          />
+        );
+      })()}
+      <div className="hint">Saved recipes keep their secret values in the Keychain; the working draft keeps none.</div>
+      {aiTag && (
+        <AiNote
+          tag={aiTag}
+          putBack={
+            before && (contentOf(before.draft) !== contentOf(EMPTY) || before.picked)
+              ? {
+                  label: 'Put back my recipe',
+                  onClick: () => {
+                    setDraft(before.draft);
+                    setPicked(before.picked);
+                    reportAiResult(aiTag, PUT_BACK);
+                    setAiTag(null);
+                    setBefore(null);
+                  },
+                }
+              : null
+          }
+        >
+          Check each step and fill in any secret, then Save it under a name.
+        </AiNote>
+      )}
       {message && <div className="toast">{message}</div>}
       {asked && (
         <div className="inline mt-2">

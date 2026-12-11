@@ -3,10 +3,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{routing::post, Json, Router};
-use hickory_resolver::config::{ResolverConfig, ResolverOpts};
-use hickory_resolver::error::{ResolveError, ResolveErrorKind};
+use hickory_resolver::config::{ResolverConfig, GOOGLE};
+use hickory_resolver::lookup::Lookup;
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::net::{DnsError, NetError, NoRecords};
 use hickory_resolver::proto::op::ResponseCode;
-use hickory_resolver::TokioAsyncResolver;
+use hickory_resolver::proto::rr::{RData, RecordType};
+use hickory_resolver::TokioResolver;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
@@ -17,6 +20,8 @@ use super::attempt::{self, Attempt, Reply};
 const TCP_TIMEOUT_MS: u64 = 5000;
 const TLS_TIMEOUT_MS: u64 = 8000;
 const PING_TIMEOUT_MS: u64 = 8000;
+/// How long each DNS record lookup may take: they run at once, so this is the whole check's too.
+const DNS_TIMEOUT_MS: u64 = 6000;
 
 pub fn routes() -> Router {
     Router::new()
@@ -33,9 +38,9 @@ struct TcpReq {
 }
 
 async fn tcp(Json(req): Json<TcpReq>) -> Json<Value> {
-    let host = req.host.unwrap_or_default();
-    let host = host.trim();
-    let port = req.port.unwrap_or(0);
+    let (host, given) = split_target(&req.host.unwrap_or_default());
+    let host = host.as_str();
+    let port = req.port.filter(|p| *p != 0).or(given).unwrap_or(0);
     if host.is_empty() || port == 0 {
         return Json(json!({ "ok": false, "error": "host and port required" }));
     }
@@ -54,7 +59,13 @@ async fn tcp(Json(req): Json<TcpReq>) -> Json<Value> {
     )
     .await
     {
-        Ok(Ok(_)) => Json(json!({ "ok": true, "open": true, "ms": t0.elapsed().as_millis() })),
+        // which address answered: a name with several A and AAAA records may reach any of them
+        Ok(Ok(stream)) => Json(json!({
+            "ok": true,
+            "open": true,
+            "ms": t0.elapsed().as_millis(),
+            "peer": stream.peer_addr().ok().map(|a| a.to_string()),
+        })),
         Ok(Err(e)) => {
             let (detail, log) = att.failed("connect", &e, false, TCP_TIMEOUT_MS).await;
             Json(
@@ -78,6 +89,39 @@ async fn tcp(Json(req): Json<TcpReq>) -> Json<Value> {
     }
 }
 
+/// What a host field holds as the host alone, and the port it names: a pasted URL
+/// (`https://api.x.com/health` → `api.x.com`, 443), `host:443`, `[::1]:8443`, `user@host`. A bare
+/// IPv6 address (`::1`) is a host, not a host and a port.
+pub fn split_target(input: &str) -> (String, Option<u16>) {
+    let mut s = input.trim();
+    let mut port = None;
+    if let Some((scheme, rest)) = s.split_once("://") {
+        port = match scheme.to_ascii_lowercase().as_str() {
+            "https" | "wss" => Some(443),
+            "http" | "ws" => Some(80),
+            _ => None,
+        };
+        s = rest;
+    }
+    s = s.split(['/', '?', '#']).next().unwrap_or("");
+    if let Some((_, host)) = s.rsplit_once('@') {
+        s = host;
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let named = after.strip_prefix(':').and_then(|p| p.parse().ok());
+            return (host.to_string(), named.or(port));
+        }
+    }
+    match s.split_once(':') {
+        Some((host, p)) if !p.contains(':') => match p.parse::<u16>() {
+            Ok(n) => (host.to_string(), Some(n)),
+            Err(_) => (s.to_string(), port),
+        },
+        _ => (s.to_string(), port),
+    }
+}
+
 /// `host:port`, with an IPv6 literal in brackets.
 fn host_port(host: &str, port: u16) -> String {
     let h = host.trim_matches(['[', ']']);
@@ -95,12 +139,11 @@ struct TlsReq {
 }
 
 async fn tls(Json(req): Json<TlsReq>) -> Json<Value> {
-    let host = req.host.unwrap_or_default();
-    let host = host.trim().to_string();
+    let (host, given) = split_target(&req.host.unwrap_or_default());
     if host.is_empty() {
         return Json(json!({ "ok": false, "error": "host required" }));
     }
-    let port = req.port.unwrap_or(443);
+    let port = req.port.filter(|p| *p != 0).or(given).unwrap_or(443);
     let t0 = Instant::now();
     let target = format!("https://{}", host_port(&host, port));
     let att = Attempt::start("TLS", &target, HashMap::new(), Value::Null, 0);
@@ -154,10 +197,12 @@ async fn tls_probe(host: String, port: u16) -> Result<Value, TlsFailure> {
     // Accept any cert so it can always be inspected; trust is judged separately below.
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = ClientConfig::builder()
+    let mut config = ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAll))
         .with_no_client_auth();
+    // offered as a browser would, so the answer says whether the server speaks HTTP/2
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
     let bare = host.trim_matches(['[', ']']).to_string();
     let server_name =
@@ -176,24 +221,114 @@ async fn tls_probe(host: String, port: u16) -> Result<Value, TlsFailure> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let certs = tls_state
+    let alpn = tls_state
+        .alpn_protocol()
+        .map(|p| String::from_utf8_lossy(p).into_owned());
+    let cipher = tls_state
+        .negotiated_cipher_suite()
+        .map(|c| format!("{:?}", c.suite()));
+    let certs: Vec<_> = tls_state
         .peer_certificates()
-        .ok_or_else(|| ("handshake", vec!["no peer certificate".to_string()]))?;
+        .ok_or_else(|| ("handshake", vec!["no peer certificate".to_string()]))?
+        .iter()
+        .map(|c| c.clone().into_owned())
+        .collect();
     let leaf = certs
         .first()
         .ok_or_else(|| ("handshake", vec!["empty certificate chain".to_string()]))?;
 
-    // Verified against the Mozilla root list bundled in conduit (webpki-roots), not the OS store.
-    let (authorized, auth_error) = verify_chain(&roots, certs, &bare);
+    // what public clients trust: the Mozilla root list bundled in conduit (webpki-roots)
+    let (authorized, auth_error) = verify_chain(&roots, &certs, &bare);
+    // what this Mac trusts: its keychains, an internal or corporate CA the user added included
+    let (os_trusted, os_error) = verify_with_os(certs.clone(), bare.clone()).await;
 
     let mut v =
         parse_cert(leaf.as_ref(), authorized, auth_error).map_err(|e| ("certificate", vec![e]))?;
+    v["osTrusted"] = json!(os_trusted);
+    v["osError"] = json!(os_error);
     v["tcpMs"] = json!(tcp_ms);
     v["handshakeMs"] = json!(handshake_ms);
     v["protocol"] = json!(protocol);
+    v["alpn"] = json!(alpn);
+    v["cipher"] = json!(cipher);
     v["chainLength"] = json!(certs.len());
+    v["chain"] = json!(certs
+        .iter()
+        .map(|c| chain_entry(c.as_ref()))
+        .collect::<Vec<_>>());
     v["trustStore"] = json!("Mozilla root list (webpki-roots)");
     Ok(v)
+}
+
+/// Whether macOS trusts the chain for `host`, as other programs on this Mac would judge it, and
+/// why not. Run off the async threads: the system's evaluation blocks, and may look up
+/// revocation.
+async fn verify_with_os(
+    certs: Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
+    host: String,
+) -> (bool, String) {
+    use tokio_rustls::rustls::client::danger::ServerCertVerifier;
+    use tokio_rustls::rustls::pki_types::{ServerName, UnixTime};
+    let judged = tokio::task::spawn_blocking(move || {
+        // ring, as installed in `serve` (see the note there)
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier =
+            rustls_platform_verifier::Verifier::new(provider).map_err(|e| attempt::describe(&e))?;
+        let name = ServerName::try_from(host).map_err(|e| attempt::describe(&e))?;
+        verifier
+            .verify_server_cert(&certs[0], &certs[1..], &name, &[], UnixTime::now())
+            .map(|_| ())
+            .map_err(|e| cert_error(&e))
+    })
+    .await;
+    match judged {
+        Ok(Ok(())) => (true, String::new()),
+        Ok(Err(e)) => (false, e),
+        Err(e) => (false, attempt::describe(&e)),
+    }
+}
+
+/// Why a chain was not trusted, in words: the verifier's own reason without rustls' wrapping
+/// (`invalid peer certificate: Other(OtherError(…))`), the usual ones said plainly.
+fn cert_error(e: &tokio_rustls::rustls::Error) -> String {
+    use tokio_rustls::rustls::{CertificateError, Error};
+    match e {
+        Error::InvalidCertificate(CertificateError::UnknownIssuer) => {
+            "issued by a CA it does not know".into()
+        }
+        Error::InvalidCertificate(CertificateError::Other(o)) => {
+            let why = o.to_string();
+            match why.as_str() {
+                "CaUsedAsEndEntity" => {
+                    "self-signed: a CA certificate served as the server's own".into()
+                }
+                _ => why,
+            }
+        }
+        Error::InvalidCertificate(c) => c.to_string(),
+        other => attempt::describe(other),
+    }
+}
+
+/// One certificate of the chain as served: whom it is for and who issued it.
+fn chain_entry(der: &[u8]) -> Value {
+    use x509_parser::prelude::*;
+    match X509Certificate::from_der(der) {
+        Ok((_, c)) => {
+            json!({ "subject": common_name(c.subject()), "issuer": common_name(c.issuer()) })
+        }
+        Err(_) => json!({ "subject": "(unreadable)", "issuer": "" }),
+    }
+}
+
+/// A name's common name, else the whole name written out.
+fn common_name(n: &x509_parser::x509::X509Name<'_>) -> String {
+    n.iter_common_name()
+        .next()
+        .and_then(|a| a.as_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| n.to_string())
 }
 
 fn verify_chain(
@@ -211,16 +346,18 @@ fn verify_chain(
         Err(e) => return (false, super::attempt::describe(&e)),
     };
     let now = UnixTime::now();
+    // ring, as installed in `serve` (see the note there)
+    #[allow(deprecated)]
     let algs = rustls::crypto::ring::default_provider()
         .signature_verification_algorithms
         .all;
     if let Err(e) = verify_server_cert_signed_by_trust_anchor(&leaf, roots, &certs[1..], now, algs)
     {
-        return (false, super::attempt::describe(&e));
+        return (false, cert_error(&e));
     }
     if let Ok(sn) = ServerName::try_from(host.to_string()) {
         if let Err(e) = verify_server_name(&leaf, &sn) {
-            return (false, super::attempt::describe(&e));
+            return (false, cert_error(&e));
         }
     }
     (true, String::new())
@@ -230,13 +367,7 @@ fn parse_cert(der: &[u8], authorized: bool, auth_error: String) -> Result<Value,
     use x509_parser::prelude::*;
 
     let (_, cert) = X509Certificate::from_der(der).map_err(|e| super::attempt::describe(&e))?;
-    let subject = cert
-        .subject()
-        .iter_common_name()
-        .next()
-        .and_then(|a| a.as_str().ok())
-        .map(str::to_string)
-        .unwrap_or_else(|| cert.subject().to_string());
+    let subject = common_name(cert.subject());
     let issuer = cert
         .issuer()
         .iter_common_name()
@@ -254,13 +385,19 @@ fn parse_cert(der: &[u8], authorized: bool, auth_error: String) -> Result<Value,
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let days_left = (not_after.timestamp() - now_secs) / 86400;
+    let (expired, seconds_left, days_left) = expiry(not_after.timestamp(), now_secs);
 
     let mut alt_names = Vec::new();
     if let Ok(Some(san)) = cert.subject_alternative_name() {
         for name in &san.value.general_names {
-            if let GeneralName::DNSName(d) = name {
-                alt_names.push(format!("DNS:{d}"));
+            match name {
+                GeneralName::DNSName(d) => alt_names.push(format!("DNS:{d}")),
+                GeneralName::IPAddress(b) => {
+                    if let Some(ip) = ip_of(b) {
+                        alt_names.push(format!("IP:{ip}"));
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -274,6 +411,8 @@ fn parse_cert(der: &[u8], authorized: bool, auth_error: String) -> Result<Value,
         "validFromIso": iso(not_before.timestamp()),
         "validToIso": iso(not_after.timestamp()),
         "validToRelative": attempt::relative(now_secs - not_after.timestamp()),
+        "expired": expired,
+        "secondsLeft": seconds_left,
         "daysLeft": days_left,
         "altNames": alt_names.join(", "),
         "authorized": authorized,
@@ -281,13 +420,32 @@ fn parse_cert(der: &[u8], authorized: bool, auth_error: String) -> Result<Value,
     }))
 }
 
+/// Whether a certificate valid until `not_after` has expired at `now` (unix seconds), the seconds
+/// left (negative once expired), and the whole days left, rounded down: 10 hours left is 0 days
+/// and not expired; 10 hours past is -1 days and expired. A day count alone cannot tell those apart.
+fn expiry(not_after: i64, now: i64) -> (bool, i64, i64) {
+    let left = not_after - now;
+    (left < 0, left, left.div_euclid(86400))
+}
+
+/// An IP address SAN's bytes as an address.
+fn ip_of(b: &[u8]) -> Option<std::net::IpAddr> {
+    match b.len() {
+        4 => Some(std::net::IpAddr::from(<[u8; 4]>::try_from(b).ok()?)),
+        16 => Some(std::net::IpAddr::from(<[u8; 16]>::try_from(b).ok()?)),
+        _ => None,
+    }
+}
+
 fn iso(secs: i64) -> Option<String> {
     chrono::DateTime::from_timestamp(secs, 0)
         .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
+/// Trusts any certificate: Diag inspects certs whatever they are, and WS/SSE's "Skip certificate
+/// check" reaches self-signed dev servers with it.
 #[derive(Debug)]
-struct AcceptAll;
+pub(super) struct AcceptAll;
 
 impl tokio_rustls::rustls::client::danger::ServerCertVerifier for AcceptAll {
     fn verify_server_cert(
@@ -348,19 +506,27 @@ struct DnsReq {
 }
 
 async fn dns(Json(req): Json<DnsReq>) -> Json<Value> {
-    let host = req.host.unwrap_or_default();
-    let host = host.trim().to_string();
+    // a pasted URL or `host:port` asks about the name in it
+    let (host, _) = split_target(&req.host.unwrap_or_default());
     if host.is_empty() {
         return Json(json!({ "ok": false, "error": "host required" }));
     }
     // The machine's own resolver settings, so internal names resolve as they do for other
     // programs; public DNS only when those settings cannot be read.
-    let (resolver, resolver_name) = match TokioAsyncResolver::tokio_from_system_conf() {
+    let system = TokioResolver::builder_tokio().and_then(|b| b.build());
+    let (resolver, resolver_name) = match system {
         Ok(r) => (r, "system DNS servers"),
-        Err(_) => (
-            TokioAsyncResolver::tokio(ResolverConfig::default(), ResolverOpts::default()),
-            "Google public DNS (system settings unreadable)",
-        ),
+        Err(_) => match TokioResolver::builder_with_config(
+            ResolverConfig::udp_and_tcp(&GOOGLE),
+            TokioRuntimeProvider::default(),
+        )
+        .build()
+        {
+            Ok(r) => (r, "Google public DNS (system settings unreadable)"),
+            Err(e) => {
+                return Json(json!({ "ok": false, "error": format!("no DNS resolver: {e}") }))
+            }
+        },
     };
 
     let att = Attempt::start(
@@ -373,14 +539,13 @@ async fn dns(Json(req): Json<DnsReq>) -> Json<Value> {
     let fqdn = absolute(&host);
     // every record type and this machine's own lookup at once: a slow or failing server costs
     // one timeout, not one per type
+    // each within its own time, so a server that never answers ends as TIMEOUT after
+    // DNS_TIMEOUT_MS rather than after the resolver's own retries (10-20 s)
     let (a, aaaa, cname, mx, os) = tokio::join!(
-        resolver.ipv4_lookup(fqdn.as_str()),
-        resolver.ipv6_lookup(fqdn.as_str()),
-        resolver.lookup(
-            fqdn.as_str(),
-            hickory_resolver::proto::rr::RecordType::CNAME
-        ),
-        resolver.mx_lookup(fqdn.as_str()),
+        within(resolver.ipv4_lookup(fqdn.as_str())),
+        within(resolver.ipv6_lookup(fqdn.as_str())),
+        within(resolver.lookup(fqdn.as_str(), RecordType::CNAME)),
+        within(resolver.mx_lookup(fqdn.as_str())),
         // what programs on this machine get (hosts file, VPN split DNS, mDNS included)
         timeout(
             Duration::from_secs(5),
@@ -389,7 +554,7 @@ async fn dns(Json(req): Json<DnsReq>) -> Json<Value> {
     );
 
     let mut errors: HashMap<&str, Value> = HashMap::new();
-    let mut take = |ty: &'static str, r: Result<Vec<Value>, ResolveError>| match r {
+    let mut take = |ty: &'static str, r: Result<Vec<Value>, NetError>| match r {
         Ok(v) => v,
         Err(e) => {
             let err = lookup_error(&e);
@@ -400,28 +565,43 @@ async fn dns(Json(req): Json<DnsReq>) -> Json<Value> {
             vec![]
         }
     };
+    // each record of the type asked for, as JSON; a CNAME the resolver followed is skipped
+    let records = |r: Result<Lookup, NetError>, pick: &dyn Fn(&RData) -> Option<Value>| {
+        r.map(|l| {
+            l.answers()
+                .iter()
+                .filter_map(|rec| pick(&rec.data))
+                .collect()
+        })
+    };
     let a = take(
         "A",
-        a.map(|r| r.iter().map(|ip| json!(ip.to_string())).collect()),
+        records(a, &|d| match d {
+            RData::A(ip) => Some(json!(ip.0.to_string())),
+            _ => None,
+        }),
     );
     let aaaa = take(
         "AAAA",
-        aaaa.map(|r| r.iter().map(|ip| json!(ip.to_string())).collect()),
+        records(aaaa, &|d| match d {
+            RData::AAAA(ip) => Some(json!(ip.0.to_string())),
+            _ => None,
+        }),
     );
     let cname = take(
         "CNAME",
-        cname.map(|r| {
-            r.iter()
-                .filter_map(|d| d.as_cname().map(|c| json!(c.to_utf8())))
-                .collect()
+        records(cname, &|d| match d {
+            RData::CNAME(c) => Some(json!(c.0.to_utf8())),
+            _ => None,
         }),
     );
     let mx = take(
         "MX",
-        mx.map(|r| {
-            r.iter()
-                .map(|m| json!({ "exchange": m.exchange().to_utf8(), "priority": m.preference() }))
-                .collect()
+        records(mx, &|d| match d {
+            RData::MX(m) => {
+                Some(json!({ "exchange": m.exchange.to_utf8(), "priority": m.preference }))
+            }
+            _ => None,
         }),
     );
     let os = match os {
@@ -457,6 +637,15 @@ async fn dns(Json(req): Json<DnsReq>) -> Json<Value> {
         "errors": errors,
         "os": os,
     }))
+}
+
+/// A lookup given at most [`DNS_TIMEOUT_MS`]; past that it fails as a timeout.
+async fn within<T>(
+    lookup: impl std::future::Future<Output = Result<T, NetError>>,
+) -> Result<T, NetError> {
+    timeout(Duration::from_millis(DNS_TIMEOUT_MS), lookup)
+        .await
+        .unwrap_or(Err(NetError::Timeout))
 }
 
 /// `host` as an absolute name (`example.com.`), so the resolver never appends a search domain.
@@ -522,20 +711,23 @@ fn dns_advice(errors: &HashMap<&str, Value>) -> String {
 
 /// One failed lookup: the code (`NXDOMAIN`: the name does not exist; `NODATA`: it exists
 /// without records of this type; `SERVFAIL`, `REFUSED`, `TIMEOUT`, `ERROR`) and the message.
-fn lookup_error(e: &ResolveError) -> Value {
-    let code = match e.kind() {
-        ResolveErrorKind::NoRecordsFound { response_code, .. } => match response_code {
-            ResponseCode::NoError => "NODATA".to_string(),
-            ResponseCode::NXDomain => "NXDOMAIN".to_string(),
-            ResponseCode::ServFail => "SERVFAIL".to_string(),
-            ResponseCode::Refused => "REFUSED".to_string(),
-            other => other.to_string().to_uppercase(),
-        },
-        ResolveErrorKind::Timeout => "TIMEOUT".to_string(),
+fn lookup_error(e: &NetError) -> Value {
+    let code = match e {
+        NetError::Dns(DnsError::NoRecordsFound(NoRecords { response_code, .. })) => {
+            match response_code {
+                ResponseCode::NoError => "NODATA".to_string(),
+                ResponseCode::NXDomain => "NXDOMAIN".to_string(),
+                ResponseCode::ServFail => "SERVFAIL".to_string(),
+                ResponseCode::Refused => "REFUSED".to_string(),
+                other => other.to_string().to_uppercase(),
+            }
+        }
+        NetError::Dns(DnsError::ResponseCode(rc)) => rc.to_string().to_uppercase(),
+        NetError::Timeout => "TIMEOUT".to_string(),
         _ => "ERROR".to_string(),
     };
-    let message = match e.kind() {
-        ResolveErrorKind::NoRecordsFound { query, .. } => {
+    let message = match e {
+        NetError::Dns(DnsError::NoRecordsFound(NoRecords { query, .. })) => {
             format!(
                 "no {} record for {}",
                 query.query_type(),
@@ -744,6 +936,44 @@ mod tests {
         );
         assert!(dns_advice(&errors).starts_with("No such name"));
         assert!(dns_advice(&HashMap::new()).contains("bare hostname"));
+    }
+
+    #[test]
+    fn a_certificate_in_its_last_day_is_not_expired() {
+        let now = 1_700_000_000;
+        // ten hours left: no whole day, and not expired
+        assert_eq!(expiry(now + 10 * 3600, now), (false, 36_000, 0));
+        // ten hours past: expired, and a day short
+        assert_eq!(expiry(now - 10 * 3600, now), (true, -36_000, -1));
+        assert_eq!(expiry(now + 30 * 86400 + 5, now).2, 30);
+        assert!(!expiry(now, now).0);
+    }
+
+    #[test]
+    fn a_pasted_url_or_host_and_port_is_split() {
+        let t = |s: &str| split_target(s);
+        assert_eq!(
+            t("https://api.x.com/health?a=1"),
+            ("api.x.com".into(), Some(443))
+        );
+        assert_eq!(t("HTTP://api.x.com"), ("api.x.com".into(), Some(80)));
+        assert_eq!(t("api.x.com:8443"), ("api.x.com".into(), Some(8443)));
+        assert_eq!(
+            t("https://u:p@api.x.com:9443/x"),
+            ("api.x.com".into(), Some(9443))
+        );
+        assert_eq!(t("[::1]:8443"), ("::1".into(), Some(8443)));
+        assert_eq!(t("::1"), ("::1".into(), None));
+        assert_eq!(t("  example.com "), ("example.com".into(), None));
+    }
+
+    #[test]
+    fn ip_address_alt_names_are_read() {
+        assert_eq!(ip_of(&[127, 0, 0, 1]).unwrap().to_string(), "127.0.0.1");
+        let mut v6 = [0u8; 16];
+        v6[15] = 1;
+        assert_eq!(ip_of(&v6).unwrap().to_string(), "::1");
+        assert!(ip_of(&[1, 2, 3]).is_none());
     }
 
     #[test]

@@ -1,0 +1,408 @@
+import { useEffect, useRef, useState } from 'react';
+
+/** The AI panel's data, as the backend gives it (`/api/ai-panel`). */
+
+export type Status = 'open' | 'in_progress' | 'blocked' | 'done' | 'wont_do';
+
+export interface Step {
+  id: string;
+  text: string;
+  done: boolean;
+}
+
+export interface Link {
+  id: string;
+  kind: string;
+  ref: string;
+  label: string;
+}
+
+export interface Task {
+  id: string;
+  /** its short number, T12: what the user says to the assistant */
+  ref: string;
+  title: string;
+  details: string;
+  status: Status;
+  blockedReason: string;
+  topic: string | null;
+  /** the task it is part of, by number (T12): a sub-task */
+  parent: string | null;
+  /** its sub-tasks still open, and all of them */
+  subOpen: number;
+  subTotal: number;
+  priority: number;
+  due: string | null;
+  resolution: string;
+  resolutionBy: string | null;
+  /** where it stands, for whoever picks it up next */
+  handoff: string;
+  handoffAt: string | null;
+  handoffBy: string | null;
+  /** not raised as needing a look until this day (YYYY-MM-DD): "still on it" */
+  snoozeUntil: string | null;
+  aiMayEdit: boolean;
+  tags: string[];
+  steps: Step[];
+  links: Link[];
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  closedAt: string | null;
+  closedBy: string | null;
+}
+
+export interface Note {
+  id: string;
+  /** its short number, N12 */
+  ref: string;
+  kind: NoteKind;
+  title: string;
+  body: string;
+  answer: string;
+  /** a question's: open or answered; a note's: empty */
+  status: '' | 'open' | 'answered';
+  answeredAt: string | null;
+  answeredBy: string | null;
+  topic: string | null;
+  /** a question asked of the user: its inbox item, and whether it waits there now */
+  inboxId: string | null;
+  asked: boolean;
+  /** a lesson: how many times it was learned */
+  recurrences: number;
+  /** knowledge naming a file that is gone */
+  stale: string | null;
+  /** the user's alone: the assistant never reads it */
+  hidden: boolean;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Topic {
+  name: string;
+  open: number;
+  total: number;
+  /** what it holds besides tasks */
+  knowledge: number;
+  notes: number;
+  summaries: number;
+}
+
+export interface HistoryEntry {
+  id: number;
+  at: string;
+  by: string;
+  field: string;
+  before: string | null;
+  after: string | null;
+}
+
+export interface InboxItem {
+  id: string;
+  kind: 'question' | 'proposal' | 'field';
+  status: string;
+  title: string;
+  body: any;
+  blocking: boolean;
+  taskId: string | null;
+  sessionId: string | null;
+  answer: any;
+  createdAt: string;
+  handledAt: string | null;
+  /** A waiting proposal's task or memory as it is now. */
+  now?: Record<string, unknown>;
+  /** A waiting proposal's task or memory was deleted since. */
+  gone: boolean;
+  /** where it came from: the session's client and project, the topic it is about */
+  from?: { client: string | null; project: string | null; topic: string | null };
+}
+
+export const STATUSES: { id: Status; label: string }[] = [
+  { id: 'open', label: 'Open' },
+  { id: 'in_progress', label: 'In progress' },
+  { id: 'blocked', label: 'Blocked' },
+  { id: 'done', label: 'Done' },
+  { id: 'wont_do', label: "Won't do" },
+];
+
+export const PRIORITIES = ['None', 'Low', 'Medium', 'High', 'Urgent'];
+
+export const closed = (s: Status) => s === 'done' || s === 'wont_do';
+
+/** Call the panel's backend: its value, or an Error saying why not. */
+export async function call<T>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<T> {
+  let r: Response;
+  try {
+    r = await fetch(`/api/ai-panel${path}`, {
+      method,
+      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch (e) {
+    throw new Error(`Conduit's server did not answer (${(e as Error).message || e})`);
+  }
+  const text = await r.text();
+  let d: any;
+  try {
+    d = JSON.parse(text);
+  } catch {
+    throw new Error(`Conduit's server answered ${r.status}: ${text.slice(0, 200)}`);
+  }
+  if (!d.ok) throw new Error(d.error ?? `Conduit's server answered ${r.status}`);
+  return d.value as T;
+}
+
+// one stream for the whole panel: each page says what it reads again
+type Listener = (what: string) => void;
+const listeners = new Set<Listener>();
+let stream: EventSource | null = null;
+let retry: ReturnType<typeof setTimeout> | undefined;
+
+function connect() {
+  stream = new EventSource('/api/ai-panel/events');
+  stream.addEventListener('changed', (e) => {
+    const what = JSON.parse((e as MessageEvent).data).what as string;
+    listeners.forEach((l) => l(what));
+  });
+  // opened again after a drop: anything may have changed meanwhile
+  stream.onopen = () => listeners.forEach((l) => l('all'));
+  stream.onerror = () => {
+    if (stream?.readyState !== EventSource.CLOSED) return;
+    stream = null;
+    retry = setTimeout(() => listeners.size && connect(), 3000);
+  };
+}
+
+/** Call `fn` whenever one of `kinds` changes (or everything may have). */
+export function useChanges(kinds: string[], fn: () => void) {
+  const latest = useRef(fn);
+  latest.current = fn;
+  const key = kinds.join(',');
+  useEffect(() => {
+    const l: Listener = (what) => (what === 'all' || key.split(',').includes(what)) && latest.current();
+    listeners.add(l);
+    if (!stream) connect();
+    return () => {
+      listeners.delete(l);
+      if (!listeners.size) {
+        clearTimeout(retry);
+        stream?.close();
+        stream = null;
+      }
+    };
+  }, [key]);
+}
+
+/** A date as the panel shows how close it is: overdue, today, soon, or the date. */
+export function dueOf(due: string | null, now = new Date()): { text: string; level: 'over' | 'soon' | 'later' } | null {
+  if (!due || !/^\d{4}-\d{2}-\d{2}$/.test(due)) return null;
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const [y, m, d] = due.split('-').map(Number);
+  const days = Math.round((new Date(y, m - 1, d).getTime() - today.getTime()) / 86400000);
+  if (days < 0) return { text: `overdue ${-days}d`, level: 'over' };
+  if (days === 0) return { text: 'due today', level: 'soon' };
+  if (days === 1) return { text: 'due tomorrow', level: 'soon' };
+  if (days <= 3) return { text: `due in ${days}d`, level: 'soon' };
+  return { text: `due ${new Date(y, m - 1, d).toLocaleDateString([], { month: 'short', day: 'numeric' })}`, level: 'later' };
+}
+
+/** Who did it, as the panel says it. */
+export const byWord = (by: string | null | undefined) => (by === 'you' ? 'You' : by === 'assistant' ? 'AI' : by ?? '');
+
+/** Notes' four kinds, each a tab. */
+export const NOTE_KINDS = [
+  { id: 'knowledge', label: 'Knowledge', one: 'knowledge', about: 'How a system or the business works, where something is', placeholder: 'Something worth knowing…' },
+  { id: 'lesson', label: 'Lessons', one: 'lesson', about: 'A mistake, and the rule it became', placeholder: 'A lesson: what went wrong, and the rule…' },
+  { id: 'question', label: 'Questions', one: 'question', about: 'Open until it is answered', placeholder: 'A question still to be answered…' },
+  { id: 'note', label: 'Notes', one: 'note', about: 'Records, reports, decisions', placeholder: 'Note something down…' },
+] as const;
+export type NoteKind = (typeof NOTE_KINDS)[number]['id'];
+
+/** What a look back on a session may keep each item as. */
+export const REVIEW_KINDS = [
+  { id: 'knowledge', label: 'Knowledge' },
+  { id: 'lesson', label: 'Lesson' },
+  { id: 'note', label: 'Note' },
+  { id: 'rule', label: 'Rule (your instructions)' },
+] as const;
+
+export interface Agent {
+  id: string;
+  name: string;
+  description: string;
+  steps: string;
+  standards: string;
+  skills: string[];
+  topics: string[];
+  tools: string[] | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Skill {
+  id: string;
+  name: string;
+  description: string;
+  body: string;
+  createdAt: string;
+  updatedAt: string;
+  /** The prompt it is offered as: `/mcp__conduit__<prompt>` in Claude Code. */
+  prompt: string;
+}
+
+export interface Session {
+  id: string;
+  /** the user paused it: its tools refuse until resumed; other sessions go on */
+  paused: boolean;
+  client: string;
+  token: string | null;
+  agent: string | null;
+  startedAt: string;
+  endedAt: string | null;
+  calls: number;
+  bytes: number;
+  /** Its last call (its start, before one). */
+  lastAt: string;
+  failed: number;
+  rejected: number;
+  /** The folder its client works in (a project), as the client said. */
+  project: string | null;
+  /** The topic it took up last. */
+  topic: string | null;
+  /** Its calls that made something, by tool (`task_add`: 2, `http_prepare`: 1, …). */
+  made: Record<string, number>;
+}
+
+/** `n` and its word, singular or plural ("1 call", "2 calls"). */
+export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** How long from `a` to `b`, short ("under a minute", "3 min", "1 h 20 min"). */
+export function span(a: string, b: string): string {
+  const min = Math.round((Date.parse(b) - Date.parse(a)) / 60_000);
+  if (min < 1) return 'under a minute';
+  if (min < 60) return `${min} min`;
+  const h = Math.floor(min / 60);
+  return min % 60 ? `${h} h ${min % 60} min` : `${h} h`;
+}
+
+/** A day as a list heads it: Today, Yesterday, or its date. */
+export function dayOf(iso: string, now = new Date()): string {
+  const d = new Date(iso);
+  const days = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() - new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()) / 86_400_000);
+  if (days === 0) return 'Today';
+  if (days === 1) return 'Yesterday';
+  return d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric' });
+}
+
+/** What a session left, in words ("2 tasks · 1 memory · 3 prepared"). */
+export function madeWords(made: Record<string, number>): string[] {
+  const n = (t: string) => made[t] ?? 0;
+  const prepared = Object.entries(made)
+    .filter(([t]) => t.endsWith('_prepare'))
+    .reduce((a, [, c]) => a + c, 0);
+  return [
+    n('task_add') && plural(n('task_add'), 'task'),
+    // `memory_write` before memory became Notes
+    n('note_add') + n('memory_write') && plural(n('note_add') + n('memory_write'), 'note'),
+    n('summary_write') && plural(n('summary_write'), 'summary', 'summaries'),
+    // `inbox_ask` before questions were kept in Notes
+    n('ask') + n('inbox_ask') && plural(n('ask') + n('inbox_ask'), 'question'),
+    prepared && `${prepared} prepared`,
+    n('session_review') && 'a look back',
+  ].filter(Boolean) as string[];
+}
+
+/** An open session with no call for this long shows as idle: its client may have gone away
+ *  without saying so (the connection itself closes after 8 hours idle). */
+export const IDLE_AFTER_MS = 30 * 60_000;
+export const isIdle = (lastAt: string, now = Date.now()) => now - Date.parse(lastAt) > IDLE_AFTER_MS;
+
+/** Now, again every minute: what depends on how long ago something was (idle) keeps up by
+ *  itself, with no event to redraw it. */
+export function useMinute(): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(t);
+  }, []);
+  return now;
+}
+
+/** A connected session as the overview lists it. */
+export interface OpenSession {
+  id: string;
+  client: string;
+  agent: string | null;
+  startedAt: string;
+  lastAt: string;
+  calls: number;
+  project: string | null;
+}
+
+export interface Call {
+  id: number;
+  session: string | null;
+  at: string;
+  tool: string;
+  agent: string | null;
+  ok: boolean;
+  summary: string;
+  args: string;
+  result: string;
+  ms: number;
+  bytes: number;
+}
+
+export interface Summary {
+  id: number;
+  scope: 'global' | 'topic' | 'agent';
+  name: string | null;
+  body: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface ToolInfo {
+  name: string;
+  description: string;
+  /** about how many tokens its definition takes in each session's context while it is on */
+  tokens?: number;
+  lastUsed: string | null;
+  today: number;
+}
+
+/** A time as the panel shows it: the time today, else the date. */
+export function when(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  const today = new Date();
+  return d.toDateString() === today.toDateString()
+    ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleDateString([], { month: 'short', day: 'numeric', year: d.getFullYear() === today.getFullYear() ? undefined : 'numeric' });
+}
+
+/** A size in bytes, short. */
+export function size(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/** Open a page of the AI panel, maybe on one item: pages ask the panel through this. */
+export const OPEN_AI_PAGE = 'conduit:ai-page';
+export function openAiPage(page: string, focus?: string) {
+  window.dispatchEvent(new CustomEvent(OPEN_AI_PAGE, { detail: { page, focus } }));
+}
+
+/** An open task that needs a look (overdue, urgent and untouched, its handoff gone stale), and why. */
+export interface Attention {
+  task: Task;
+  why: string;
+}
+
+/** The day `days` from today, YYYY-MM-DD (local): until when "still on it" puts a task off. */
+export function daysOn(days: number, from = new Date()): string {
+  const d = new Date(from.getFullYear(), from.getMonth(), from.getDate() + days);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}

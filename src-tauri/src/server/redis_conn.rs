@@ -18,7 +18,9 @@ use redis::{
     Cmd, Pipeline, RedisFuture, Value,
 };
 
-/// One server, or a cluster with the addresses of its masters.
+/// One server, or a cluster with the addresses of its masters. A clone shares the connection:
+/// requests sent on clones at once go out together (pipelined), not one round trip each.
+#[derive(Clone)]
 pub enum Conn {
     /// One server. The note says why a cluster node is being used as one, when it is.
     Single(MultiplexedConnection, Option<String>),
@@ -308,7 +310,8 @@ fn master_urls(seed: &str, slots: &Value) -> Result<Vec<String>, String> {
 
 /// One page of a key scan.
 pub struct ScanPage {
-    pub keys: Vec<String>,
+    /// Key names as their bytes: a name need not be text.
+    pub keys: Vec<Vec<u8>>,
     /// `"0"` when the whole keyspace has been walked.
     pub cursor: String,
 }
@@ -373,13 +376,14 @@ async fn scan_node<C: ConnectionLike>(
     pattern: &str,
     cursor: &str,
     limits: &ScanLimits,
-    keys: &mut Vec<String>,
+    keys: &mut Vec<Vec<u8>>,
     calls: usize,
 ) -> Result<(String, usize), Failure> {
     let mut cur = cursor.to_string();
     let mut used = 0;
     loop {
-        let (next, batch): (String, Vec<String>) = redis::cmd("SCAN")
+        // Names are read as bytes: one name that is not text must not fail the whole scan.
+        let (next, batch): (String, Vec<Vec<u8>>) = redis::cmd("SCAN")
             .arg(&cur)
             .arg("MATCH")
             .arg(pattern)
@@ -394,6 +398,37 @@ async fn scan_node<C: ConnectionLike>(
             return Ok((cur, used));
         }
     }
+}
+
+/// Bytes as the panel shows them: UTF-8 as it is; anything else escaped in the style of
+/// `redis-cli` (`\xNN` for a byte that is not printable ASCII, `\\` for a backslash), with
+/// `binary` set so the panel can show it read-only: saving the escaped text back would replace
+/// the bytes with it.
+///
+/// Known gap: within one value, a text element spelled `\x00` and the byte 0x00 look the same.
+/// Left so because a value with any binary part is read-only, so the look-alike cannot be
+/// written back, and key names, where it would matter, are addressed by their bytes.
+pub(crate) fn shown(bytes: Vec<u8>, binary: &mut bool) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            *binary = true;
+            escape_bytes(e.as_bytes())
+        }
+    }
+}
+
+/// `bytes` escaped for display: printable ASCII as it is, `\\` for a backslash, `\xNN` otherwise.
+pub(crate) fn escape_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\x{b:02x}")),
+        }
+    }
+    out
 }
 
 /// `node:cursor` for a cluster scan; a plain `0` starts at the first node.
@@ -416,6 +451,19 @@ fn parse_cursor(cursor: &str, nodes: usize) -> Result<(usize, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bytes_that_are_not_text_are_shown_as_redis_cli_writes_them_and_flagged() {
+        let mut binary = false;
+        assert_eq!(shown(b"plain text".to_vec(), &mut binary), "plain text");
+        assert_eq!(shown("中文".as_bytes().to_vec(), &mut binary), "中文");
+        assert!(!binary, "text is not binary");
+        assert_eq!(
+            shown(vec![0xff, 0x00, b'A', b'\\', b'"'], &mut binary),
+            "\\xff\\x00A\\\\\""
+        );
+        assert!(binary);
+    }
 
     fn node(host: &str, port: i64) -> Value {
         Value::Array(vec![

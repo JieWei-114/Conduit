@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
+import { PUT_BACK, REPLACED, reportAiResult, useAiHeld, useAiPrepare, type AiTag } from './ai';
+import { AiNote } from './AiNote';
 import { Empty, LongField, PanelHead } from './ui';
 import { OutcomeView, type Outcome } from './AttemptLog';
 import { downloadJson } from './share';
+import { splitTarget } from './hostInput';
+import { SavedBar, loadJson, useSavedSources } from './savedSources';
+import { useFlash } from './useFlash';
 
 const LS = 'conduit.diag.v1';
-
-function loadJson<T>(key: string, fb: T): T {
-  try {
-    return JSON.parse(localStorage.getItem(key) ?? 'null') ?? fb;
-  } catch {
-    return fb;
-  }
-}
+/** Health boards saved by name: a set of URLs per environment. */
+const LS_BOARDS = 'conduit.diag.boards.v1';
+const DAY = 86400;
 
 /** A diag call's JSON answer; a failure to reach conduit itself, or an answer that is not JSON,
  *  comes back as `{ ok: false, error }` too, so every check shows why it has no result. */
@@ -57,29 +57,44 @@ function healthOf(r: any): 'healthy' | 'redirect' | 'unhealthy' | 'error' {
   return v;
 }
 
-function certDate(iso: unknown, text: unknown): string {
+const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
+
+/** How long `seconds` is in words, rounded down: "3 days", "1 day", "5 hours", "less than an hour". */
+function howLong(seconds: number): string {
+  const s = Math.abs(seconds);
+  if (s >= DAY) return plural(Math.floor(s / DAY), 'day');
+  if (s >= 3600) return plural(Math.floor(s / 3600), 'hour');
+  return 'less than an hour';
+}
+
+/** A certificate date in UTC, and how far it is from now: the server's own count for the expiry
+ *  (`secondsLeft`), so this row and the verdict above it never disagree by a day. */
+function certDate(iso: unknown, text: unknown, secondsFromNow?: number): string {
   const raw = typeof iso === 'string' && iso ? iso : typeof text === 'string' ? text : '';
   if (!raw) return '-';
   const d = new Date(raw);
   if (Number.isNaN(d.getTime())) return raw;
-  const days = Math.round((d.getTime() - Date.now()) / 86400000);
-  const rel = days === 0 ? 'today' : days > 0 ? `in ${days} day${days === 1 ? '' : 's'}` : `${-days} day${days === -1 ? '' : 's'} ago`;
+  const left = secondsFromNow ?? Math.round((d.getTime() - Date.now()) / 1000);
+  const rel = left >= 0 ? `in ${howLong(left)}` : `${howLong(left)} ago`;
   return `${d.toISOString().slice(0, 16).replace('T', ' ')} UTC (${rel})`;
 }
 
 // Renewal automation usually runs at 30 days left; under 14 it will not happen on its own.
-function ExpiryVerdict({ days }: { days: number }) {
-  if (days <= 0)
+// Judged by the seconds left and the server's `expired`: a day count alone reads a certificate
+// with 10 hours left the same as one 10 hours past.
+function ExpiryVerdict({ expired, secondsLeft }: { expired: boolean; secondsLeft: number }) {
+  const days = Math.floor(secondsLeft / DAY);
+  if (expired)
     return (
       <>
-        <div className="status bad">Failed · certificate expired {Math.abs(days)} days ago</div>
+        <div className="status bad">Failed · certificate expired {howLong(secondsLeft)} ago</div>
         <div className="hint mb-3">Every client verifying this chain is already refusing the connection. Reissue and redeploy the certificate, then re-run this check.</div>
       </>
     );
   if (days < 14)
     return (
       <>
-        <div className="status bad">Failed · expires in {days} days</div>
+        <div className="status bad">Failed · expires in {howLong(secondsLeft)}</div>
         <div className="hint mb-3">
           Automatic renewal has not run and is unlikely to. Renew by hand now: clients start refusing the connection the moment it expires, with no
           warning of their own.
@@ -89,11 +104,29 @@ function ExpiryVerdict({ days }: { days: number }) {
   if (days < 30)
     return (
       <>
-        <div className="status warn">Warning · expires in {days} days</div>
+        <div className="status warn">Warning · expires in {plural(days, 'day')}</div>
         <div className="hint mb-3">Still valid, and nothing is broken yet. Renewal is usually scheduled at 30 days remaining, so check why the renewal job has not fired.</div>
       </>
     );
-  return <div className="status ok">Passed · valid for another {days} days</div>;
+  return <div className="status ok">Passed · valid for another {plural(days, 'day')}</div>;
+}
+
+/** Whether a TLS answer passes as the panel judges it: the certificate read, trusted by public
+ *  clients or by this Mac, and at least 14 days from expiry. */
+function tlsPassed(r: any): boolean {
+  return !!r?.ok && (r.authorized || r.osTrusted) && !r.expired && (r.secondsLeft ?? 0) >= 14 * DAY;
+}
+
+/** A check's answer as the assistant reads it: `passed` in one field for every check, and why it
+ *  failed (its message and hints), without the attempt's record and probe detail: those name
+ *  hosts and addresses, and cost tokens it has no use for. */
+function forAssistant(r: any, passed: boolean): any {
+  if (!r || typeof r !== 'object') return r;
+  const { log: _log, detail, ...rest } = r;
+  const out: any = { ...rest, passed };
+  if (detail?.message && detail.message !== r.error) out.message = detail.message;
+  if (Array.isArray(detail?.hints) && detail.hints.length) out.hints = detail.hints;
+  return out;
 }
 
 
@@ -119,40 +152,99 @@ export default function DiagPanel() {
   const [health, setHealth] = useState<Record<string, any>>({});
   const [auto, setAuto] = useState(false);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const boards = useSavedSources<{ urls: string }>(LS_BOARDS, { urls: '' });
+  const [flashMsg, flash] = useFlash();
+  /** the panel's outermost element: polling skips its rounds while the panel is not shown */
+  const root = useRef<HTMLDivElement>(null);
+
+  // a check the assistant prepared: shown with its fields filled in, its old result cleared; its
+  // result goes to the assistant once the user has run it
+  const [ai, setAi] = useState<{ tag: AiTag; check: Tool } | null>(null);
+  // the fields as they were before the assistant's check, for the user to put back
+  const [before, setBefore] = useState<{ f: Persisted; sel: Tool } | null>(null);
+  useAiHeld('diag', [ai?.tag], () => setAi(null), () => ai && setSel(ai.check));
+  const aiRef = useRef(ai);
+  aiRef.current = ai;
+  // each check's latest run: a result from a run started before it is dropped
+  const seq = useRef({ tcp: 0, tls: 0, dns: 0, health: 0 } as Record<Tool, number>);
+  useAiPrepare('diag', (tag, d: { check: Tool; host?: string | null; port?: number | null; urls?: string[] | null }) => {
+    // nothing is probed for the assistant until the user presses Check, Auto included
+    setAuto(false);
+    if (aiRef.current) reportAiResult(aiRef.current.tag, REPLACED);
+    else setBefore({ f, sel });
+    seq.current[d.check] += 1;
+    setSel(d.check);
+    setF((s) => ({
+      ...s,
+      ...(d.check === 'tcp' ? { tcpHost: d.host ?? '', tcpPort: d.port ? String(d.port) : '' } : {}),
+      ...(d.check === 'tls' ? { tlsHost: d.host ?? '', tlsPort: String(d.port ?? 443) } : {}),
+      ...(d.check === 'dns' ? { dnsHost: d.host ?? '' } : {}),
+      ...(d.check === 'health' ? { urls: (d.urls ?? []).join('\n') } : {}),
+    }));
+    ({ tcp: setTcp, tls: setTls, dns: setDns } as Record<string, (v: any) => void>)[d.check]?.(null);
+    if (d.check === 'health') setHealth({});
+    setAi({ tag, check: d.check });
+  });
+
+  // what each check runs on: a pasted URL or `host:port` read as the host, its port into the port
+  // field (a port written out wins; a scheme's only fills an empty field)
+  const target = (hostField: string, portField: string) => {
+    const t = splitTarget(hostField);
+    const port = t.named ? String(t.port) : portField.trim() || (t.port != null ? String(t.port) : '');
+    return { host: t.host, port };
+  };
+  const tcpT = target(f.tcpHost, f.tcpPort);
+  const tlsT = target(f.tlsHost, f.tlsPort);
+  const dnsHost = splitTarget(f.dnsHost).host;
 
   // why each check cannot run yet, or null when it can
   const portOk = (p: string) => {
     const n = Number(p);
     return Number.isInteger(n) && n >= 1 && n <= 65535;
   };
-  const tcpWhy = !f.tcpHost.trim()
+  const tcpWhy = !tcpT.host
     ? 'Enter a host first.'
-    : !f.tcpPort.trim()
+    : !tcpT.port
       ? 'Enter a port first.'
-      : !portOk(f.tcpPort.trim())
-        ? `"${f.tcpPort}" is not a port (1–65535).`
+      : !portOk(tcpT.port)
+        ? `"${tcpT.port}" is not a port (1–65535).`
         : null;
-  const tlsWhy = !f.tlsHost.trim()
+  const tlsWhy = !tlsT.host
     ? 'Enter a host first.'
-    : f.tlsPort.trim() && !portOk(f.tlsPort.trim())
-      ? `"${f.tlsPort}" is not a port (1–65535).`
+    : tlsT.port && !portOk(tlsT.port)
+      ? `"${tlsT.port}" is not a port (1–65535).`
       : null;
-  const dnsWhy = !f.dnsHost.trim() ? 'Enter a hostname first.' : null;
+  const dnsWhy = !dnsHost ? 'Enter a hostname first.' : null;
 
-  const runTcp = async () => {
+  /** One run of a check the user pressed: its result shown, and given to the assistant when it
+   *  prepared this check, with the target as it was checked (the user may have changed it). */
+  const runCheck = async (check: 'tcp' | 'tls' | 'dns', set: (v: any) => void, target: Record<string, unknown>, passed: (r: any) => boolean) => {
+    const n = ++seq.current[check];
+    const tag = aiRef.current?.check === check ? aiRef.current.tag : null;
+    set({ busy: true });
+    const r = await post(check, target);
+    if (seq.current[check] !== n) return;
+    set(r);
+    if (tag && aiRef.current?.tag === tag) {
+      reportAiResult(tag, { check, target, ...forAssistant(r, passed(r)) });
+      setAi(null);
+    }
+  };
+  const runTcp = () => {
     if (tcpWhy || tcp?.busy) return;
-    setTcp({ busy: true });
-    setTcp(await post('tcp', { host: f.tcpHost.trim(), port: Number(f.tcpPort.trim()) }));
+    // the fields show what was checked: a pasted URL becomes its host and port
+    setF((s) => ({ ...s, tcpHost: tcpT.host, tcpPort: tcpT.port }));
+    void runCheck('tcp', setTcp, { host: tcpT.host, port: Number(tcpT.port) }, (r) => r?.open === true);
   };
-  const runTls = async () => {
+  const runTls = () => {
     if (tlsWhy || tls?.busy) return;
-    setTls({ busy: true });
-    setTls(await post('tls', { host: f.tlsHost.trim(), port: f.tlsPort.trim() ? Number(f.tlsPort.trim()) : 443 }));
+    setF((s) => ({ ...s, tlsHost: tlsT.host, tlsPort: tlsT.port || '443' }));
+    void runCheck('tls', setTls, { host: tlsT.host, port: tlsT.port ? Number(tlsT.port) : 443 }, tlsPassed);
   };
-  const runDns = async () => {
+  const runDns = () => {
     if (dnsWhy || dns?.busy) return;
-    setDns({ busy: true });
-    setDns(await post('dns', { host: f.dnsHost.trim() }));
+    setF((s) => ({ ...s, dnsHost }));
+    void runCheck('dns', setDns, { host: dnsHost }, (r) => r?.ok === true);
   };
 
   const urlList = () =>
@@ -167,28 +259,42 @@ export default function DiagPanel() {
   urlsRef.current = f.urls;
   const [checking, setChecking] = useState(false);
   const healthRunning = useRef(false);
-  const runHealth = async () => {
+  /** One round over the URLs; `pressed`: the user pressed Check (the assistant gets only such a round). */
+  const runHealth = async (pressed = false) => {
     if (healthRunning.current) return;
     healthRunning.current = true;
+    const n = ++seq.current.health;
+    const tag = pressed && aiRef.current?.check === 'health' ? aiRef.current.tag : null;
     const urls = urlsRef.current.split('\n').map((u) => u.trim()).filter((u) => /^https?:\/\//i.test(u));
+    const got: Record<string, any> = {};
     setChecking(true);
     try {
       await Promise.all(
         urls.map(async (u) => {
           const r = await post('ping', { url: u });
-          setHealth((h) => ({ ...h, [u]: r }));
+          got[u] = r;
+          if (seq.current.health === n) setHealth((h) => ({ ...h, [u]: r }));
         }),
       );
     } finally {
       healthRunning.current = false;
       setChecking(false);
     }
+    if (tag && seq.current.health === n && aiRef.current?.tag === tag) {
+      const urls = Object.fromEntries(Object.entries(got).map(([u, r]) => [u, forAssistant(r, healthOf(r) === 'healthy')]));
+      reportAiResult(tag, { check: 'health', passed: Object.values(urls).every((r) => r?.passed), urls });
+      setAi(null);
+    }
   };
 
   useEffect(() => {
     if (auto) {
       runHealth();
-      timer.current = setInterval(runHealth, 10000);
+      // a round is skipped while another panel is in front (or the window is hidden): the board
+      // is watched, not the endpoints hammered for no one; it catches up within 10 s of coming back
+      timer.current = setInterval(() => {
+        if (!document.hidden && root.current?.checkVisibility?.() !== false) void runHealth();
+      }, 10000);
     }
     return () => {
       if (timer.current) clearInterval(timer.current);
@@ -209,11 +315,36 @@ export default function DiagPanel() {
 
   const title = (id: Tool) => {
     const n = NAV.find((x) => x.id === id)!;
-    return <PanelHead title={n.label} tagline={n.desc} />;
+    return (
+      <>
+        <PanelHead title={n.label} tagline={n.desc} />
+        {ai?.check === id && (
+          <AiNote
+            tag={ai.tag}
+            putBack={
+              before
+                ? {
+                    label: 'Put back what was here',
+                    onClick: () => {
+                      setF(before.f);
+                      setSel(before.sel);
+                      reportAiResult(ai.tag, PUT_BACK);
+                      setAi(null);
+                      setBefore(null);
+                    },
+                  }
+                : null
+            }
+          >
+            Check it, then press Check; the assistant reads the result.
+          </AiNote>
+        )}
+      </>
+    );
   };
 
   return (
-    <div className="navlay">
+    <div className="navlay" ref={root}>
       <div className="navlist">
         <div className="navlist-label">Network checks</div>
         {NAV.map((n) => (
@@ -240,7 +371,7 @@ export default function DiagPanel() {
             </div>
             {checkRow(!!tcp?.busy, tcpWhy, runTcp, 'Enter in either field also checks.')}
             {tcp ? (
-              <OutcomeView o={outcomeOf(tcp, tcp.open === true, 'Passed · port open')} secrets={[]} />
+              <OutcomeView o={outcomeOf(tcp, tcp.open === true, `Passed · port open${tcp.peer ? ` · answered by ${tcp.peer}` : ''}`)} secrets={[]} />
             ) : (
               <Empty
                 icon="⇢"
@@ -265,32 +396,41 @@ export default function DiagPanel() {
                   <OutcomeView
                     o={{
                       ...outcomeOf(tls, true, 'Certificate read'),
-                      warn: !tls.authorized || (tls.daysLeft != null && tls.daysLeft < 30),
+                      warn: !tls.authorized || (tls.secondsLeft != null && tls.secondsLeft < 30 * DAY),
                     }}
                     secrets={[]}
                   />
                   {tls.authorized ? (
-                    <div className="status ok">Passed · chain verifies against the Mozilla root list</div>
+                    <div className="status ok">Passed · trusted by public clients: the chain verifies against the Mozilla root list{tls.osTrusted === false ? ', though not on this Mac' : ' and on this Mac'}</div>
+                  ) : tls.osTrusted ? (
+                    <>
+                      <div className="status warn">Warning · trusted by this Mac, not by public clients: {tls.authError || 'unknown reason'}</div>
+                      <div className="hint mb-3">
+                        This Mac trusts the CA that issued it (an internal or corporate CA in its keychain), so programs here connect. A client
+                        without that CA (another machine, a container, a CI runner) refuses the connection: install the CA there too, or use a
+                        publicly trusted certificate.
+                      </div>
+                    </>
                   ) : (
                     <>
-                      <div className="status bad">Failed · chain does not verify against the Mozilla root list: {tls.authError || 'unknown reason'}</div>
+                      <div className="status bad">Failed · trusted neither by public clients nor by this Mac: {tls.authError || 'unknown reason'}</div>
                       <div className="hint mb-3">
-                        The certificate was served, but conduit checks it against the Mozilla root list it ships with (webpki-roots), not this
-                        machine's own trust store. A self-signed or internal-CA certificate fails here even when this machine trusts that CA; a name
-                        mismatch means the certificate is for a different hostname than the one requested.
+                        The certificate was served, but its chain verifies neither against the Mozilla root list (what public clients trust) nor
+                        against this Mac's keychains{tls.osError ? ` (${tls.osError})` : ''}. A self-signed certificate or an internal CA this Mac
+                        does not have fails both; a name mismatch means the certificate is for a different hostname than the one requested.
                       </div>
                     </>
                   )}
-                  {tls.daysLeft != null && <ExpiryVerdict days={tls.daysLeft} />}
+                  {tls.secondsLeft != null && <ExpiryVerdict expired={!!tls.expired} secondsLeft={tls.secondsLeft} />}
                   <table className="rtable kv-table mt-3">
                     <tbody>
                       <tr>
                         <td>subject</td>
                         <td>
                           {tls.subject ||
-                            ((tls.altNames || '').replace(/DNS:/g, '').split(',')[0]?.trim() ? (
+                            ((tls.altNames || '').replace(/(DNS|IP):/g, '').split(',')[0]?.trim() ? (
                               <>
-                                {(tls.altNames || '').replace(/DNS:/g, '').split(',')[0].trim()}{' '}
+                                {(tls.altNames || '').replace(/(DNS|IP):/g, '').split(',')[0].trim()}{' '}
                                 <span className="faint">(empty subject; first alt name)</span>
                               </>
                             ) : (
@@ -300,10 +440,29 @@ export default function DiagPanel() {
                       </tr>
                       <tr><td>issuer</td><td>{tls.issuer || '-'}</td></tr>
                       <tr><td>valid from</td><td title={tls.validFrom || undefined}>{certDate(tls.validFromIso ?? tls.notBefore, tls.validFrom)}</td></tr>
-                      <tr><td>valid to</td><td title={tls.validTo || undefined}>{certDate(tls.validToIso ?? tls.notAfter, tls.validTo)}</td></tr>
-                      <tr><td>days left</td><td>{tls.daysLeft ?? '-'}</td></tr>
-                      <tr><td>alt names</td><td>{(tls.altNames || '').replace(/DNS:/g, '') || '-'}</td></tr>
-                      <tr><td>protocol</td><td>{tls.protocol || '-'}{tls.chainLength != null ? ` · ${tls.chainLength} certificate${tls.chainLength === 1 ? '' : 's'} served` : ''}</td></tr>
+                      <tr><td>valid to</td><td title={tls.validTo || undefined}>{certDate(tls.validToIso ?? tls.notAfter, tls.validTo, tls.secondsLeft)}</td></tr>
+                      <tr><td>days left</td><td>{tls.secondsLeft != null && tls.secondsLeft >= 0 && tls.secondsLeft < DAY ? `0 (${howLong(tls.secondsLeft)})` : (tls.daysLeft ?? '-')}</td></tr>
+                      <tr><td>alt names</td><td className="break">{(tls.altNames || '').replace(/(DNS|IP):/g, '') || '-'}</td></tr>
+                      <tr>
+                        <td>protocol</td>
+                        <td>
+                          {[tls.protocol, tls.cipher, tls.alpn ? `ALPN ${tls.alpn}` : tls.protocol ? 'no ALPN' : null].filter(Boolean).join(' · ') || '-'}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td>chain</td>
+                        <td className="break">
+                          {Array.isArray(tls.chain) && tls.chain.length
+                            ? tls.chain.map((c: { subject: string; issuer: string }, i: number) => (
+                                <div key={i}>
+                                  {i + 1}. {c.subject || '-'} <span className="faint">issued by {c.issuer || '-'}</span>
+                                </div>
+                              ))
+                            : tls.chainLength != null
+                              ? plural(tls.chainLength, 'certificate') + ' served'
+                              : '-'}
+                        </td>
+                      </tr>
                       <tr>
                         <td>timing</td>
                         <td>
@@ -381,14 +540,26 @@ export default function DiagPanel() {
         {sel === 'health' && (
           <>
             {title('health')}
+            <SavedBar
+              sources={boards}
+              what="board"
+              canSave={() => (urlList().length ? null : 'Add a URL first')}
+              onSave={(name) => {
+                boards.save(name, { urls: f.urls });
+                flash(`Saved "${name}"`);
+              }}
+              onOpen={(b) => set('urls', b.urls)}
+              onMessage={flash}
+            />
+            {flashMsg && <div className="toast">{flashMsg}</div>}
             <label htmlFor="diag-urls">URLs</label>
             <textarea id="diag-urls" rows={4} value={f.urls} spellCheck={false} placeholder={'https://api.example.com/health\nhttps://other.internal/healthz'} onChange={(e) => set('urls', e.target.value)} />
             <div className="hint">One per line. Lines without an http:// or https:// scheme are ignored.</div>
             <div className="inline mt-3">
-              <button className="btn-primary" disabled={checking || urlList().length === 0} onClick={runHealth}>
+              <button className="btn-primary" disabled={checking || urlList().length === 0} onClick={() => runHealth(true)}>
                 {checking ? 'Checking…' : 'Check'}
               </button>
-              <button className={`btn-secondary ${auto ? 'btn-on' : ''}`} aria-pressed={auto} onClick={() => setAuto(!auto)}>
+              <button className={`btn-secondary ${auto ? 'btn-on' : ''}`} aria-pressed={auto} title="Check again every 10 s while this panel is shown" onClick={() => setAuto(!auto)}>
                 Poll every 10 s
               </button>
               {urlList().length === 0 && <span className="hint m-0">Add a URL first.</span>}

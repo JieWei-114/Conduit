@@ -1,3 +1,4 @@
+import { parseJson, stringifyJson } from './json';
 import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import {
@@ -113,6 +114,10 @@ describe('header masking', () => {
 });
 
 describe('maskDeep', () => {
+  it('keeps big integers as they are', () => {
+    const v = parseJson('{"id":12345678901234567890,"token":"abc"}');
+    expect(stringifyJson(maskDeep(v, [], true))).toBe('{"id":12345678901234567890,"token":"' + MASK + '"}');
+  });
   it('masks secret values inside the data, keeping the JSON valid', () => {
     const out = maskDeep({ a: 'x hunter22 y', n: [{ b: 'hunter22' }], ok: true }, ['hunter22']) as any;
     expect(JSON.stringify(out)).not.toContain('hunter22');

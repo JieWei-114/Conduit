@@ -195,6 +195,18 @@ impl Attempt {
     }
 }
 
+/// The failure shape every panel reads: `{ ok:false, stage, error, detail, durationMs, log }`.
+pub fn failure(error: Value, log: Value, duration_ms: u128) -> Value {
+    json!({
+        "ok": false,
+        "stage": error["stage"],
+        "error": error["message"],
+        "detail": error,
+        "durationMs": duration_ms,
+        "log": log,
+    })
+}
+
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
@@ -915,7 +927,7 @@ fn mentioned_ports(text: &str) -> Vec<u64> {
         let after_ok = text[i + 1 + digits.len()..]
             .chars()
             .next()
-            .map_or(true, |c| !c.is_ascii_alphanumeric());
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
         if before_ok && after_ok && (2..=5).contains(&digits.len()) {
             if let Ok(p) = digits.parse() {
                 out.push(p);

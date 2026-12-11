@@ -130,6 +130,9 @@ export const LS_RECIPES = 'conduit.ops.recipes.v1';
 export interface SavedRecipe {
   name: string;
   draft: { input: string; steps: Step[]; vars: Var[] };
+  /** The AI assistant may run it (recipe_run): it gives an input and gets the output. Cleared
+   *  when the recipe is saved changed, so a permission is always for what the user saw. */
+  aiRun?: boolean;
 }
 
 const recipeListeners = new Set<() => void>();
@@ -167,6 +170,7 @@ export function savedRecipes(): SavedRecipe[] {
           steps: Array.isArray(r.draft?.steps) ? r.draft.steps : [],
           vars: Array.isArray(r.draft?.vars) ? r.draft.vars : [],
         },
+        aiRun: r.aiRun === true,
       }));
   } catch {
     return [];
@@ -198,9 +202,10 @@ function baseVars(env: Env | undefined, req: RequestVars): Record<string, string
 }
 
 /** The answer of a backend endpoint, or an error that says what went wrong in words. */
-async function postJson(url: string, body: unknown): Promise<any> {
+async function postJson(url: string, body: unknown, signal?: AbortSignal): Promise<any> {
   const res = await fetch(url, {
     method: 'POST',
+    signal,
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
   });
@@ -211,12 +216,14 @@ async function postJson(url: string, body: unknown): Promise<any> {
 
 /**
  * Run the request's computed variables, then fill `templates`. Throws with a message naming
- * the variable, recipe or template that failed; nothing should be sent then.
+ * the variable, recipe or template that failed; nothing should be sent then. Aborting `signal`
+ * (the send's Cancel) drops the request, and Conduit's server stops the recipes at their next step.
  */
 export async function resolve(
   templates: Record<string, string>,
   req: RequestVars,
   env: Env | undefined,
+  signal?: AbortSignal,
 ): Promise<Resolved> {
   const saved = savedRecipes();
   const recipes: (Recipe & { defaults: Record<string, string> })[] = req.computed
@@ -232,7 +239,7 @@ export async function resolve(
         defaults: Object.fromEntries(r.draft.vars.filter(provides).map((v) => [v.name.trim(), v.value])),
       };
     });
-  const r = await postJson('/api/ops/render', { vars: baseVars(env, req), recipes, templates });
+  const r = await postJson('/api/ops/render', { vars: baseVars(env, req), recipes, templates }, signal);
   if (!r.ok) throw new Error(r.error ?? 'variables could not be resolved');
   const secretNames = new Set([
     ...[...(env?.vars ?? []), ...req.vars].filter((v) => v.secret).map((v) => v.name.trim()),
@@ -267,7 +274,11 @@ function b64(s: string): string {
  */
 export function maskSecrets(text: string, secrets: string[]): string {
   const forms = new Set<string>();
-  for (const s of secrets) for (const f of [s, encodeURIComponent(s), b64(s)]) if (f.length >= 4) forms.add(f);
+  // as written, URL-encoded, base64 and base64url, and escaped inside a JSON string
+  const b64url = (v: string) => b64(v).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  for (const s of secrets)
+    for (const f of [s, encodeURIComponent(s), b64(s), b64url(s), JSON.stringify(s).slice(1, -1)])
+      if (f.length >= 4) forms.add(f);
   let out = text;
   for (const f of [...forms].sort((a, b) => b.length - a.length)) out = out.split(f).join('••••••');
   return out;

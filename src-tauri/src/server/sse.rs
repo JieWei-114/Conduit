@@ -18,8 +18,6 @@ use serde_json::{json, Value};
 
 use super::attempt::{self, Attempt};
 
-/// How long the upstream may take to answer with headers.
-const CONNECT_TIMEOUT_MS: u64 = 20_000;
 /// How much of an error response body is read and passed on.
 const BODY_EXCERPT: usize = 64 * 1024;
 /// How long reading that body may take.
@@ -28,13 +26,31 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(5);
 const LINE_MAX: usize = 1024 * 1024;
 
 pub fn routes() -> Router {
-    Router::new().route("/proxy", get(proxy))
+    Router::new().route("/proxy", get(proxy_get).post(proxy_post))
 }
 
-#[derive(Deserialize)]
+/// What to open: by query string (GET) or as JSON (POST, which also carries a request body).
+#[derive(Deserialize, Default)]
 struct ProxyQuery {
     target: Option<String>,
     headers: Option<String>,
+    /// GET (default), or POST and the like for streams opened with a body (LLM endpoints)
+    method: Option<String>,
+    /// the request body, sent when the method is not GET or HEAD
+    body: Option<String>,
+    /// "1": accept any certificate (self-signed dev servers)
+    insecure: Option<String>,
+    /// how long the server may take to answer with headers, in ms
+    #[serde(rename = "timeoutMs")]
+    timeout_ms: Option<u64>,
+}
+
+async fn proxy_get(Query(q): Query<ProxyQuery>) -> Response {
+    proxy(q).await
+}
+
+async fn proxy_post(Json(q): Json<ProxyQuery>) -> Response {
+    proxy(q).await
 }
 
 fn fail(status: StatusCode, body: Value) -> Response {
@@ -52,10 +68,30 @@ fn refuse(status: StatusCode, att: &Attempt, message: &str) -> Response {
     )
 }
 
-async fn proxy(Query(q): Query<ProxyQuery>) -> Response {
+async fn proxy(q: ProxyQuery) -> Response {
     let target = q.target.unwrap_or_default();
-    // the record of a request refused before it went out: no headers yet
-    let unsent = Attempt::start("GET", &target, HashMap::new(), Value::Null, 0);
+    let unsent = super::ws::unsent_attempt(&target);
+    let connect_ms = super::ws::timeout_ms(q.timeout_ms);
+    let method = q
+        .method
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("GET")
+        .to_uppercase();
+    let method_parsed = match reqwest::Method::from_bytes(method.as_bytes()) {
+        Ok(m) => m,
+        Err(_) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                &unsent,
+                &format!("Not connected. {method:?} is not an HTTP method."),
+            )
+        }
+    };
+    let body = q
+        .body
+        .filter(|b| !b.is_empty() && method != "GET" && method != "HEAD");
     let low = target.to_lowercase();
     if !(low.starts_with("http://") || low.starts_with("https://")) {
         return refuse(
@@ -70,7 +106,8 @@ async fn proxy(Query(q): Query<ProxyQuery>) -> Response {
     };
 
     let client = match reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(CONNECT_TIMEOUT_MS))
+        .connect_timeout(Duration::from_millis(connect_ms))
+        .danger_accept_invalid_certs(super::ws::flag(q.insecure.as_deref()))
         .build()
     {
         Ok(c) => c,
@@ -82,9 +119,12 @@ async fn proxy(Query(q): Query<ProxyQuery>) -> Response {
             )
         }
     };
-    let mut rb = client.get(&target).header("accept", "text/event-stream");
+    let mut rb = client
+        .request(method_parsed, &target)
+        .header("accept", "text/event-stream");
     let mut sent: HashMap<String, String> = HashMap::new();
     sent.insert("accept".into(), "text/event-stream".into());
+    let caller_content_type = headers.iter().any(|(k, _)| k.as_str() == "content-type");
     for (k, v) in headers {
         sent.insert(
             k.to_string(),
@@ -97,22 +137,39 @@ async fn proxy(Query(q): Query<ProxyQuery>) -> Response {
         rb = rb.header("user-agent", ua.as_str());
         sent.insert("user-agent".into(), ua);
     }
+    // a body that reads as JSON goes as JSON unless the caller named its type
+    if let Some(b) = &body {
+        if !caller_content_type {
+            let ct = if serde_json::from_str::<Value>(b).is_ok() {
+                "application/json"
+            } else {
+                "text/plain; charset=utf-8"
+            };
+            rb = rb.header("content-type", ct);
+            sent.insert("content-type".into(), ct.into());
+        }
+    }
+    let (logged_body, body_bytes) = match &body {
+        Some(b) => (json!(b), b.len()),
+        None => (Value::Null, 0),
+    };
+    if let Some(b) = body {
+        rb = rb.body(b);
+    }
     let att = Attempt::start(
-        "GET",
+        &method,
         &attempt::redact_url(&target),
         sent.clone(),
-        Value::Null,
-        0,
+        logged_body,
+        body_bytes,
     );
 
-    let upstream = match tokio::time::timeout(Duration::from_millis(CONNECT_TIMEOUT_MS), rb.send())
-        .await
-    {
+    let upstream = match tokio::time::timeout(Duration::from_millis(connect_ms), rb.send()).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
             let timed_out = e.is_timeout();
             let (detail, log) = att
-                .failed("network", &e.without_url(), timed_out, CONNECT_TIMEOUT_MS)
+                .failed("network", &e.without_url(), timed_out, connect_ms)
                 .await;
             return fail(
                 StatusCode::BAD_GATEWAY,
@@ -123,9 +180,9 @@ async fn proxy(Query(q): Query<ProxyQuery>) -> Response {
             let (detail, log) = att
                 .failed_with(
                     "timeout",
-                    vec![format!("no answer within {CONNECT_TIMEOUT_MS} ms")],
+                    vec![format!("no answer within {connect_ms} ms")],
                     true,
-                    CONNECT_TIMEOUT_MS,
+                    connect_ms,
                 )
                 .await;
             return fail(
@@ -158,7 +215,7 @@ async fn proxy(Query(q): Query<ProxyQuery>) -> Response {
             .collect();
         let (mut detail, _) = att.server_refused("response", chain, "http");
         detail["message"] = json!(message);
-        detail["hints"] = json!(status_hints(status.as_u16(), &sent));
+        detail["hints"] = json!(status_hints(status.as_u16(), &method, &sent));
         let log = super::ws::refused_log(&att, status.as_u16(), &up_headers, &body, total, &detail);
         return fail(
             StatusCode::BAD_GATEWAY,
@@ -269,11 +326,12 @@ fn line(v: &Value) -> String {
 }
 
 /// What a non-2xx answer to an event-stream request most likely means.
-fn status_hints(status: u16, sent: &HashMap<String, String>) -> Vec<String> {
+fn status_hints(status: u16, method: &str, sent: &HashMap<String, String>) -> Vec<String> {
     match status {
         401 | 403 => attempt::refusal_hints(status, sent),
         404 => vec!["Nothing at this path: check the URL of the event stream.".into()],
-        405 => vec!["The endpoint does not accept GET: some event streams are opened with POST, which this proxy does not send.".into()],
+        405 if method == "GET" => vec!["The endpoint does not accept GET: some event streams (LLM endpoints, say) are opened with POST and a body. Choose POST as the Method.".into()],
+        405 => vec![format!("The endpoint does not accept {method}: check the Method it expects.")],
         406 => vec!["The server does not offer text/event-stream at this URL (406 Not Acceptable).".into()],
         429 => vec!["Rate limited: wait and retry, and check the Retry-After header.".into()],
         300..=399 => vec!["The server redirected: connect to the URL in its Location header.".into()],
@@ -487,10 +545,12 @@ mod tests {
     #[test]
     fn a_refusal_names_the_credentials_only_when_some_were_sent() {
         let mut sent = HashMap::new();
-        assert!(status_hints(403, &sent)[0].contains("no credentials were sent"));
+        assert!(status_hints(403, "GET", &sent)[0].contains("no credentials were sent"));
         sent.insert("authorization".to_string(), "Bearer x".to_string());
-        assert!(status_hints(401, &sent)[0].contains("refused the credentials"));
-        assert!(status_hints(418, &sent).is_empty());
+        assert!(status_hints(401, "GET", &sent)[0].contains("refused the credentials"));
+        assert!(status_hints(418, "GET", &sent).is_empty());
+        assert!(status_hints(405, "GET", &sent)[0].contains("Choose POST"));
+        assert!(status_hints(405, "POST", &sent)[0].contains("does not accept POST"));
     }
 
     #[test]
@@ -504,6 +564,66 @@ mod tests {
         let evs = p.push(b"\ndata: ok\n\n");
         assert_eq!(evs[0].event, "conduit-warning");
         assert_eq!(evs[1].data, "ok");
+    }
+
+    /// The response of the proxy as text, and its status.
+    async fn opened(q: ProxyQuery) -> (StatusCode, String) {
+        let resp = proxy(q).await;
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn a_stream_opened_with_post_sends_its_body_as_json() {
+        // Arrange: an endpoint that only streams to a POST, echoing what it got as one event
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/chat",
+            axum::routing::post(|h: axum::http::HeaderMap, body: String| async move {
+                let ct = h
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {ct} {body}\n\n"),
+                )
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let q = |method: &str| ProxyQuery {
+            target: Some(format!("http://{addr}/chat")),
+            method: Some(method.into()),
+            body: Some(r#"{"prompt":"hi"}"#.into()),
+            ..Default::default()
+        };
+        // Act
+        let (status, text) = opened(q("post")).await;
+        let (get_status, get_text) = opened(q("GET")).await;
+        // Assert
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(
+            text.contains(r#"application/json {\"prompt\":\"hi\"}"#),
+            "{text}"
+        );
+        assert_eq!(get_status, StatusCode::BAD_GATEWAY);
+        assert!(get_text.contains("Choose POST"), "{get_text}");
+    }
+
+    #[tokio::test]
+    async fn a_request_refused_before_sending_keeps_no_query_token() {
+        let (status, text) = opened(ProxyQuery {
+            target: Some("ftp://h.test/events?token=s3cret".into()),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!text.contains("s3cret"), "{text}");
     }
 
     #[tokio::test]

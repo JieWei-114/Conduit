@@ -32,6 +32,18 @@ const STORE_MAX: usize = 64 * 1024 * 1024;
 const LOSSY_PREVIEW: usize = 4 * 1024;
 /// Marker after a header value that was not valid UTF-8 and is shown lossily.
 const LOSSY_MARK: &str = " [not UTF-8, shown lossily]";
+/// Body bytes read off the wire at most: past it reading stops and the caller gets 413, so a
+/// caller through a tunnel cannot stream into the receiver forever.
+const BODY_READ_MAX: usize = 64 * 1024 * 1024;
+/// How long a caller gets to send the whole body before it gets 408.
+const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Body text a hit carries in the list and the live stream; the whole kept body comes from
+/// `GET /hit?id=`, so 200 calls of 1 MB each are not sent (and drawn) on every load.
+const PREVIEW_BYTES: usize = 4 * 1024;
+/// The longest delay a saved response may wait before it answers.
+const DELAY_MAX_MS: u64 = 60_000;
+/// Where the window keeps the saved response, so it outlives a restart.
+const SAVED_KEY: &str = "conduit.webhook.response.v1";
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -121,25 +133,108 @@ struct SentResponse {
     status: u16,
     content_type: String,
     body: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    headers: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "is_zero")]
+    delay_ms: u64,
+    /// The rule that chose this response (`POST /retry`), when one did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
-struct RespConfig {
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// One response a capture answers with.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Resp {
     status: u16,
-    #[serde(rename = "contentType")]
     content_type: String,
+    /// Extra response headers, in order (CORS for a browser caller, a `Retry-After`).
+    headers: Vec<(String, String)>,
+    /// How long to wait before answering, to try a caller's timeout.
+    delay_ms: u64,
     body: String,
+}
+
+impl Default for Resp {
+    fn default() -> Self {
+        Self {
+            status: 200,
+            content_type: "application/json".into(),
+            headers: Vec::new(),
+            delay_ms: 0,
+            body: "{\"ok\":true}".into(),
+        }
+    }
+}
+
+/// A response for the calls one method and path pick out; the first rule that matches answers.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Rule {
+    /// Upper case; empty for any method.
+    method: String,
+    /// The path after the capture URL (`/retry`); ending in `*` it is a prefix.
+    path: String,
+    #[serde(flatten)]
+    resp: Resp,
+}
+
+impl Rule {
+    fn matches(&self, method: &str, path: &str) -> bool {
+        (self.method.is_empty() || self.method == method)
+            && match self.path.strip_suffix('*') {
+                Some(prefix) => path.starts_with(prefix),
+                None => self.path == path,
+            }
+    }
+
+    fn label(&self) -> String {
+        let m = if self.method.is_empty() {
+            "any"
+        } else {
+            &self.method
+        };
+        format!("{m} {}", self.path)
+    }
+}
+
+/// What every capture answers: the first matching rule's response, else the default one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RespConfig {
+    #[serde(flatten)]
+    default: Resp,
+    rules: Vec<Rule>,
+}
+
+impl RespConfig {
+    fn pick(&self, method: &str, path: &str) -> (&Resp, Option<String>) {
+        match self.rules.iter().find(|r| r.matches(method, path)) {
+            Some(r) => (&r.resp, Some(r.label())),
+            None => (&self.default, None),
+        }
+    }
 }
 
 static CAPTURED: Lazy<Mutex<Vec<Arc<Captured>>>> = Lazy::new(|| Mutex::new(Vec::new()));
 static SEQ: AtomicU64 = AtomicU64::new(0);
-static CONFIG: Lazy<Mutex<RespConfig>> = Lazy::new(|| {
-    Mutex::new(RespConfig {
-        status: 200,
-        content_type: "application/json".into(),
-        body: "{\"ok\":true}".into(),
-    })
-});
+/// The response saved in the window, read back at start; the default until one is saved.
+static CONFIG: Lazy<Mutex<RespConfig>> = Lazy::new(|| Mutex::new(saved_config()));
+
+/// The response the window saved last ([`SAVED_KEY`]), when it is there and still valid.
+fn saved_config() -> RespConfig {
+    super::store::saved_now()
+        .and_then(|all| {
+            let text = all.get(SAVED_KEY)?.as_str()?.to_string();
+            serde_json::from_str::<Value>(&text).ok()
+        })
+        .and_then(|v| parse_config(&v).ok())
+        .unwrap_or_default()
+}
 static TX: Lazy<broadcast::Sender<Arc<Captured>>> = Lazy::new(|| broadcast::channel(64).0);
 
 /// `m` locked, even when a thread panicked while holding it: the data is a list and a config,
@@ -188,15 +283,39 @@ fn mask_query(raw: &str) -> String {
         .join("&")
 }
 
+/// The webhook panel's own routes, on the main port. Captures arrive on the receiver port only
+/// (`receiver_routes`), so a program on this machine cannot push hits through the main port.
 pub fn routes() -> Router {
     Router::new()
-        .route("/in", any(capture))
-        .route("/in/*rest", any(capture))
+        .route("/receiver", get(receiver))
         .route("/list", get(list))
+        .route("/hit", get(hit))
         .route("/curl", get(curl))
         .route("/clear", post(clear))
         .route("/config", get(get_config).post(set_config))
         .route("/stream", get(stream))
+}
+
+/// The capture routes alone, under `/api/webhook`: everything the receiver port serves.
+pub fn receiver_routes() -> Router {
+    Router::new()
+        .route("/in", any(capture))
+        .route("/in/*rest", any(capture))
+}
+
+/// Where callers elsewhere should send their requests: the receiver port, or why it is not
+/// listening.
+/// Whether a hit on `path` is kept; for tests.
+#[cfg(test)]
+pub(crate) fn captured_path(path: &str) -> bool {
+    lock(&CAPTURED).iter().any(|h| h.path == path)
+}
+
+async fn receiver() -> Json<Value> {
+    match super::receiver_port() {
+        Ok(port) => Json(json!({ "ok": true, "port": port })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
 }
 
 async fn capture(req: Request) -> Response {
@@ -218,7 +337,40 @@ async fn capture(req: Request) -> Response {
         .map(|c| c.0.ip().to_string());
     let source = source_of(peer, &parts.headers);
 
-    let (kept, body_bytes, body_error) = read_capped(body, BODY_KEEP).await;
+    let (kept, body_bytes, body_error, refused) = match tokio::time::timeout(
+        BODY_READ_TIMEOUT,
+        read_capped(body, BODY_KEEP, BODY_READ_MAX),
+    )
+    .await
+    {
+        Ok(Read {
+            kept,
+            total,
+            error,
+            over,
+        }) => (
+            kept,
+            total,
+            error,
+            over.then_some((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "the body is larger than 64 MB",
+            )),
+        ),
+        // what had arrived is not at hand once the read is dropped: the hit says why it is empty
+        Err(_) => (
+            Vec::new(),
+            0,
+            Some(format!(
+                "the body did not arrive within {} s: answered 408",
+                BODY_READ_TIMEOUT.as_secs()
+            )),
+            Some((
+                StatusCode::REQUEST_TIMEOUT,
+                "the body did not arrive in time",
+            )),
+        ),
+    };
     let body_lossy =
         std::str::from_utf8(&kept).is_err() && !(body_bytes > BODY_KEEP && utf8_prefix_ok(&kept));
     let (body, body_base64) = if body_lossy {
@@ -232,6 +384,20 @@ async fn capture(req: Request) -> Response {
     };
 
     let cfg = lock(&CONFIG).clone();
+    let method = parts.method.as_str().to_string();
+    let (picked, rule) = cfg.pick(&method, &path);
+    let picked = match refused {
+        // the receiver's own answer, not the saved one: the caller should know its call was cut
+        Some((code, why)) => Resp {
+            status: code.as_u16(),
+            content_type: "text/plain".into(),
+            headers: Vec::new(),
+            delay_ms: 0,
+            body: format!("conduit webhook receiver: {why}"),
+        },
+        None => picked.clone(),
+    };
+    let rule = if refused.is_some() { None } else { rule };
     let host = parts
         .headers
         .get("host")
@@ -249,7 +415,6 @@ async fn capture(req: Request) -> Response {
             }
         )
     };
-    let method = parts.method.as_str().to_string();
     let url = replay_url(&raw_query);
     let masked_url = replay_url(&mask_query(&raw_query));
     let curl_truncated = kept.len() > CURL_BODY_MAX;
@@ -275,9 +440,12 @@ async fn capture(req: Request) -> Response {
         body_error,
         source,
         response: SentResponse {
-            status: cfg.status,
-            content_type: cfg.content_type.clone(),
-            body: cfg.body.clone(),
+            status: picked.status,
+            content_type: picked.content_type.clone(),
+            body: picked.body.clone(),
+            headers: picked.headers.clone(),
+            delay_ms: picked.delay_ms,
+            rule,
         },
         curl,
         curl_masked,
@@ -292,9 +460,34 @@ async fn capture(req: Request) -> Response {
     keep(&mut lock(&CAPTURED), rec.clone());
     let _ = TX.send(rec);
 
-    // the configured status was validated when it was saved
-    let status = StatusCode::from_u16(cfg.status).unwrap_or(StatusCode::OK);
-    (status, [("content-type", cfg.content_type)], cfg.body).into_response()
+    // shown at once, answered after the delay: the caller's wait is what is being tried
+    if picked.delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(picked.delay_ms)).await;
+    }
+    respond(&picked)
+}
+
+/// `r` as an HTTP answer. Status, content type and headers were checked when saved; one that
+/// still does not fit is left out rather than failing the answer.
+fn respond(r: &Resp) -> Response {
+    let mut res = (
+        StatusCode::from_u16(r.status).unwrap_or(StatusCode::OK),
+        r.body.clone(),
+    )
+        .into_response();
+    let h = res.headers_mut();
+    if let Ok(v) = axum::http::HeaderValue::from_str(&r.content_type) {
+        h.insert(axum::http::header::CONTENT_TYPE, v);
+    }
+    for (k, v) in &r.headers {
+        if let (Ok(k), Ok(v)) = (
+            axum::http::HeaderName::from_bytes(k.as_bytes()),
+            axum::http::HeaderValue::from_str(v),
+        ) {
+            h.append(k, v);
+        }
+    }
+    res
 }
 
 /// `rec` first in `list`, then the oldest dropped past [`CAP_MAX`] hits or [`STORE_MAX`] bytes.
@@ -312,10 +505,23 @@ fn keep(list: &mut Vec<Arc<Captured>>, rec: Arc<Captured>) {
     list.truncate(n);
 }
 
+/// What reading a body came to.
+struct Read {
+    /// The first bytes, at most the `keep` asked for.
+    kept: Vec<u8>,
+    /// Bytes that arrived in all.
+    total: usize,
+    /// Why reading stopped early, if it did.
+    error: Option<String>,
+    /// More than the hard limit arrived: reading stopped there.
+    over: bool,
+}
+
 /// The first `keep` bytes of `body`, its whole size, and why reading stopped early if it did:
 /// the rest is read and counted so an oversize request still shows up (as truncated) instead of
-/// being refused, and a body cut off mid-way is marked rather than stored as complete.
-async fn read_capped(body: axum::body::Body, keep: usize) -> (Vec<u8>, usize, Option<String>) {
+/// being refused, and a body cut off mid-way is marked rather than stored as complete. Past
+/// `limit` bytes reading stops, so no caller holds the receiver with an endless body.
+async fn read_capped(body: axum::body::Body, keep: usize, limit: usize) -> Read {
     let mut kept = Vec::new();
     let mut total = 0usize;
     let mut stream = body.into_data_stream();
@@ -327,7 +533,12 @@ async fn read_capped(body: axum::body::Body, keep: usize) -> (Vec<u8>, usize, Op
                     "the body stopped after {total} bytes: {}",
                     super::attempt::describe(&e)
                 );
-                return (kept, total, Some(why));
+                return Read {
+                    kept,
+                    total,
+                    error: Some(why),
+                    over: false,
+                };
             }
         };
         total += chunk.len();
@@ -335,8 +546,25 @@ async fn read_capped(body: axum::body::Body, keep: usize) -> (Vec<u8>, usize, Op
             let room = keep - kept.len();
             kept.extend_from_slice(&chunk[..chunk.len().min(room)]);
         }
+        if total > limit {
+            let why = format!(
+                "the body is larger than {} MB: stopped reading there and answered 413",
+                limit / (1024 * 1024)
+            );
+            return Read {
+                kept,
+                total,
+                error: Some(why),
+                over: true,
+            };
+        }
     }
-    (kept, total, None)
+    Read {
+        kept,
+        total,
+        error: None,
+        over: false,
+    }
 }
 
 /// Whether `bytes` is valid UTF-8 apart from a character cut off at the very end (a body
@@ -457,10 +685,89 @@ fn curl_command(method: &str, url: &str, headers: &[(String, String)], body: &[u
     format!("{prefix}{}", parts.join(" \\\n  "))
 }
 
-async fn list() -> Json<Value> {
+impl Captured {
+    /// The hit as the list and the live stream carry it: the body cut to [`PREVIEW_BYTES`]
+    /// (`bodyPreview` says so), without its base64 and cURL commands, which `GET /hit` gives.
+    fn summary(&self) -> Value {
+        let mut v = serde_json::to_value(self).unwrap_or_default();
+        if let Some(o) = v.as_object_mut() {
+            for k in ["curl", "curlMasked", "bodyBase64"] {
+                o.remove(k);
+            }
+            if self.body.len() > PREVIEW_BYTES {
+                o.insert("body".into(), json!(cut_text(&self.body, PREVIEW_BYTES)));
+                o.insert("bodyPreview".into(), json!(true));
+            }
+        }
+        v
+    }
+
+    /// Whether the panel's filter finds `needle` (lower case) in it: method, path, query,
+    /// headers or the whole kept body.
+    fn has(&self, needle: &str) -> bool {
+        self.method.to_lowercase().contains(needle)
+            || self.path.to_lowercase().contains(needle)
+            || self.raw_query.to_lowercase().contains(needle)
+            || self.body.to_lowercase().contains(needle)
+            || self
+                .headers
+                .iter()
+                .any(|(k, v)| format!("{k}: {v}").to_lowercase().contains(needle))
+    }
+}
+
+/// At most the first `max` bytes of `s`, cut on a character boundary.
+fn cut_text(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    /// Only hits containing this (any case), searched in their whole kept body.
+    q: Option<String>,
+}
+
+async fn list(axum::extract::Query(lq): axum::extract::Query<ListQuery>) -> Json<Value> {
     let buf: Vec<Arc<Captured>> = lock(&CAPTURED).clone();
-    let hits: Vec<&Captured> = buf.iter().map(|r| r.as_ref()).collect();
-    Json(json!({ "ok": true, "captured": hits, "bodyKeepBytes": BODY_KEEP }))
+    let needle =
+        lq.q.map(|q| q.trim().to_lowercase())
+            .filter(|q| !q.is_empty());
+    let hits: Vec<Value> = buf
+        .iter()
+        .filter(|h| needle.as_deref().is_none_or(|n| h.has(n)))
+        .map(|h| h.summary())
+        .collect();
+    Json(
+        json!({ "ok": true, "captured": hits, "bodyKeepBytes": BODY_KEEP, "previewBytes": PREVIEW_BYTES }),
+    )
+}
+
+#[derive(Deserialize)]
+struct HitQuery {
+    id: u64,
+}
+
+/// One kept hit whole: its kept body, base64 and cURL commands.
+async fn hit(axum::extract::Query(q): axum::extract::Query<HitQuery>) -> Response {
+    match lock(&CAPTURED).iter().find(|r| r.id == q.id).cloned() {
+        Some(h) => {
+            let mut v = serde_json::to_value(h.as_ref()).unwrap_or_default();
+            v["ok"] = json!(true);
+            Json(v).into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "no such hit: it was cleared or dropped" })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -498,18 +805,13 @@ async fn clear() -> Json<Value> {
 }
 
 async fn get_config() -> Json<Value> {
-    let cfg = lock(&CONFIG).clone();
-    Json(
-        json!({ "ok": true, "status": cfg.status, "contentType": cfg.content_type, "body": cfg.body }),
-    )
+    config_json(&lock(&CONFIG))
 }
 
-#[derive(Deserialize)]
-struct ConfigReq {
-    status: Option<Value>,
-    #[serde(rename = "contentType")]
-    content_type: Option<String>,
-    body: Option<String>,
+fn config_json(cfg: &RespConfig) -> Json<Value> {
+    let mut v = serde_json::to_value(cfg).unwrap_or_default();
+    v["ok"] = json!(true);
+    Json(v)
 }
 
 /// The status a saved response uses: absent or blank means 200; anything else must be an HTTP
@@ -531,9 +833,172 @@ fn parse_status(v: Option<&Value>) -> Result<u16, String> {
     }
 }
 
-async fn set_config(Json(b): Json<ConfigReq>) -> Response {
-    let status = match parse_status(b.status.as_ref()) {
-        Ok(s) => s,
+/// A content type that can go out as a header: a newline or other control character in it would
+/// make every capture fail to answer.
+pub(crate) fn check_content_type(ct: &str) -> Result<(), String> {
+    axum::http::HeaderValue::from_str(ct)
+        .map(|_| ())
+        .map_err(|_| format!("the content type {ct:?} is not a valid header value (no line breaks or control characters)"))
+}
+
+/// Headers a response may set: valid names and values, and none that would break how the answer
+/// is framed (its length, encoding or connection), which the receiver sets itself.
+pub(crate) fn check_header(name: &str, value: &str) -> Result<(), String> {
+    const OWN: [&str; 5] = [
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "content-type",
+        "host",
+    ];
+    if axum::http::HeaderName::from_bytes(name.trim().as_bytes()).is_err() {
+        return Err(format!("{name:?} is not a valid header name"));
+    }
+    if OWN.contains(&name.trim().to_ascii_lowercase().as_str()) {
+        return Err(format!(
+            "{} is set by the receiver{}",
+            name.trim(),
+            if name.trim().eq_ignore_ascii_case("content-type") {
+                "; use Content type"
+            } else {
+                ""
+            }
+        ));
+    }
+    if axum::http::HeaderValue::from_str(value).is_err() {
+        return Err(format!(
+            "the value of {} is not a valid header value (no line breaks or control characters)",
+            name.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Response headers as sent: `[[name, value], …]` or `{name: value}`; blank names dropped.
+fn parse_headers(v: Option<&Value>) -> Result<Vec<(String, String)>, String> {
+    let pairs: Vec<(String, String)> = match v {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|p| match p.as_array().map(Vec::as_slice) {
+                Some([Value::String(k), Value::String(v)]) => Ok((k.clone(), v.clone())),
+                _ => Err("headers must be [name, value] pairs".to_string()),
+            })
+            .collect::<Result<_, _>>()?,
+        Some(Value::Object(o)) => o
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    v.as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string()),
+                )
+            })
+            .collect(),
+        Some(_) => return Err("headers must be [name, value] pairs".into()),
+    };
+    let mut out = Vec::new();
+    for (k, v) in pairs {
+        if k.trim().is_empty() {
+            continue;
+        }
+        check_header(&k, &v)?;
+        out.push((k.trim().to_string(), v));
+    }
+    Ok(out)
+}
+
+/// One response from its JSON fields; `what` names it in an error ("rule 2").
+fn parse_resp(v: &Value, what: &str) -> Result<Resp, String> {
+    let at = |e: String| {
+        if what.is_empty() {
+            e
+        } else {
+            format!("{what}: {e}")
+        }
+    };
+    let status = parse_status(v.get("status")).map_err(at)?;
+    let content_type = v
+        .get("contentType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("application/json")
+        .to_string();
+    check_content_type(&content_type).map_err(at)?;
+    let headers = parse_headers(v.get("headers")).map_err(at)?;
+    let delay_ms = match v.get("delayMs") {
+        None | Some(Value::Null) => 0,
+        Some(Value::String(s)) if s.trim().is_empty() => 0,
+        Some(d) => d
+            .as_u64()
+            .or_else(|| d.as_str().and_then(|s| s.trim().parse().ok()))
+            .filter(|n| *n <= DELAY_MAX_MS)
+            .ok_or_else(|| {
+                at(format!(
+                    "the delay must be whole milliseconds from 0 to {DELAY_MAX_MS}, got {d}"
+                ))
+            })?,
+    };
+    let body = v
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Ok(Resp {
+        status,
+        content_type,
+        headers,
+        delay_ms,
+        body,
+    })
+}
+
+/// A saved response and its rules from the JSON the panel sends (and keeps), checked.
+fn parse_config(v: &Value) -> Result<RespConfig, String> {
+    let default = parse_resp(v, "")?;
+    let mut rules = Vec::new();
+    if let Some(list) = v.get("rules").filter(|r| !r.is_null()) {
+        let list = list.as_array().ok_or("rules must be a list")?;
+        for (i, r) in list.iter().enumerate() {
+            let what = format!("rule {}", i + 1);
+            let method = r
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            let method = if method == "ANY" || method == "*" {
+                String::new()
+            } else {
+                method
+            };
+            if !method.is_empty() && axum::http::Method::from_bytes(method.as_bytes()).is_err() {
+                return Err(format!("{what}: {method:?} is not an HTTP method"));
+            }
+            let path = r
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !path.starts_with('/') {
+                return Err(format!("{what}: the path must start with / (the part after the capture URL, e.g. /retry or /orders/*)"));
+            }
+            rules.push(Rule {
+                method,
+                path,
+                resp: parse_resp(r, &what)?,
+            });
+        }
+    }
+    Ok(RespConfig { default, rules })
+}
+
+async fn set_config(Json(b): Json<Value>) -> Response {
+    let cfg = match parse_config(&b) {
+        Ok(c) => c,
         Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -542,17 +1007,85 @@ async fn set_config(Json(b): Json<ConfigReq>) -> Response {
                 .into_response()
         }
     };
-    let cfg = RespConfig {
-        status,
-        content_type: b
-            .content_type
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "application/json".into()),
-        body: b.body.unwrap_or_default(),
-    };
     *lock(&CONFIG) = cfg.clone();
-    Json(json!({ "ok": true, "status": cfg.status, "contentType": cfg.content_type, "body": cfg.body }))
-        .into_response()
+    config_json(&cfg).into_response()
+}
+
+/// A hit as the AI assistant reads it: credential headers and query values blanked, the body
+/// cut to what it is sent.
+fn for_ai(h: &Captured) -> Value {
+    for_ai_cut(h, super::ai::RESULT_BODY_MAX)
+}
+
+/// [`for_ai`] with the body cut to `max` bytes; also the status it was answered with.
+fn for_ai_cut(h: &Captured, max: usize) -> Value {
+    let body = cut_text(&h.body, max);
+    let cut = body.len() < h.body.len();
+    json!({
+        "at": h.at,
+        "method": h.method,
+        "path": h.path,
+        "query": mask_query(&h.raw_query),
+        "headers": mask_headers(&h.headers),
+        "body": body,
+        "bodyCut": cut || h.body_truncated,
+        "bodyLossy": h.body_lossy,
+        "answered": h.response.status,
+    })
+}
+
+/// Body bytes each hit carries in [`recent`]: a list is for finding a call, `watch` reads one whole.
+const RECENT_BODY_MAX: usize = 4 * 1024;
+
+/// The latest `count` hits kept, newest first, the ones containing `contains` only (in what the
+/// assistant reads of them, secrets masked), each body cut to [`RECENT_BODY_MAX`]; and how many
+/// are kept in all.
+pub(crate) fn recent(count: usize, contains: Option<&str>) -> (Vec<Value>, usize) {
+    let kept: Vec<Arc<Captured>> = lock(&CAPTURED).clone();
+    let hits = kept
+        .iter()
+        .filter(|h| hit_matches(h, contains))
+        .take(count)
+        .map(|h| super::ai::mask_for_ai(for_ai_cut(h, RECENT_BODY_MAX)))
+        .collect();
+    (hits, kept.len())
+}
+
+/// Whether a hit is the one waited for: `contains` found in what the assistant reads of it
+/// (secrets masked), so a guess cannot find out a masked value one character at a time.
+fn hit_matches(h: &Captured, contains: Option<&str>) -> bool {
+    contains.is_none_or(|c| super::ai::has_text(&super::ai::mask_for_ai(for_ai(h)), c))
+}
+
+/// A hit that matches `contains`: the latest one kept from the last `look_back`, else the next
+/// to arrive within `timeout`. Also how many others arrived meanwhile.
+/// The kept list is newest first, so the first match in it is the latest.
+pub(crate) async fn wait_hit(
+    contains: Option<&str>,
+    look_back: std::time::Duration,
+    timeout: std::time::Duration,
+) -> (Option<Value>, usize) {
+    // subscribed first, so a hit arriving while the kept ones are searched is not missed
+    let mut rx = TX.subscribe();
+    let since = chrono::Utc::now() - chrono::Duration::from_std(look_back).unwrap_or_default();
+    let kept: Vec<Arc<Captured>> = lock(&CAPTURED).clone();
+    let recent = kept.iter().find(|h| {
+        chrono::DateTime::parse_from_rfc3339(&h.at).is_ok_and(|t| t >= since)
+            && hit_matches(h, contains)
+    });
+    if let Some(h) = recent {
+        return (Some(for_ai(h)), 0);
+    }
+    let mut others = 0;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(h)) if hit_matches(&h, contains) => return (Some(for_ai(&h)), others),
+            Ok(Ok(_)) => others += 1,
+            Ok(Err(broadcast::error::RecvError::Lagged(n))) => others += n as usize,
+            Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return (None, others),
+        }
+    }
 }
 
 async fn stream() -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
@@ -562,19 +1095,50 @@ async fn stream() -> Sse<impl Stream<Item = Result<Event, std::convert::Infallib
         Ok(match res {
             Ok(rec) => Event::default()
                 .event("hit")
-                .data(serde_json::to_string(rec.as_ref()).unwrap_or_default()),
+                .data(rec.summary().to_string()),
             // this listener fell behind; the hits are still in the list
             Err(BroadcastStreamRecvError::Lagged(n)) => Event::default()
                 .event("lagged")
                 .data(json!({ "dropped": n }).to_string()),
         })
     });
-    Sse::new(ready.chain(hits))
+    Sse::new(ready.chain(hits)).keep_alive(super::keep_alive())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Held by the tests that subscribe to new hits, so one does not see another's subscription.
+    static TX_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A stream whose client went away is dropped promptly, even with nothing to send, and
+    /// releases what it held (here, its subscription to new hits).
+    #[tokio::test]
+    async fn a_stream_whose_client_left_is_dropped_within_one_keep_alive() {
+        let _serial = TX_TESTS.lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, routes()).await.unwrap() });
+        let before = TX.receiver_count();
+        let mut res = reqwest::get(format!("http://{addr}/stream")).await.unwrap();
+        let _first = res.chunk().await.unwrap();
+        assert_eq!(
+            TX.receiver_count(),
+            before + 1,
+            "subscribed while connected"
+        );
+        drop(res);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while TX.receiver_count() > before && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            TX.receiver_count(),
+            before,
+            "released after the client left"
+        );
+    }
 
     #[test]
     fn a_query_is_decoded_and_keeps_repeated_keys() {
@@ -676,10 +1240,21 @@ mod tests {
     #[tokio::test]
     async fn an_oversize_body_is_kept_in_part_and_counted() {
         let body = axum::body::Body::from(vec![b'x'; 25]);
-        let (kept, total, err) = read_capped(body, 10).await;
-        assert_eq!(kept.len(), 10);
-        assert_eq!(total, 25);
-        assert!(err.is_none());
+        let r = read_capped(body, 10, 100).await;
+        assert_eq!(r.kept.len(), 10);
+        assert_eq!(r.total, 25);
+        assert!(r.error.is_none() && !r.over);
+    }
+
+    #[tokio::test]
+    async fn a_body_past_the_hard_limit_stops_being_read() {
+        let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
+            (0..10).map(|_| Ok(vec![b'x'; 10])).collect();
+        let body = axum::body::Body::from_stream(futures_util::stream::iter(chunks));
+        let r = read_capped(body, 5, 25).await;
+        assert!(r.over, "past the limit");
+        assert_eq!(r.total, 30, "stopped at the first chunk past it");
+        assert!(r.error.unwrap().contains("answered 413"));
     }
 
     #[tokio::test]
@@ -692,9 +1267,9 @@ mod tests {
             )),
         ];
         let body = axum::body::Body::from_stream(futures_util::stream::iter(chunks));
-        let (kept, total, err) = read_capped(body, 10).await;
-        assert_eq!((kept.as_slice(), total), (&b"abc"[..], 3));
-        let err = err.expect("a body error");
+        let r = read_capped(body, 10, 100).await;
+        assert_eq!((r.kept.as_slice(), r.total), (&b"abc"[..], 3));
+        let err = r.error.expect("a body error");
         assert!(
             err.contains("after 3 bytes") && err.contains("connection reset"),
             "{err}"
@@ -738,6 +1313,9 @@ mod tests {
                 status: 200,
                 content_type: String::new(),
                 body: String::new(),
+                headers: vec![],
+                delay_ms: 0,
+                rule: None,
             },
             curl: String::new(),
             curl_masked: String::new(),
@@ -771,7 +1349,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_large_or_binary_body_is_capped_and_its_curl_built_on_request() {
-        let app = Router::new().nest("/api/webhook", routes());
+        let app = Router::new().nest("/api/webhook", routes().merge(receiver_routes()));
         let addr = {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -819,9 +1397,34 @@ mod tests {
             )
         );
         assert_eq!(big["curlTruncated"], true);
-        assert!(big["curl"].as_str().unwrap().len() < CURL_BODY_MAX + 1024);
+        assert_eq!(
+            big["body"].as_str().unwrap().len(),
+            PREVIEW_BYTES,
+            "the list carries a preview"
+        );
         assert!(big.get("bodyBase64").is_none());
-        let bin = hits.iter().find(|h| h["path"] == "/bin").unwrap();
+        // the whole hit comes on request
+        let whole = |path: &'static str| {
+            let id = hits.iter().find(|h| h["path"] == path).unwrap()["id"]
+                .as_u64()
+                .unwrap();
+            let client = client.clone();
+            async move {
+                client
+                    .get(format!("http://{addr}/api/webhook/hit?id={id}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .map(|b| serde_json::from_slice::<Value>(&b).unwrap())
+                    .unwrap()
+            }
+        };
+        let big_whole = whole("/big").await;
+        assert_eq!(big_whole["body"].as_str().unwrap().len(), BODY_KEEP);
+        assert!(big_whole["curl"].as_str().unwrap().len() < CURL_BODY_MAX + 1024);
+        let bin = whole("/bin").await;
         assert_eq!(bin["bodyLossy"], true);
         assert_eq!(bin["bodyBase64"], "/wAQ");
         assert!(
@@ -864,6 +1467,126 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn a_look_back_wait_returns_the_latest_matching_call() {
+        let _serial = TX_TESTS.lock().await;
+        let tag = format!("lookback-{}", std::process::id());
+        for (i, word) in ["older", "newer"].iter().enumerate() {
+            let mut h = (*hit(9_000_000 + i as u64, 0)).clone();
+            h.at = chrono::Utc::now().to_rfc3339();
+            h.body = format!("{tag} {word}");
+            keep(&mut lock(&CAPTURED), Arc::new(h));
+        }
+        let (found, _) = wait_hit(
+            Some(&tag),
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(found.unwrap()["body"], format!("{tag} newer"));
+        let (list, _) = recent(5, Some(&tag));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["body"], format!("{tag} newer"), "newest first");
+    }
+
+    #[test]
+    fn a_saved_response_is_checked_whole() {
+        let ok = parse_config(&json!({
+            "status": "201", "contentType": "text/plain", "body": "hi", "delayMs": 250,
+            "headers": [["access-control-allow-origin", "*"], ["", "dropped"]],
+            "rules": [{ "method": "post", "path": "/retry", "status": 500, "body": "later" },
+                      { "method": "any", "path": "/orders/*", "status": 404 }],
+        }))
+        .unwrap();
+        assert_eq!((ok.default.status, ok.default.delay_ms), (201, 250));
+        assert_eq!(
+            ok.default.headers,
+            vec![("access-control-allow-origin".to_string(), "*".to_string())]
+        );
+        assert_eq!(ok.pick("POST", "/retry").0.status, 500);
+        assert_eq!(ok.pick("POST", "/retry").1.as_deref(), Some("POST /retry"));
+        assert_eq!(
+            ok.pick("GET", "/retry").0.status,
+            201,
+            "another method: the default"
+        );
+        assert_eq!(ok.pick("GET", "/orders/7").0.status, 404, "a prefix rule");
+        for (bad, why) in [
+            (
+                json!({ "contentType": "text/plain\r\nx-evil: 1" }),
+                "not a valid header value",
+            ),
+            (
+                json!({ "headers": [["content-length", "9"]] }),
+                "set by the receiver",
+            ),
+            (
+                json!({ "headers": [["bad name", "v"]] }),
+                "not a valid header name",
+            ),
+            (
+                json!({ "headers": [["x-a", "v\nw"]] }),
+                "not a valid header value",
+            ),
+            (json!({ "delayMs": 999_999 }), "from 0 to 60000"),
+            (
+                json!({ "rules": [{ "path": "retry" }] }),
+                "must start with /",
+            ),
+            (
+                json!({ "rules": [{ "path": "/x", "status": 42 }] }),
+                "rule 1: status",
+            ),
+        ] {
+            let e = parse_config(&bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        let empty = parse_config(&json!({})).unwrap();
+        assert_eq!(
+            (
+                empty.default.status,
+                empty.default.content_type.as_str(),
+                empty.default.body.as_str()
+            ),
+            (200, "application/json", "")
+        );
+    }
+
+    #[test]
+    fn an_answer_carries_its_headers_and_content_type() {
+        let r = respond(&Resp {
+            status: 503,
+            content_type: "text/plain".into(),
+            headers: vec![
+                ("retry-after".into(), "5".into()),
+                ("x-a".into(), "1".into()),
+                ("x-a".into(), "2".into()),
+            ],
+            delay_ms: 0,
+            body: "busy".into(),
+        });
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.headers()["content-type"], "text/plain");
+        assert_eq!(r.headers()["retry-after"], "5");
+        assert_eq!(
+            r.headers().get_all("x-a").iter().count(),
+            2,
+            "a repeated header is kept"
+        );
+    }
+
+    #[test]
+    fn the_list_carries_a_preview_and_the_hit_route_the_whole_body() {
+        let big = hit(1, PREVIEW_BYTES * 3);
+        let s = big.summary();
+        assert_eq!(s["body"].as_str().unwrap().len(), PREVIEW_BYTES);
+        assert_eq!(s["bodyPreview"], true);
+        assert!(s.get("curl").is_none() && s.get("curlMasked").is_none());
+        assert!(big.has("xxx") && !big.has("nothing-like-this"));
+        let small = hit(2, 10).summary();
+        assert!(small.get("bodyPreview").is_none());
     }
 
     #[test]

@@ -1,60 +1,48 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useFlash } from './useFlash';
 import { SaveAs } from './SaveAs';
-import { ConnPill, Empty, FeedRow, LongField, PanelHead, ReqTabs, Section, usePersist } from './ui';
+import { ConnPill, Empty, FeedRow, LongField, MOD, PanelHead, ReqTabs, Section, usePersist } from './ui';
 import { EXAMPLES } from './examples';
 import { OutcomeView, type Outcome } from './AttemptLog';
 import { downloadJson, isSensitiveHeader, maskUrl } from './share';
-import { maskSecrets } from './vars';
+import AuthBox, { AUTH_DEFAULTS, authHeader } from './AuthBox';
+import { RequestVarsBox } from './RequestVarsBox';
+import { activeEnv, maskSecrets, NO_REQUEST_VARS, resolve, usesVars, useEnvs } from './vars';
+import { credentialValues, DEFAULTS, messageBytes, unsaved, type WsForm } from './wsForm';
 import type { AttemptLog } from './types';
+import { aiSecrets, preparedVars, reportAiResult, secretRefs, useAiHeld, useAiPrepare, type AiTag, type PreparedVars } from './ai';
+import { AiNote } from './AiNote';
+import { addFlags, tabScope, useFlagGuard, useFlagTabs } from './aiFlags';
 
 const LS_TABS = 'conduit.ws.tabs.v1';
 const LS_FORM = 'conduit.ws.form.v1'; // legacy single-form (migrated)
 const LS_SAVED = 'conduit.ws.saved.v1';
 
-/**
- * Socket.IO rides on a WebSocket, so it lives here as a third mode rather than
- * in a panel of its own: same proxy, same saved connections, same tabs, same
- * message feed. Only the framing differs, and only the `sio*` fields below.
- *
- * Wire format (one text frame each):
- *   engine.io  0{...}=open  1=close  2=ping  3=pong  4<sio>=message
- *   socket.io  0=CONNECT 1=DISCONNECT 2=EVENT 3=ACK 4=CONNECT_ERROR
- *   connect    40[/ns,][authJSON]        event  42[/ns,][ackId]["name",arg]
- * The server pings, we pong; without that it drops the connection.
- */
-interface WsForm {
-  mode: 'ws' | 'sio' | 'sse';
-  url: string;
-  headers: string; // k: v per line (Authorization etc.)
-  protocols: string; // comma-separated subprotocols
-  sioPath: string; // socket.io mount path
-  sioNamespace: string; // socket.io namespace
-  sioQuery: string; // extra handshake query string
-  sioAuth: string; // JSON carried in the CONNECT packet
-  sioEvent: string; // event name to emit
-  sioPayload: string; // JSON argument to emit with it
-}
-const DEFAULTS: WsForm = {
-  mode: 'ws',
-  url: 'wss://',
-  headers: '',
-  protocols: '',
-  sioPath: '/socket.io',
-  sioNamespace: '/',
-  sioQuery: '',
-  sioAuth: '',
-  sioEvent: '',
-  sioPayload: '{}',
-};
+/** The most messages a tab keeps; older ones are dropped, and the feed says how many. */
+const MAX_MSGS = 300;
+/** How long arriving messages are gathered before the feed is drawn again: a fast stream
+ *  redraws a few times a second rather than once per message. */
+const BATCH_MS = 50;
+/** How often, at most, an assistant's tab tells it how it stands. */
+const REPORT_MS = 400;
 
-interface WTab { id: number; form: WsForm }
+const SSE_METHODS = ['GET', 'POST', 'PUT', 'PATCH'];
+
+/** How much message text one report gives the assistant, newest first. */
+const MESSAGES_FOR_AI = 48 * 1024;
+
+/** `ai`: prepared by the assistant, which follows the tab while it stays on what was prepared
+ *  (`target`: its mode and URL) */
+interface WTab { id: number; form: WsForm; ai?: AiTag & { target: string } }
 interface Msg { id: number; dir: 'in' | 'out' | 'sys'; at: string; text: string; channel?: string; meta?: string }
+/** A tab's messages, newest first, and how many older ones were dropped past [`MAX_MSGS`]. */
+interface Feed { list: Msg[]; dropped: number }
+const NO_FEED: Feed = { list: [], dropped: 0 };
 /** What the server answered instead of a stream (a 401, say), passed on by the proxy. */
 interface Refusal { status: number; body?: string; bodyError?: string | null }
 type St = {
   s: 'idle' | 'connecting' | 'live' | 'error';
-  /** why it closed, while idle */
+  /** why it closed, while idle; what it waits for, while connecting */
   msg?: string;
   /** why it failed, while in error */
   outcome?: Outcome;
@@ -62,8 +50,8 @@ type St = {
   /** the record of the handshake that opened the stream */
   openLog?: AttemptLog;
 };
-
-const MOD = navigator.platform.includes('Mac') ? '⌘' : 'Ctrl';
+/** What a connection was opened with: the form with its variables filled, and the values to mask. */
+interface Sent { form: WsForm; secrets: string[] }
 
 /** RFC 6455 close codes, for reading a close at a glance. */
 const CLOSE_CODES: Record<number, string> = {
@@ -125,7 +113,7 @@ function loadJson<T>(key: string, fb: T): T {
   }
 }
 function hydrate(f: Partial<WsForm>): WsForm {
-  return { ...DEFAULTS, ...f };
+  return { ...DEFAULTS, ...f, auth: { ...AUTH_DEFAULTS, ...(f.auth ?? {}) }, vars: { ...NO_REQUEST_VARS, ...(f.vars ?? {}) } };
 }
 function loadTabs(): { tabs: WTab[]; activeId: number } {
   try {
@@ -142,24 +130,177 @@ function loadTabs(): { tabs: WTab[]; activeId: number } {
   return { tabs: [{ id: 1, form: hydrate(old) }], activeId: 1 };
 }
 
+/** The header lines as an object, or which lines cannot be one (no `name:` part). */
+function headersObj(f: WsForm): { h: Record<string, string>; bad: string[] } {
+  const h: Record<string, string> = {};
+  const bad: string[] = [];
+  f.headers.split('\n').forEach((line, n) => {
+    if (!line.trim()) return;
+    const i = line.indexOf(':');
+    if (i > 0 && line.slice(0, i).trim()) h[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+    else bad.push(`line ${n + 1} ("${line.trim().slice(0, 40)}") has no "name:" part`);
+  });
+  return { h, bad };
+}
+/** The handshake headers to send: the header lines, then the Auth box's Authorization, which
+ *  wins over an Authorization line so the same credential goes every time. */
+function sendHeaders(f: WsForm, extra: Record<string, string> = {}): Record<string, string> {
+  const h = { ...headersObj(f).h, ...extra };
+  const a = authHeader(f.auth);
+  if (a) {
+    for (const k of Object.keys(h)) if (k.toLowerCase() === 'authorization') delete h[k];
+    h.authorization = a;
+  }
+  return h;
+}
+/** The headers query parameter (the lines were checked by `notReady`). */
+const headersParam = (h: Record<string, string>): string => btoa(unescape(encodeURIComponent(JSON.stringify(h))));
+
+/** Whether `f` sends a body when it opens an event stream. */
+const sseSendsBody = (f: WsForm) => f.mode === 'sse' && !['GET', 'HEAD'].includes(f.sseMethod);
+
+/**
+ * The text fields `f` opens its connection with that may hold `{{name}}` references, keyed by how
+ * an error should name them. A field the mode leaves out is not filled.
+ */
+function templatesOf(f: WsForm): Record<string, string> {
+  const t: Record<string, string> = { URL: f.url, headers: f.headers };
+  if (f.auth.type === 'bearer' || f.auth.type === 'oauth2') t['auth token'] = f.auth.bearer;
+  if (f.auth.type === 'basic') {
+    t['auth user'] = f.auth.basicUser;
+    t['auth password'] = f.auth.basicPass;
+  }
+  if (f.auth.type === 'raw') t['auth value'] = f.auth.raw;
+  if (f.mode === 'ws') t.subprotocols = f.protocols;
+  if (f.mode === 'sio') {
+    t.path = f.sioPath;
+    t.namespace = f.sioNamespace;
+    t['handshake query'] = f.sioQuery;
+    t['auth JSON'] = f.sioAuth;
+  }
+  if (sseSendsBody(f)) t.body = f.sseBody;
+  return t;
+}
+/** `f` with the fields `templatesOf(f)` named replaced by their filled values in `r`. */
+function applyRendered(f: WsForm, r: Record<string, string>): WsForm {
+  const v = (key: string, fallback: string) => r[key] ?? fallback;
+  return {
+    ...f,
+    url: v('URL', f.url),
+    headers: v('headers', f.headers),
+    protocols: v('subprotocols', f.protocols),
+    sioPath: v('path', f.sioPath),
+    sioNamespace: v('namespace', f.sioNamespace),
+    sioQuery: v('handshake query', f.sioQuery),
+    sioAuth: v('auth JSON', f.sioAuth),
+    sseBody: v('body', f.sseBody),
+    auth: {
+      ...f.auth,
+      bearer: v('auth token', f.auth.bearer),
+      basicUser: v('auth user', f.auth.basicUser),
+      basicPass: v('auth password', f.auth.basicPass),
+      raw: v('auth value', f.auth.raw),
+    },
+  };
+}
+
+/** Why the form cannot connect yet, or null when it can. */
+function notReady(f: WsForm): string | null {
+  const url = f.url.trim();
+  if (!url || /^(wss?|https?):\/\/$/i.test(url)) return 'Enter a URL first.';
+  // a URL that is one {{variable}} is judged once it is filled
+  const templated = url.startsWith('{{');
+  if (!templated) {
+    if (f.mode === 'sse' && !/^https?:\/\//i.test(url)) return 'The URL must start with http:// or https://.';
+    if (f.mode === 'sio' && !sioTarget(f)) return 'The URL must start with http://, https://, ws:// or wss:// and name a host.';
+    if (f.mode === 'ws' && !/^wss?:\/\//i.test(url)) return 'The URL must start with ws:// or wss://.';
+  }
+  const { bad } = headersObj(f);
+  if (bad.length) return `Fix the headers: ${bad.join('; ')}.`;
+  if (f.timeoutMs.trim() && !/^\d+$/.test(f.timeoutMs.trim())) return 'The timeout must be a whole number of milliseconds.';
+  if (f.mode !== 'sse' && f.pingSec.trim() && !/^\d+$/.test(f.pingSec.trim())) return 'The keepalive must be a whole number of seconds.';
+  if (f.mode === 'sio' && f.sioAuth.trim()) {
+    if (f.sioVersion === '3') return 'Auth JSON needs Socket.IO 3 or later (Engine.IO v4): for Socket.IO 2, put the token in the Handshake query.';
+    try {
+      JSON.parse(f.sioAuth);
+    } catch {
+      // a reference makes it JSON only once filled: checked again then
+      if (!f.sioAuth.includes('{{')) return 'The Auth JSON is not valid JSON.';
+    }
+  }
+  return null;
+}
+
+/* Socket.IO's own handshake URL. The path falls back only when it is blank
+   after trimming the slashes off — `'/' + ''` is still truthy, so a plain
+   `||` fallback would let an empty path through as `//`. */
+function sioTarget(f: WsForm): string | null {
+  let u = f.url.trim();
+  if (!u) return null;
+  u = u.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+  // A host is required, not just a scheme: trimming trailing slashes off a
+  // bare "wss://" would otherwise yield "wss:" and a malformed target.
+  if (!/^wss?:\/\/[^/?#]+/i.test(u)) return null;
+  u = u.replace(/\/+$/, '');
+  const trimmed = f.sioPath.trim().replace(/^\/+|\/+$/g, '');
+  const path = trimmed ? `/${trimmed}` : '/socket.io';
+  const extra = f.sioQuery.trim() ? `&${f.sioQuery.trim().replace(/^[?&]/, '')}` : '';
+  return `${u}${path}/?EIO=${f.sioVersion === '3' ? 3 : 4}&transport=websocket${extra}`;
+}
+
+/** "/ns," for a real namespace, empty for the default one. */
+function nsPrefix(f: WsForm) {
+  const ns = f.sioNamespace.trim();
+  return ns && ns !== '/' ? `${ns.startsWith('/') ? ns : `/${ns}`},` : '';
+}
+
+/** The options a proxy connection is opened with, as the proxy reads them. */
+function proxyOptions(f: WsForm): Record<string, string> {
+  const o: Record<string, string> = {};
+  if (f.insecure) o.insecure = '1';
+  if (f.timeoutMs.trim()) o.timeoutMs = f.timeoutMs.trim();
+  if (f.mode !== 'sse' && f.pingSec.trim() && Number(f.pingSec) > 0) o.ping = f.pingSec.trim();
+  return o;
+}
+
 export default function WsPanel() {
   const init = useRef<{ tabs: WTab[]; activeId: number } | null>(null);
   if (!init.current) init.current = loadTabs();
   const [tabs, setTabs] = useState<WTab[]>(init.current.tabs);
   const [activeId, setActiveId] = useState<number>(init.current.activeId);
+  // what the assistant prepared here, for the list of what waits for the user and its Not now
+  useAiHeld(
+    'ws',
+    tabs.map((t) => t.ai),
+    (id) => setTabs((ts) => ts.map((t) => (t.ai?.id === id ? { ...t, ai: undefined } : t))),
+    (id) => {
+      const t = tabs.find((x) => x.ai?.id === id);
+      if (t) setActiveId(t.id);
+    },
+  );
   const active = tabs.find((t) => t.id === activeId) ?? tabs[0];
   const form = active.form;
+  const envs = useEnvs();
 
   const [saved, setSaved] = useState<{ name: string; form: WsForm }[]>(() => loadJson(LS_SAVED, []));
   const [picked, setPicked] = useState('');
 
   // per-tab runtime (memory only)
-  const [msgsMap, setMsgsMap] = useState<Record<number, Msg[]>>({});
+  const [msgsMap, setMsgsMap] = useState<Record<number, Feed>>({});
   const [stateMap, setStateMap] = useState<Record<number, St>>({});
   const [filterMap, setFilterMap] = useState<Record<number, string>>({});
   const [outboxMap, setOutboxMap] = useState<Record<number, string>>({});
+  /** a paused tab's feed as it was when paused: the list on screen stays still */
+  const [pausedMap, setPausedMap] = useState<Record<number, Msg[]>>({});
   const wsRefs = useRef<Map<number, WebSocket>>(new Map());
   const sseRefs = useRef<Map<number, AbortController>>(new Map());
+  /** Engine.IO v3: the ping timer each Socket.IO tab runs */
+  const sioPings = useRef<Map<number, ReturnType<typeof setInterval>>>(new Map());
+  const ackSeq = useRef<Record<number, number>>({});
+  /** what each open connection was opened with, for masking and for Socket.IO framing */
+  const sentRef = useRef<Record<number, Sent>>({});
+  /** bumped by every connect and disconnect: a connect still filling its variables checks it */
+  const gens = useRef<Record<number, number>>({});
   const idRef = useRef(0);
 
   const setForm = (u: (f: WsForm) => WsForm) =>
@@ -167,66 +308,58 @@ export default function WsPanel() {
   const set = <K extends keyof WsForm>(k: K, v: WsForm[K]) => setForm((f) => ({ ...f, [k]: v }));
 
   const persisted = useMemo(() => ({ tabs, activeId }), [tabs, activeId]);
-  usePersist(LS_TABS, persisted, () => JSON.stringify({ tabs, activeId }));
+  usePersist(LS_TABS, persisted, () => JSON.stringify({ tabs: tabs.map((t) => ({ id: t.id, form: unsaved(t.form) })), activeId }));
+
+  // Messages are gathered and drawn together: a stream of hundreds a second would otherwise
+  // rebuild the feed once per message.
+  const queued = useRef<Record<number, Msg[]>>({});
+  const flushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flush = () => {
+    flushTimer.current = null;
+    const q = queued.current;
+    queued.current = {};
+    setMsgsMap((mm) => {
+      const next = { ...mm };
+      for (const [k, fresh] of Object.entries(q)) {
+        const id = Number(k);
+        const prev = mm[id] ?? NO_FEED;
+        const all = [...fresh, ...prev.list];
+        next[id] = { list: all.slice(0, MAX_MSGS), dropped: prev.dropped + Math.max(0, all.length - MAX_MSGS) };
+      }
+      return next;
+    });
+  };
+  const push = (id: number, m: Omit<Msg, 'id'>) => {
+    (queued.current[id] ??= []).unshift({ ...m, id: idRef.current++ });
+    if (queued.current[id].length > MAX_MSGS * 2) queued.current[id].length = MAX_MSGS * 2;
+    flushTimer.current ??= setTimeout(flush, BATCH_MS);
+  };
+  const setSt = (id: number, s: St) => setStateMap((m) => ({ ...m, [id]: s }));
+
   useEffect(
     () => () => {
       wsRefs.current.forEach((ws) => ws.close());
       sseRefs.current.forEach((ac) => ac.abort());
+      sioPings.current.forEach((t) => clearInterval(t));
+      if (flushTimer.current) clearTimeout(flushTimer.current);
     },
     [],
   );
 
-  const push = (id: number, m: Omit<Msg, 'id'>) =>
-    setMsgsMap((mm) => ({ ...mm, [id]: [{ ...m, id: idRef.current++ }, ...(mm[id] ?? [])].slice(0, 300) }));
-  const setSt = (id: number, s: St) => setStateMap((m) => ({ ...m, [id]: s }));
-
-  /** The header lines as an object, or which lines cannot be one (no `name:` part). */
-  const headersObj = (f: WsForm): { h: Record<string, string>; bad: string[] } => {
-    const h: Record<string, string> = {};
-    const bad: string[] = [];
-    f.headers.split('\n').forEach((line, n) => {
-      if (!line.trim()) return;
-      const i = line.indexOf(':');
-      if (i > 0 && line.slice(0, i).trim()) h[line.slice(0, i).trim()] = line.slice(i + 1).trim();
-      else bad.push(`line ${n + 1} ("${line.trim().slice(0, 40)}") has no "name:" part`);
-    });
-    return { h, bad };
-  };
-  /** The headers query parameter (the lines were checked by `notReady`). */
-  const headersParam = (f: WsForm): string => btoa(unescape(encodeURIComponent(JSON.stringify(headersObj(f).h))));
-
-  /** Why the form cannot connect yet, or null when it can. */
-  const notReady = (f: WsForm): string | null => {
-    const url = f.url.trim();
-    if (!url || /^(wss?|https?):\/\/$/i.test(url)) return 'Enter a URL first.';
-    if (f.mode === 'sse' && !/^https?:\/\//i.test(url)) return 'The URL must start with http:// or https://.';
-    if (f.mode === 'sio' && !sioTarget(f)) return 'The URL must start with http://, https://, ws:// or wss:// and name a host.';
-    if (f.mode === 'ws' && !/^wss?:\/\//i.test(url)) return 'The URL must start with ws:// or wss://.';
-    const { bad } = headersObj(f);
-    return bad.length ? `Fix the headers: ${bad.join('; ')}.` : null;
+  const stopSioPing = (id: number) => {
+    const t = sioPings.current.get(id);
+    if (t) clearInterval(t);
+    sioPings.current.delete(id);
   };
 
-  /* Socket.IO's own handshake URL. The path falls back only when it is blank
-     after trimming the slashes off — `'/' + ''` is still truthy, so a plain
-     `||` fallback would let an empty path through as `//`. */
-  const sioTarget = (f: WsForm): string | null => {
-    let u = f.url.trim();
-    if (!u) return null;
-    u = u.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
-    // A host is required, not just a scheme: trimming trailing slashes off a
-    // bare "wss://" would otherwise yield "wss:" and a malformed target.
-    if (!/^wss?:\/\/[^/?#]+/i.test(u)) return null;
-    u = u.replace(/\/+$/, '');
-    const trimmed = f.sioPath.trim().replace(/^\/+|\/+$/g, '');
-    const path = trimmed ? `/${trimmed}` : '/socket.io';
-    const extra = f.sioQuery.trim() ? `&${f.sioQuery.trim().replace(/^[?&]/, '')}` : '';
-    return `${u}${path}/?EIO=4&transport=websocket${extra}`;
-  };
-
-  /** "/ns," for a real namespace, empty for the default one. */
-  const nsPrefix = (f: WsForm) => {
-    const ns = f.sioNamespace.trim();
-    return ns && ns !== '/' ? `${ns.startsWith('/') ? ns : `/${ns}`},` : '';
+  /** The server ended a Socket.IO session (DISCONNECT, or an engine.io close): the tab is idle
+   *  again, with the reason, rather than left Connected with Emit on. */
+  const sioEnded = (id: number, ws: WebSocket, why: string) => {
+    stopSioPing(id);
+    if (wsRefs.current.get(id) === ws) wsRefs.current.delete(id);
+    ws.close(1000);
+    setStateMap((m) => ({ ...m, [id]: { s: 'idle', msg: why, openLog: m[id]?.openLog } }));
+    push(id, { dir: 'sys', at: new Date().toISOString(), text: why });
   };
 
   /* A Socket.IO connection is live only once the server acks CONNECT, so the
@@ -238,39 +371,84 @@ export default function WsPanel() {
     const send = (frame: string) => {
       if (ws.readyState === WebSocket.OPEN) ws.send(frame);
     };
+    const v3 = f.sioVersion === '3';
     const engine = raw[0];
     if (engine === '0') {
-      push(id, { dir: 'sys', at: at(), text: 'engine.io open' });
-      send(`40${nsPrefix(f)}${f.sioAuth.trim()}`);
+      let open: { pingInterval?: number; maxPayload?: number } = {};
+      try {
+        open = JSON.parse(raw.slice(1));
+      } catch {
+        /* the open packet is read only for its timings */
+      }
+      // a v4 open packet names maxPayload, a v3 one does not: a mismatch is said, not guessed at
+      const looks = 'maxPayload' in open ? '4' : '3';
+      push(id, {
+        dir: 'sys',
+        at: at(),
+        text: `engine.io open (v${f.sioVersion})`,
+        meta:
+          looks !== f.sioVersion
+            ? looks === '3'
+              ? 'This server looks like Socket.IO 2 (Engine.IO v3): if the connection drops, choose v3 under Engine.IO.'
+              : 'This server looks like Socket.IO 3 or later (Engine.IO v4): choose v4 under Engine.IO.'
+            : undefined,
+      });
+      if (v3) {
+        // Engine.IO v3: the client pings, and the default namespace needs no CONNECT
+        stopSioPing(id);
+        sioPings.current.set(id, setInterval(() => send('2'), Math.max(1000, open.pingInterval ?? 25000)));
+        if (nsPrefix(f)) send(`40${nsPrefix(f)}`);
+      } else send(`40${nsPrefix(f)}${f.sioAuth.trim()}`);
       return;
     }
     if (engine === '2') return send('3'); // ping → pong
-    if (engine === '1') return push(id, { dir: 'sys', at: at(), text: 'engine.io close' });
+    if (engine === '1') return sioEnded(id, ws, 'The server closed the Socket.IO session (engine.io close)');
     if (engine !== '4') return;
 
     const packet = raw.slice(1);
     const type = packet[0];
     let rest = packet.slice(1);
+    // binary packets carry their attachment count first: `51-["name",{"_placeholder":true,"num":0}]`
+    const attach = /^(\d+)-/.exec(rest);
+    if ((type === '5' || type === '6') && attach) rest = rest.slice(attach[0].length);
     if (rest.startsWith('/')) {
       const comma = rest.indexOf(',');
-      if (comma >= 0) rest = rest.slice(comma + 1);
+      rest = comma >= 0 ? rest.slice(comma + 1) : '';
     }
     if (type === '0') {
       setStateMap((m) => ({ ...m, [id]: { s: 'live', openLog: m[id]?.openLog } }));
       push(id, { dir: 'sys', at: at(), text: 'Connected (Socket.IO)' });
     } else if (type === '1') {
-      push(id, { dir: 'sys', at: at(), text: 'Disconnected by the server' });
+      sioEnded(id, ws, 'Disconnected by the server (Socket.IO DISCONNECT)');
     } else if (type === '4') {
+      stopSioPing(id);
       setSt(id, { s: 'error', outcome: { ok: false, text: `The server refused the Socket.IO connection (connect_error)${rest ? `: ${rest}` : ''}` } });
       push(id, { dir: 'in', at: at(), text: `connect_error ${rest}` });
-    } else if (type === '2' || type === '3') {
-      // EVENT or ACK: drop a leading ack id, keep the JSON array for the feed
+    } else if (type === '2' || type === '3' || type === '5' || type === '6') {
+      // an ack id comes before the JSON array: an EVENT with one asks us to ack, an ACK answers ours
       const m = rest.match(/^(\d+)?([[{][\s\S]*)$/);
-      push(id, { dir: 'in', at: at(), text: m ? m[2] : rest });
+      const ackId = m?.[1];
+      const ack = type === '3' || type === '6';
+      const binary = type === '5' || type === '6';
+      const meta = [
+        binary ? `${attach?.[1] ?? 0} binary attachment(s) follow as binary frames` : '',
+        !ack && ackId ? `the server asks for ack ${ackId}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      push(id, {
+        dir: 'in',
+        at: at(),
+        text: m ? m[2] : rest,
+        channel: ack ? `↓ ack ${ackId ?? ''}`.trim() : binary ? '↓ binary event' : undefined,
+        meta: meta || undefined,
+      });
     }
   };
 
   const disconnect = (id: number) => {
+    gens.current[id] = (gens.current[id] ?? 0) + 1;
+    stopSioPing(id);
     wsRefs.current.get(id)?.close();
     wsRefs.current.delete(id);
     sseRefs.current.get(id)?.abort();
@@ -280,90 +458,139 @@ export default function WsPanel() {
 
   /* SSE goes through fetch, not EventSource: the proxy hands back NDJSON (one line per event,
      with its name, id and retry), and when the server refuses the stream, a JSON error the
-     browser can read; EventSource would see neither. */
+     browser can read; EventSource would see neither. It can also open a stream with POST and a
+     body, which EventSource cannot. With Reconnect on, a stream that ends is opened again after
+     the server's retry time, sending the last event id as Last-Event-ID, as EventSource does. */
   const connectSse = async (id: number, f: WsForm) => {
-    const headers = headersParam(f);
-    const q = new URLSearchParams({ target: f.url.trim(), headers });
-    const ac = new AbortController();
-    sseRefs.current.set(id, ac);
-    const mine = () => sseRefs.current.get(id) === ac;
     const now = () => new Date().toISOString();
-    setSt(id, { s: 'connecting' });
-
-    let r: Response;
-    try {
-      r = await fetch(`/api/sse/proxy?${q}`, { signal: ac.signal });
-    } catch (e) {
-      if (!mine()) return;
-      sseRefs.current.delete(id);
-      setSt(id, errorState(null, `Could not reach conduit's SSE proxy: ${(e as Error).message || e}`));
-      return;
-    }
-    if (!r.ok || !(r.headers.get('content-type') ?? '').includes('ndjson')) {
-      const text = await r.text().catch(() => '');
-      if (!mine()) return;
-      sseRefs.current.delete(id);
-      let j: any = null;
+    let lastId: string | null = null;
+    let retryMs = 3000;
+    for (let attempt = 0; ; attempt++) {
+      const ac = new AbortController();
+      sseRefs.current.set(id, ac);
+      const mine = () => sseRefs.current.get(id) === ac;
+      setStateMap((m) => ({ ...m, [id]: { s: 'connecting', msg: attempt ? 'Reconnecting…' : undefined, openLog: m[id]?.openLog } }));
+      const headers = sendHeaders(f, lastId != null ? { 'Last-Event-ID': lastId } : {});
+      let r: Response;
       try {
-        j = JSON.parse(text);
-      } catch {
-        /* not JSON */
+        r = await fetch('/api/sse/proxy', {
+          method: 'POST',
+          signal: ac.signal,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            target: f.url.trim(),
+            headers: headersParam(headers),
+            method: f.sseMethod,
+            ...(sseSendsBody(f) ? { body: f.sseBody } : {}),
+            ...(f.insecure ? { insecure: '1' } : {}),
+            ...(f.timeoutMs.trim() ? { timeoutMs: Number(f.timeoutMs) } : {}),
+          }),
+        });
+      } catch (e) {
+        if (!mine()) return;
+        sseRefs.current.delete(id);
+        setSt(id, errorState(null, `Could not reach conduit's SSE proxy: ${(e as Error).message || e}`));
+        return;
       }
-      setSt(id, errorState(j, `Conduit's SSE proxy answered ${r.status}${text ? `: ${text.slice(0, 200)}` : ''}`));
-      return;
-    }
+      if (!r.ok || !(r.headers.get('content-type') ?? '').includes('ndjson')) {
+        // a refusal (a 401, a 404) is not retried, as EventSource does not
+        const text = await r.text().catch(() => '');
+        if (!mine()) return;
+        sseRefs.current.delete(id);
+        let j: any = null;
+        try {
+          j = JSON.parse(text);
+        } catch {
+          /* not JSON */
+        }
+        setSt(id, errorState(j, `Conduit's SSE proxy answered ${r.status}${text ? `: ${text.slice(0, 200)}` : ''}`));
+        return;
+      }
 
-    const reader = r.body!.pipeThrough(new TextDecoderStream()).getReader();
-    let buf = '';
-    const handle = (env: any) => {
-      if (env.kind === 'open') {
-        setSt(id, { s: 'live', openLog: env.log });
-        const info = [`HTTP ${env.status}`, env.contentType || 'no content-type', `${env.ms} ms`].join(' · ');
-        push(id, { dir: 'sys', at: now(), text: headerLines(env.headers), channel: `Connected (SSE) · ${info}`, meta: env.warning || undefined });
-      } else if (env.kind === 'event') {
-        const meta = [env.event !== 'message' ? `event: ${env.event}` : '', env.id != null ? `id: ${env.id}` : '', env.retry != null ? `retry: ${env.retry} ms` : '']
-          .filter(Boolean)
-          .join(' · ');
-        push(id, { dir: 'in', at: env.at, text: env.data, channel: `↓ ${env.event}`, meta: meta || undefined });
-      } else if (env.kind === 'close') {
-        setStateMap((m) => ({ ...m, [id]: { s: 'idle', msg: env.reason, openLog: m[id]?.openLog } }));
-        push(id, { dir: 'sys', at: now(), text: env.reason });
-      } else if (env.kind === 'error') {
-        setSt(id, errorState(env, 'The stream failed'));
-      }
-    };
-    try {
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += value;
-        let nl: number;
-        while ((nl = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, nl);
-          buf = buf.slice(nl + 1);
-          if (!line.trim()) continue;
-          try {
-            handle(JSON.parse(line));
-          } catch {
-            push(id, { dir: 'sys', at: now(), text: `Unreadable line from the proxy: ${line.slice(0, 200)}` });
+      const reader = r.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let buf = '';
+      type Ended = { how: 'close'; reason: string } | { how: 'error'; env: any };
+      let ended: Ended | null = null;
+      const handle = (env: any) => {
+        if (env.kind === 'open') {
+          setSt(id, { s: 'live', openLog: env.log });
+          const info = [`HTTP ${env.status}`, env.contentType || 'no content-type', `${env.ms} ms`].join(' · ');
+          push(id, { dir: 'sys', at: now(), text: headerLines(env.headers), channel: `Connected (SSE) · ${info}`, meta: env.warning || undefined });
+        } else if (env.kind === 'event') {
+          if (env.id != null) lastId = String(env.id);
+          if (typeof env.retry === 'number') retryMs = env.retry;
+          const meta = [env.event !== 'message' ? `event: ${env.event}` : '', env.id != null ? `id: ${env.id}` : '', env.retry != null ? `retry: ${env.retry} ms` : '']
+            .filter(Boolean)
+            .join(' · ');
+          push(id, { dir: 'in', at: env.at, text: env.data, channel: `↓ ${env.event}`, meta: meta || undefined });
+        } else if (env.kind === 'close') {
+          ended = { how: 'close', reason: env.reason };
+        } else if (env.kind === 'error') {
+          ended = { how: 'error', env };
+        }
+      };
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += value;
+          let nl: number;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, nl);
+            buf = buf.slice(nl + 1);
+            if (!line.trim()) continue;
+            try {
+              handle(JSON.parse(line));
+            } catch {
+              push(id, { dir: 'sys', at: now(), text: `Unreadable line from the proxy: ${line.slice(0, 200)}` });
+            }
           }
         }
+      } catch (e) {
+        if (!mine()) return;
+        ended = { how: 'error', env: { error: `The stream from conduit broke: ${(e as Error).message || e}` } };
       }
-    } catch (e) {
-      if (mine()) setSt(id, errorState(null, `The stream from conduit broke: ${(e as Error).message || e}`));
-    } finally {
-      if (mine()) sseRefs.current.delete(id);
+      if (!mine()) return;
+      // set inside `handle`, which the narrowing above cannot see
+      const end = ended as Ended | null;
+      const why = end?.how === 'close' ? end.reason : end?.how === 'error' ? end.env.error || 'The stream failed' : 'the stream ended';
+      if (!f.sseReconnect) {
+        sseRefs.current.delete(id);
+        if (end?.how === 'error') setSt(id, errorState(end.env, 'The stream failed'));
+        else {
+          setStateMap((m) => ({ ...m, [id]: { s: 'idle', msg: why, openLog: m[id]?.openLog } }));
+          push(id, { dir: 'sys', at: now(), text: why });
+        }
+        return;
+      }
+      push(id, {
+        dir: 'sys',
+        at: now(),
+        text: why,
+        channel: `Reconnecting in ${(retryMs / 1000).toFixed(retryMs % 1000 ? 1 : 0)} s`,
+        meta: lastId != null ? `Last-Event-ID: ${lastId}` : 'No event id yet: the stream starts over.',
+      });
+      setStateMap((m) => ({ ...m, [id]: { s: 'connecting', msg: `Reconnecting in ${Math.round(retryMs / 1000)} s…`, openLog: m[id]?.openLog } }));
+      // Disconnect during the wait aborts it
+      await new Promise<void>((done) => {
+        const t = setTimeout(done, retryMs);
+        ac.signal.addEventListener('abort', () => {
+          clearTimeout(t);
+          done();
+        });
+      });
+      if (!mine()) return;
     }
   };
 
   const connectWs = (id: number, f: WsForm) => {
     const sio = f.mode === 'sio';
     const target = (sio ? sioTarget(f) : f.url.trim()) ?? '';
-    const headers = headersParam(f);
     const q = new URLSearchParams({
       target,
-      headers,
-      ...(f.protocols.trim() ? { protocols: f.protocols.trim() } : {}),
+      headers: headersParam(sendHeaders(f)),
+      ...(f.protocols.trim() && !sio ? { protocols: f.protocols.trim() } : {}),
+      ...proxyOptions(f),
     });
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const ws = new WebSocket(`${proto}://${location.host}/api/ws/proxy?${q}`);
@@ -376,7 +603,7 @@ export default function WsPanel() {
         // waits for the CONNECT ack in handleSio.
         const info = [
           env.status != null ? `HTTP ${env.status}` : '',
-          env.protocol ? `subprotocol ${env.protocol}` : f.protocols.trim() ? 'no subprotocol accepted' : '',
+          env.protocol ? `subprotocol ${env.protocol}` : f.protocols.trim() && !sio ? 'no subprotocol accepted' : '',
           env.ms != null ? `${env.ms} ms` : '',
         ]
           .filter(Boolean)
@@ -398,11 +625,16 @@ export default function WsPanel() {
         else push(id, { dir: 'in', at: env.at, text: frameText(env) });
       }
       else if (env.kind === 'close') {
+        stopSioPing(id);
         const text = `${env.by === 'server' ? 'Server ' : ''}${closeText(Number(env.code), env.reason)}`;
         setStateMap((m) => ({ ...m, [id]: { s: 'idle', msg: text, openLog: m[id]?.openLog } }));
         push(id, { dir: 'sys', at: new Date().toISOString(), text });
         wsRefs.current.delete(id);
       } else if (env.kind === 'error') {
+        stopSioPing(id);
+        // a Socket.IO 2 server refuses Engine.IO v4 with a 400: say what to change
+        if (sio && f.sioVersion === '4' && env.status === 400)
+          env = { ...env, error: `${env.error}. A Socket.IO 2 server needs Engine.IO v3: choose v3 under Engine.IO.` };
         setSt(id, errorState(env, 'The connection failed'));
       }
     };
@@ -421,6 +653,7 @@ export default function WsPanel() {
         push(id, { dir: 'sys', at: new Date().toISOString(), text: `Proxy ${closeText(ev.code, ev.reason)}` });
       }
       if (wsRefs.current.get(id) === ws) {
+        stopSioPing(id);
         wsRefs.current.delete(id);
         setStateMap((m) => ({ ...m, [id]: m[id]?.s === 'error' ? m[id] : { s: 'idle' } }));
       }
@@ -428,23 +661,77 @@ export default function WsPanel() {
     wsRefs.current.set(id, ws);
   };
 
-  const connect = (id: number) => {
+  const guard = useFlagGuard('WS/SSE', tabScope(active));
+
+  const connect = async (id: number) => {
     if (wsRefs.current.get(id) || sseRefs.current.get(id)) return disconnect(id);
     const t = tabs.find((x) => x.id === id);
     if (!t || notReady(t.form)) return;
-    const prev = msgsMap[id];
+    // fields the assistant asked the user to fill, still empty: say so once before connecting
+    if (!guard.allow()) return;
+    const gen = (gens.current[id] = (gens.current[id] ?? 0) + 1);
+    const prev = msgsMap[id]?.list;
     if (prev?.length && !(prev[0].dir === 'sys' && prev[0].channel === 'Disconnected'))
       push(id, { dir: 'sys', at: new Date().toISOString(), text: '', channel: 'Disconnected', meta: 'Messages below are from the previous connection.' });
-    if (t.form.mode === 'sse') connectSse(id, t.form);
-    else connectWs(id, t.form);
+    // fill {{variables}} first; a connection that cannot be filled is not opened
+    let f = t.form;
+    let filled: string[] = [];
+    const templates = templatesOf(f);
+    if (usesVars(Object.values(templates), f.vars)) {
+      setSt(id, { s: 'connecting', msg: 'Filling variables…' });
+      try {
+        const resolved = await resolve(templates, f.vars, activeEnv(envs));
+        f = applyRendered(f, resolved.rendered);
+        filled = resolved.secrets;
+      } catch (e: any) {
+        if (gens.current[id] !== gen) return;
+        setSt(id, errorState(null, `variables: ${e?.message ?? e}`));
+        return;
+      }
+      if (gens.current[id] !== gen) return; // cancelled while filling
+      const why = notReady(f);
+      if (why) {
+        setSt(id, errorState(null, `After filling the variables: ${why}`));
+        return;
+      }
+    }
+    sentRef.current[id] = { form: f, secrets: [...filled, ...credentialValues(f), ...credentialValues(t.form)] };
+    ackSeq.current[id] = 0;
+    if (f.mode === 'sse') connectSse(id, f);
+    else connectWs(id, f);
   };
 
-  const sendMsg = (id: number) => {
-    const text = outboxMap[id] ?? '';
+  /** `text` with its `{{variables}}` filled, as the tab's connection fills them; the values it
+   *  filled join the tab's secrets. Throws naming what could not be filled. */
+  const fillMessage = async (id: number, texts: Record<string, string>): Promise<Record<string, string>> => {
+    const f = tabs.find((t) => t.id === id)?.form;
+    if (!f || !usesVars(Object.values(texts), f.vars)) return texts;
+    const r = await resolve(texts, f.vars, activeEnv(envs));
+    const sent = sentRef.current[id];
+    if (sent) sent.secrets = [...new Set([...sent.secrets, ...r.secrets])];
+    return r.rendered;
+  };
+
+  const sendMsg = async (id: number) => {
+    const raw = outboxMap[id] ?? '';
     const ws = wsRefs.current.get(id);
-    if (!text.trim() || ws?.readyState !== WebSocket.OPEN) return;
-    ws.send(text);
-    push(id, { dir: 'out', at: new Date().toISOString(), text });
+    const f = tabs.find((t) => t.id === id)?.form;
+    if (!f || !raw.trim() || ws?.readyState !== WebSocket.OPEN) return;
+    let text: string;
+    try {
+      text = (await fillMessage(id, { message: raw })).message;
+    } catch (e: any) {
+      return flash(`Not sent: variables: ${e?.message ?? e}`);
+    }
+    if (f.msgEncoding === 'text') {
+      ws.send(text);
+      push(id, { dir: 'out', at: new Date().toISOString(), text });
+    } else {
+      const bytes = messageBytes(text, f.msgEncoding);
+      if (typeof bytes === 'string') return flash(`Not sent: ${bytes}`);
+      ws.send(bytes);
+      push(id, { dir: 'out', at: new Date().toISOString(), text: `[binary ${bytes.length} bytes, ${f.msgEncoding}]\n${text}` });
+    }
     setOutboxMap((m) => ({ ...m, [id]: '' }));
   };
 
@@ -453,7 +740,7 @@ export default function WsPanel() {
     if (!isLive) return 'Connect first.';
     if (!f.sioEvent.trim()) return 'Enter an event name first.';
     const raw = f.sioPayload.trim();
-    if (raw) {
+    if (raw && !raw.includes('{{')) {
       try {
         JSON.parse(raw);
       } catch {
@@ -463,60 +750,188 @@ export default function WsPanel() {
     return null;
   };
 
-  const emitEvent = (id: number) => {
+  const emitEvent = async (id: number) => {
     const f = tabs.find((t) => t.id === id)?.form;
     const ws = wsRefs.current.get(id);
     if (!f || ws?.readyState !== WebSocket.OPEN || emitBlock(f, stateMap[id]?.s === 'live')) return;
-    const raw = f.sioPayload.trim();
-    const body = JSON.stringify([f.sioEvent.trim(), raw ? JSON.parse(raw) : {}]);
-    ws.send(`42${nsPrefix(f)}${body}`);
-    push(id, { dir: 'out', at: new Date().toISOString(), text: body });
+    let event: string;
+    let raw: string;
+    try {
+      ({ event, payload: raw } = await fillMessage(id, { event: f.sioEvent.trim(), payload: f.sioPayload.trim() }));
+    } catch (e: any) {
+      return flash(`Not sent: variables: ${e?.message ?? e}`);
+    }
+    let arg: unknown = {};
+    try {
+      if (raw) arg = JSON.parse(raw);
+    } catch {
+      return flash('Not sent: the payload is not valid JSON once its variables are filled.');
+    }
+    const body = JSON.stringify([event, arg]);
+    // the namespace as connected: a field edited since does not move the open session
+    const ns = nsPrefix(sentRef.current[id]?.form ?? f);
+    const ackId = f.sioAck ? (ackSeq.current[id] = (ackSeq.current[id] ?? 0) + 1) : null;
+    ws.send(`42${ns}${ackId ?? ''}${body}`);
+    push(id, { dir: 'out', at: new Date().toISOString(), text: body, meta: ackId != null ? `asks for ack ${ackId}` : undefined });
   };
 
   const persistSaved = (next: { name: string; form: WsForm }[]) => {
     setSaved(next);
-    localStorage.setItem(LS_SAVED, JSON.stringify(next));
+    try {
+      localStorage.setItem(LS_SAVED, JSON.stringify(next));
+    } catch {
+      flash('Could not save: the browser storage is full');
+    }
   };
 
   const [flashMsg, flash] = useFlash();
 
-
   // ── tabs ─────────────────────────────────────────────────────────────────
   const tabLabel = (t: WTab) => {
     const host = t.form.url.replace(/^(wss?|https?):\/\//, '').split(/[/?]/)[0] || t.form.mode;
-    return host;
+    return `${t.ai ? 'AI · ' : ''}${host}`;
   };
+  // the assistant's marks belong to the tab they were made in
+  useFlagTabs(
+    'WS/SSE',
+    tabs.map((t) => ({ scope: tabScope(t), title: tabLabel(t) })),
+    tabScope(active),
+    (scope) => {
+      const t = tabs.find((x) => tabScope(x) === scope);
+      if (t) setActiveId(t.id);
+    },
+  );
   const addTab = () => {
     const id = Math.max(0, ...tabs.map((t) => t.id)) + 1;
-    const f = active.form;
-    setTabs((ts) => [
-      ...ts,
-      {
-        id,
-        form: hydrate({
-          mode: f.mode,
-          url: f.url,
-          headers: f.headers,
-          protocols: f.protocols,
-          sioPath: f.sioPath,
-          sioNamespace: f.sioNamespace,
-          sioQuery: f.sioQuery,
-          sioAuth: f.sioAuth,
-        }),
-      },
-    ]);
+    // the same connection: everything but what is typed to send
+    const { sioEvent: _e, sioPayload: _p, ...conn } = active.form;
+    setTabs((ts) => [...ts, { id, form: hydrate(conn) }]);
     setActiveId(id);
   };
+  const aiNextId = useRef(0);
+  // what the assistant prepares opens as a tab of its own, its first message ready to send
+  useAiPrepare(
+    'ws',
+    (
+      tag,
+      d: Partial<Omit<WsForm, 'headers' | 'vars'>> & { headers?: Record<string, string>; message?: string | null; vars?: PreparedVars | null },
+    ) => {
+      const prepared = preparedVars(d.vars, envs);
+      const form = hydrate({
+        mode: d.mode ?? 'ws',
+        url: d.url ?? '',
+        headers: Object.entries(d.headers ?? {})
+          .map(([k, v]) => `${k}: ${v}`)
+          .join('\n'),
+        ...(d.protocols ? { protocols: d.protocols } : {}),
+        ...(d.sioPath ? { sioPath: d.sioPath } : {}),
+        ...(d.sioNamespace ? { sioNamespace: d.sioNamespace } : {}),
+        ...(d.sioQuery ? { sioQuery: d.sioQuery } : {}),
+        ...(d.sioAuth ? { sioAuth: d.sioAuth } : {}),
+        ...(d.sioEvent ? { sioEvent: d.sioEvent } : {}),
+        ...(d.sioPayload ? { sioPayload: d.sioPayload } : {}),
+        ...(d.sseMethod ? { sseMethod: d.sseMethod } : {}),
+        ...(d.sseBody ? { sseBody: d.sseBody } : {}),
+        vars: prepared.vars,
+      });
+      // Conduit's own note for a secret left empty, unless the assistant named that field itself
+      const named = new Set((tag.needs ?? []).map((n) => n.field.trim().toLowerCase()));
+      tag = { ...tag, needs: [...(tag.needs ?? []), ...prepared.needs.filter((n) => !named.has(n.field.trim().toLowerCase()))] };
+      // ids come from a counter, not from the last render: two prepares in one moment get two tabs
+      aiNextId.current = Math.max(aiNextId.current, ...tabs.map((t) => t.id)) + 1;
+      const id = aiNextId.current;
+      setTabs((ts) => [...ts, { id, form, ai: { ...tag, target: `${form.mode} ${form.url}` } }]);
+      if (d.message) setOutboxMap((m) => ({ ...m, [id]: d.message! }));
+      setActiveId(id);
+      if (tag.needs?.length) addFlags('WS/SSE', tag.needs, tag.id);
+    },
+  );
+
+  // an assistant's tab tells it how it stands as it changes: connected or not, and the latest
+  // messages (every credential and secret value masked; the server masks saved secrets too)
+  const reported = useRef<Record<number, string>>({});
+  // the tab is no longer what the assistant prepared (pointed elsewhere, or closed): it is told, once
+  const letGo = (tab: WTab, why: string) => {
+    if (!tab.ai) return;
+    reportAiResult(tab.ai, { state: 'closed', closed: why }, true);
+    setTabs((ts) => ts.map((t) => (t.id === tab.id ? { ...t, ai: undefined } : t)));
+  };
+  const latest = useRef({ tabs, msgsMap, stateMap, envs });
+  latest.current = { tabs, msgsMap, stateMap, envs };
+  const reportTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const report = () => {
+    reportTimer.current = null;
+    const { tabs, msgsMap, stateMap, envs } = latest.current;
+    for (const tab of tabs) {
+      if (!tab.ai) continue;
+      if (`${tab.form.mode} ${tab.form.url}` !== tab.ai.target) {
+        letGo(tab, 'the user pointed the tab at another URL');
+        continue;
+      }
+      const st = stateMap[tab.id];
+      const msgs = msgsMap[tab.id]?.list ?? [];
+      // nothing to say until the user connects: a read_result that waits keeps waiting
+      if ((st?.s ?? 'idle') === 'idle' && !msgs.length) continue;
+      const hidden = [
+        ...aiSecrets({ env: activeEnv(envs), vars: tab.form.vars.vars, auth: tab.form.auth, filled: sentRef.current[tab.id]?.secrets ?? [] }),
+        ...credentialValues(tab.form),
+      ];
+      // the latest messages whole, as many as fit: a message is never cut, since the server masks
+      // saved secrets after this and half of one would not be recognised
+      const messages = [];
+      let room = MESSAGES_FOR_AI;
+      for (const m of msgs.slice(0, 50)) {
+        const text = maskSecrets(m.text, hidden);
+        const one = { dir: m.dir, at: m.at, ...(m.channel ? { event: m.channel } : {}) };
+        if (text.length > room) {
+          messages.push({ ...one, text: null, size: text.length, left: 'too long to pass on' });
+          break;
+        }
+        room -= text.length;
+        messages.push({ ...one, text });
+      }
+      const snapshot = {
+        state: st?.s ?? 'idle',
+        ...(st?.msg ? { closed: st.msg } : {}),
+        ...(st?.s === 'error' && st.outcome?.text ? { error: maskSecrets(st.outcome.text, hidden) } : {}),
+        ...(msgsMap[tab.id]?.dropped ? { dropped: msgsMap[tab.id].dropped } : {}),
+        messages: messages.reverse(),
+      };
+      const key = JSON.stringify(snapshot);
+      if (reported.current[tab.id] === key) continue;
+      reported.current[tab.id] = key;
+      reportAiResult(tab.ai, snapshot, true);
+    }
+  };
+  // at most every REPORT_MS: a stream faster than that still reports, rather than waiting for a
+  // quiet moment that never comes
+  useEffect(() => {
+    if (!tabs.some((t) => t.ai)) return;
+    reportTimer.current ??= setTimeout(report, REPORT_MS);
+  }, [tabs, msgsMap, stateMap]);
+  useEffect(() => () => {
+    if (reportTimer.current) clearTimeout(reportTimer.current);
+  }, []);
+
   const closeTab = (id: number) => {
     if (tabs.length === 1) return;
+    const closing = tabs.find((t) => t.id === id);
+    if (closing) letGo(closing, 'the user closed the tab');
     disconnect(id);
     const idx = tabs.findIndex((t) => t.id === id);
     const next = tabs.filter((t) => t.id !== id);
     setTabs(next);
-    setMsgsMap((m) => { const c = { ...m }; delete c[id]; return c; });
-    setStateMap((m) => { const c = { ...m }; delete c[id]; return c; });
-    setFilterMap((m) => { const c = { ...m }; delete c[id]; return c; });
-    setOutboxMap((m) => { const c = { ...m }; delete c[id]; return c; });
+    const drop = <T,>(m: Record<number, T>) => {
+      const c = { ...m };
+      delete c[id];
+      return c;
+    };
+    setMsgsMap(drop);
+    setStateMap(drop);
+    setFilterMap(drop);
+    setOutboxMap(drop);
+    setPausedMap(drop);
+    delete sentRef.current[id];
     if (id === activeId) setActiveId(next[Math.max(0, idx - 1)].id);
   };
 
@@ -526,29 +941,46 @@ export default function WsPanel() {
   const live = st.s === 'live';
   const connState = st.s;
   const editable = st.s === 'idle' || st.s === 'error';
-  const msgs = msgsMap[active.id] ?? [];
+  const feed = msgsMap[active.id] ?? NO_FEED;
+  const msgs = feed.list;
+  const paused = pausedMap[active.id];
+  const onScreen = paused ?? msgs;
+  // messages that came in while paused: those newer than the top of the paused list
+  // past the cap, the paused top is gone from the list: more came in than are kept
+  const newWhilePaused = paused ? msgs.filter((m) => m.id > (paused[0]?.id ?? -1)).length : 0;
+  const newLabel = paused && paused.length && !msgs.some((m) => m.id === paused[0].id) ? `${newWhilePaused}+` : `${newWhilePaused}`;
   const filter = filterMap[active.id] ?? '';
   const fq = filter.trim().toLowerCase();
   const shown = fq
-    ? msgs.filter((m) => `${m.channel ?? ''} ${m.meta ?? ''} ${m.text}`.toLowerCase().includes(fq))
-    : msgs;
+    ? onScreen.filter((m) => `${m.channel ?? ''} ${m.meta ?? ''} ${m.text}`.toLowerCase().includes(fq))
+    : onScreen;
 
   // one wording for connection state across every streaming panel
   const connText =
     connState === 'live'
       ? 'Connected'
       : connState === 'connecting'
-        ? 'Connecting…'
+        ? st.msg ?? 'Connecting…'
         : connState === 'error'
           ? 'Error'
           : 'Disconnected';
   const blocked = notReady(form);
   const emitWhy = sio ? emitBlock(form, live) : null;
   const outbox = outboxMap[active.id] ?? '';
-  // the values of credential headers: masked wherever a log or a copy leaves the app
-  const secrets = Object.entries(headersObj(form).h)
-    .filter(([k, v]) => isSensitiveHeader(k) && v)
-    .map(([, v]) => v);
+  const outboxBad = !sse && !sio && form.msgEncoding !== 'text' && outbox.trim() && !outbox.includes('{{') ? messageBytes(outbox, form.msgEncoding) : null;
+  // credential values: masked wherever a log or a copy leaves the app
+  const secrets = useMemo(
+    () => [...new Set([...(sentRef.current[active.id]?.secrets ?? []), ...credentialValues(form)])],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [form, active.id, st],
+  );
+  // what the draft does not keep after a reload, said where the credentials are typed
+  const stripped = useMemo(() => {
+    const u = unsaved(form);
+    return JSON.stringify([u.auth, u.headers, u.sioQuery, u.sioAuth]) !== JSON.stringify([form.auth, form.headers, form.sioQuery, form.sioAuth]);
+  }, [form]);
+  // the secret variables a prepared connection would send, named on its banner
+  const aiSent = active.ai ? secretRefs(JSON.stringify({ ...form, vars: undefined }), activeEnv(envs), form.vars.vars, form.vars.computed) : [];
 
   const switchMode = (mode: WsForm['mode']) => {
     if (!editable) disconnect(active.id);
@@ -557,10 +989,11 @@ export default function WsPanel() {
 
   const loadExample = (mode: 'ws' | 'sse') => {
     if (!editable) disconnect(active.id);
-    setForm((f) => ({ ...f, mode, url: mode === 'sse' ? EXAMPLES.sse.url : EXAMPLES.ws.url }));
+    setForm((f) => ({ ...f, mode, url: mode === 'sse' ? EXAMPLES.sse.url : EXAMPLES.ws.url, ...(mode === 'sse' ? { sseMethod: 'GET' } : {}) }));
   };
 
   const pillState = connState === 'live' ? 'live' : connState === 'connecting' ? 'connecting' : connState === 'error' ? 'error' : 'idle';
+  const fid = (name: string) => `ws-${name}-${active.id}`;
 
   return (
     <div className="grpc-wrap">
@@ -580,13 +1013,25 @@ export default function WsPanel() {
         addTitle="New tab with the same connection"
       />
 
-      <div className="layout">
+      <div className="layout" data-ai-scope={tabScope(active)}>
         <div className="left">
           <PanelHead
             title="WebSocket / SSE"
             badge={sse ? 'SSE' : sio ? 'Socket.IO' : 'WebSocket'}
             tagline="Open a WebSocket, Socket.IO or Server-Sent Events stream and watch messages arrive."
           />
+          {active.ai && (
+            <AiNote tag={active.ai}>
+              Check it, then Connect{sse ? '' : ' and Send'}; the assistant reads the messages this tab gets.
+              {aiSent.length > 0 && (
+                <>
+                  {' '}
+                  It sends your secret {aiSent.length === 1 ? 'variable' : 'variables'} {aiSent.join(', ')} to{' '}
+                  {form.url || 'the URL above'}: check the host first.
+                </>
+              )}
+            </AiNote>
+          )}
           <div className="seg" role="group" aria-label="Protocol">
             {(
               [
@@ -611,6 +1056,8 @@ export default function WsPanel() {
             <select
               value={picked}
               aria-label="Saved connections"
+              disabled={!editable}
+              title={editable ? undefined : 'Disconnect first: this tab is connected with the form as it is'}
               onChange={(e) => {
                 setPicked(e.target.value);
                 const s = saved.find((x) => x.name === e.target.value);
@@ -635,6 +1082,7 @@ export default function WsPanel() {
             />
             <button
               className="btn-secondary btn-danger"
+              title="Delete the selected saved connection"
               disabled={!picked}
               onClick={() => {
                 persistSaved(saved.filter((s) => s.name !== picked));
@@ -648,6 +1096,19 @@ export default function WsPanel() {
 
           <Section title="Connection" actions={<ConnPill state={pillState} text={connText} />}>
             <div className="row row-tight">
+              {sse && (
+                <select
+                  className="w-sm"
+                  aria-label="Method"
+                  value={form.sseMethod}
+                  disabled={!editable}
+                  onChange={(e) => set('sseMethod', e.target.value)}
+                >
+                  {SSE_METHODS.map((m) => (
+                    <option key={m}>{m}</option>
+                  ))}
+                </select>
+              )}
               <LongField
                 url
                 className="grow"
@@ -678,15 +1139,22 @@ export default function WsPanel() {
                 </button>
               )}
             </div>
-            <div className="hint">
-              {blocked && editable
-                ? blocked
-                : sse
-                  ? 'An http:// or https:// endpoint that streams text/event-stream. Enter connects.'
-                  : sio
-                    ? 'The server root, e.g. http://localhost:3000. The handshake path below is added for you.'
-                    : 'A ws:// or wss:// URL. Enter connects; fields lock while connected.'}
-            </div>
+            {/* the fields to fill are listed once, at the top; here only once Connect has been pressed */}
+            {guard.armed && guard.pending.length && editable ? (
+              <div className="hint text-bad" role="status">
+                Still to fill: {guard.pending.map((f) => f.field).join(', ')}. Press Connect again to connect anyway.
+              </div>
+            ) : (
+              <div className="hint">
+                {blocked && editable
+                  ? blocked
+                  : sse
+                    ? 'An http:// or https:// endpoint that streams text/event-stream. Enter connects.'
+                    : sio
+                      ? 'The server root, e.g. http://localhost:3000. The handshake path below is added for you.'
+                      : 'A ws:// or wss:// URL. Enter connects; fields lock while connected.'}
+              </div>
+            )}
             {connState === 'idle' && st.msg && <div className="hint">Last connection: {st.msg}</div>}
             {connState === 'error' && <OutcomeView o={st.outcome} secrets={secrets} />}
             {connState === 'error' && st.response?.body && (
@@ -702,48 +1170,133 @@ export default function WsPanel() {
               <OutcomeView o={{ ok: true, text: 'Connected', ms: st.openLog.durationMs, log: st.openLog }} secrets={secrets} />
             )}
 
+            {sse && sseSendsBody(form) && (
+              <>
+                <label htmlFor={fid('body')}>Body</label>
+                <textarea
+                  id={fid('body')}
+                  rows={4}
+                  value={form.sseBody}
+                  spellCheck={false}
+                  placeholder={'{"prompt":"Hello","stream":true}'}
+                  disabled={!editable}
+                  onChange={(e) => set('sseBody', e.target.value)}
+                />
+                <div className="hint">Sent once to open the stream; JSON goes as application/json unless a Content-Type header says otherwise.</div>
+              </>
+            )}
+
             {sio && (
               <>
                 <div className="conn-row">
                   <div className="grow">
-                    <label>Path</label>
-                    <input value={form.sioPath} spellCheck={false} placeholder="/socket.io" disabled={!editable} onChange={(e) => set('sioPath', e.target.value)} />
+                    <label htmlFor={fid('path')}>Path</label>
+                    <input id={fid('path')} value={form.sioPath} spellCheck={false} placeholder="/socket.io" disabled={!editable} onChange={(e) => set('sioPath', e.target.value)} />
                   </div>
                   <div className="grow">
-                    <label>Namespace</label>
-                    <input value={form.sioNamespace} spellCheck={false} placeholder="/" disabled={!editable} onChange={(e) => set('sioNamespace', e.target.value)} />
+                    <label htmlFor={fid('ns')}>Namespace</label>
+                    <input id={fid('ns')} value={form.sioNamespace} spellCheck={false} placeholder="/" disabled={!editable} onChange={(e) => set('sioNamespace', e.target.value)} />
+                  </div>
+                  <div>
+                    <label htmlFor={fid('eio')}>Engine.IO</label>
+                    <select id={fid('eio')} value={form.sioVersion} disabled={!editable} onChange={(e) => set('sioVersion', e.target.value as WsForm['sioVersion'])}>
+                      <option value="4">v4 (Socket.IO 3+)</option>
+                      <option value="3">v3 (Socket.IO 2)</option>
+                    </select>
                   </div>
                 </div>
-                <div className="hint">Where Socket.IO is mounted, and the namespace to join (/ is the default).</div>
+                <div className="hint">Where Socket.IO is mounted, the namespace to join (/ is the default), and the server's protocol version.</div>
 
-                <label>Handshake query</label>
-                <LongField url aria-label="Handshake query" value={form.sioQuery} spellCheck={false} placeholder="token=abc&room=1" disabled={!editable} onChange={(v) => set('sioQuery', v)} />
+                <label htmlFor={fid('query')}>Handshake query</label>
+                <LongField url id={fid('query')} value={form.sioQuery} spellCheck={false} placeholder="token=abc&room=1" disabled={!editable} onChange={(v) => set('sioQuery', v)} />
                 <div className="hint">Added to the handshake URL, for servers that read auth there.</div>
 
-                <label>Auth JSON</label>
-                <LongField aria-label="Auth JSON" value={form.sioAuth} spellCheck={false} placeholder={'{"token":"…"}'} disabled={!editable} onChange={(v) => set('sioAuth', v)} />
-                <div className="hint">Sent in the CONNECT packet, for servers that read auth there.</div>
+                <label htmlFor={fid('auth')}>Auth JSON</label>
+                <LongField id={fid('auth')} value={form.sioAuth} spellCheck={false} placeholder={'{"token":"{{token}}"}'} disabled={!editable || form.sioVersion === '3'} onChange={(v) => set('sioAuth', v)} />
+                <div className="hint">
+                  {form.sioVersion === '3' ? 'Socket.IO 2 has no CONNECT auth: put the token in the Handshake query.' : 'Sent in the CONNECT packet, for servers that read auth there.'}
+                </div>
               </>
             )}
           </Section>
 
-          <Section title="Headers" hint={<>One <code>name: value</code> per line, e.g. Authorization.</>}>
+          <RequestVarsBox
+            panel="WS/SSE"
+            key={active.id}
+            value={form.vars}
+            onChange={(v) => set('vars', v)}
+            texts={[...Object.values(templatesOf(form)), outbox, form.sioEvent, form.sioPayload]}
+            onMessage={flash}
+            extract={false}
+          />
+
+          <AuthBox
+            value={form.auth}
+            onChange={(a) => set('auth', a)}
+            note={
+              stripped && !saved.some((x) => x.name === picked)
+                ? 'Auth and credential values (headers, handshake query, auth JSON) are not kept in the draft after a reload; save the connection to keep them.'
+                : undefined
+            }
+          />
+
+          <Section title="Headers" hint={<>One <code>name: value</code> per line. Auth adds its own Authorization header.</>}>
             <textarea
               rows={3}
               value={form.headers}
               spellCheck={false}
               aria-label="Headers"
-              placeholder="authorization: Bearer …"
+              placeholder="x-client: conduit"
               disabled={!editable}
               onChange={(e) => set('headers', e.target.value)}
             />
             {!sse && !sio && (
               <>
-                <label>Subprotocols</label>
-                <LongField aria-label="Subprotocols" value={form.protocols} spellCheck={false} placeholder="graphql-ws" disabled={!editable} onChange={(v) => set('protocols', v)} />
+                <label htmlFor={fid('protocols')}>Subprotocols</label>
+                <LongField id={fid('protocols')} value={form.protocols} spellCheck={false} placeholder="graphql-ws" disabled={!editable} onChange={(v) => set('protocols', v)} />
                 <div className="hint">Optional, comma-separated.</div>
               </>
             )}
+          </Section>
+
+          <Section title="Options">
+            <div className="inline">
+              <label className="check" title={sse ? 'How long the server may take to answer, in milliseconds' : 'How long the WebSocket handshake may take, in milliseconds'}>
+                Timeout
+                <input
+                  className="w-xs"
+                  value={form.timeoutMs}
+                  inputMode="numeric"
+                  disabled={!editable}
+                  onChange={(e) => set('timeoutMs', e.target.value)}
+                />
+                <span className="faint">ms</span>
+              </label>
+              {!sse && (
+                <label className="check" title="Ping the server this often so an idle connection is not dropped by a proxy or load balancer; blank for none">
+                  Keepalive
+                  <input
+                    className="w-xs"
+                    value={form.pingSec}
+                    inputMode="numeric"
+                    placeholder="off"
+                    disabled={!editable}
+                    onChange={(e) => set('pingSec', e.target.value)}
+                  />
+                  <span className="faint">s</span>
+                </label>
+              )}
+              {sse && (
+                <label className="check" title="Open the stream again after it ends, sending the last event id as Last-Event-ID, as a browser's EventSource does">
+                  <input type="checkbox" checked={form.sseReconnect} disabled={!editable} onChange={(e) => set('sseReconnect', e.target.checked)} />
+                  Reconnect
+                </label>
+              )}
+              <label className="check" title="Accept a self-signed or otherwise untrusted certificate (dev servers only)">
+                <input type="checkbox" checked={form.insecure} disabled={!editable} onChange={(e) => set('insecure', e.target.checked)} />
+                Skip certificate check
+              </label>
+            </div>
           </Section>
         </div>
 
@@ -785,6 +1338,10 @@ export default function WsPanel() {
                 <button className="btn-primary" disabled={!!emitWhy} onClick={() => emitEvent(active.id)}>
                   Send
                 </button>
+                <label className="check" title="Ask the server to acknowledge this event; its answer shows as an ack in Messages">
+                  <input type="checkbox" checked={form.sioAck} onChange={(e) => set('sioAck', e.target.checked)} />
+                  Ask for an ack
+                </label>
                 <span className="hint m-0">
                   {emitWhy ?? (
                     <>
@@ -795,13 +1352,38 @@ export default function WsPanel() {
               </div>
             </Section>
           ) : (
-            <Section flush title="Send a message">
+            <Section
+              flush
+              title="Send a message"
+              actions={
+                <div className="seg seg-sm" role="group" aria-label="Send as">
+                  {(
+                    [
+                      ['text', 'Text'],
+                      ['base64', 'Base64'],
+                      ['hex', 'Hex'],
+                    ] as const
+                  ).map(([k, label]) => (
+                    <button
+                      type="button"
+                      key={k}
+                      className={form.msgEncoding === k ? 'on' : ''}
+                      aria-pressed={form.msgEncoding === k}
+                      title={k === 'text' ? 'Send a text frame' : `Send a binary frame of the bytes written in ${label.toLowerCase()}`}
+                      onClick={() => set('msgEncoding', k)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              }
+            >
               <textarea
                 rows={4}
                 value={outbox}
                 spellCheck={false}
                 aria-label="Message"
-                placeholder={live ? '{"type":"subscribe"}' : 'Connect first'}
+                placeholder={!live ? 'Connect first' : form.msgEncoding === 'hex' ? '48 65 6c 6c 6f' : form.msgEncoding === 'base64' ? 'SGVsbG8=' : '{"type":"subscribe"}'}
                 disabled={!live}
                 onChange={(e) => setOutboxMap((m) => ({ ...m, [active.id]: e.target.value }))}
                 onKeyDown={(e) => {
@@ -809,16 +1391,19 @@ export default function WsPanel() {
                 }}
               />
               <div className="inline mt-2">
-                <button className="btn-primary" disabled={!live || !outbox.trim()} onClick={() => sendMsg(active.id)}>
+                <button className="btn-primary" disabled={!live || !outbox.trim() || typeof outboxBad === 'string'} onClick={() => sendMsg(active.id)}>
                   Send
                 </button>
-                <span className="hint m-0">
+                <span className={`hint m-0 ${typeof outboxBad === 'string' ? 'text-bad' : ''}`}>
                   {!live ? (
                     'Connect first.'
                   ) : !outbox.trim() ? (
                     'Type a message first.'
+                  ) : typeof outboxBad === 'string' ? (
+                    outboxBad
                   ) : (
                     <>
+                      {outboxBad ? `${outboxBad.length} bytes as a binary frame. ` : ''}
                       <kbd>{MOD}↵</kbd> sends.
                     </>
                   )}
@@ -830,7 +1415,7 @@ export default function WsPanel() {
           <Section title="Messages">
             {msgs.length > 0 && (
               <div className="feed-head mt-0">
-                <span className="count">{fq ? `${shown.length} / ${msgs.length}` : msgs.length} messages</span>
+                <span className="count">{fq ? `${shown.length} / ${onScreen.length}` : onScreen.length} messages</span>
                 <input
                   className="grow"
                   placeholder="Filter messages"
@@ -840,13 +1425,29 @@ export default function WsPanel() {
                   onChange={(e) => setFilterMap((m) => ({ ...m, [active.id]: e.target.value }))}
                 />
                 <button
+                  className={`btn-ghost btn-sm ${paused ? 'btn-on' : ''}`}
+                  aria-pressed={!!paused}
+                  title={paused ? 'Show the messages that came in meanwhile, and keep the feed moving' : 'Hold the feed still to read it; messages keep arriving and are kept'}
+                  onClick={() =>
+                    setPausedMap((m) => {
+                      const c = { ...m };
+                      if (paused) delete c[active.id];
+                      else c[active.id] = msgs;
+                      return c;
+                    })
+                  }
+                >
+                  {paused ? `Resume${newWhilePaused ? ` (${newLabel} new)` : ''}` : 'Pause'}
+                </button>
+                <button
                   className="btn-ghost btn-sm"
                   title="Save every message in this feed, oldest first, as a JSON file"
                   onClick={() =>
                     downloadJson(form.mode, 'feed', {
-                      url: maskUrl(form.url),
+                      url: maskUrl(maskSecrets(form.url, secrets)),
                       mode: form.mode,
                       exportedAt: new Date().toISOString(),
+                      ...(feed.dropped ? { olderDropped: feed.dropped } : {}),
                       messages: [...msgs].reverse().map(({ dir, at, channel, meta, text }) => ({
                         dir,
                         at,
@@ -862,10 +1463,22 @@ export default function WsPanel() {
                 <button
                   className="btn-ghost btn-sm"
                   title="Discard the messages received so far"
-                  onClick={() => setMsgsMap((m) => ({ ...m, [active.id]: [] }))}
+                  onClick={() => {
+                    setMsgsMap((m) => ({ ...m, [active.id]: NO_FEED }));
+                    setPausedMap((m) => {
+                      const c = { ...m };
+                      delete c[active.id];
+                      return c;
+                    });
+                  }}
                 >
                   Clear
                 </button>
+              </div>
+            )}
+            {feed.dropped > 0 && (
+              <div className="hint mt-0">
+                {feed.dropped} older {feed.dropped === 1 ? 'message was' : 'messages were'} dropped: a tab keeps the latest {MAX_MSGS}.
               </div>
             )}
             {msgs.length === 0 && connState !== 'live' && (

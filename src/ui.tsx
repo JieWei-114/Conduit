@@ -1,12 +1,18 @@
 import { CopyButton } from './AttemptLog';
+import { formatJson } from './json';
+import { useStoreFailure } from './storeStatus';
 import {
+  Component,
+  Fragment,
   memo,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
   type ClipboardEvent,
+  type ErrorInfo,
   type KeyboardEvent,
   type ReactNode,
   type TextareaHTMLAttributes,
@@ -394,12 +400,19 @@ export function usePersist(key: string, value: unknown, serialize: () => string,
   }, [value]);
 }
 
+/** Whether this is a Mac, read from the user agent (`navigator.platform` is deprecated). */
+const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test((navigator as { userAgentData?: { platform?: string } }).userAgentData?.platform || navigator.userAgent);
+/** The modifier key as this OS spells it, for shortcut hints. */
+export const MOD = IS_MAC ? '⌘' : 'Ctrl';
+/** The key that sends from a multi-line field, as this OS spells it. */
+export const SEND_KEY = IS_MAC ? '⌘↵' : 'Ctrl↵';
+
 export function tryJson(s: unknown): string | null {
   if (typeof s !== 'string') return null;
   const t = s.trim();
   if (!(t.startsWith('{') || t.startsWith('['))) return null;
   try {
-    return JSON.stringify(JSON.parse(t), null, 2);
+    return formatJson(t, 2);
   } catch {
     return null;
   }
@@ -441,3 +454,124 @@ export const FeedRow = memo(function FeedRow({
     </div>
   );
 });
+
+/** Whether the AI assistant may read through a saved connection on its own: run read-only
+ *  queries or commands, or wait for messages. Off unless the user turns it on. */
+export function AiReadToggle({
+  name,
+  checked,
+  onChange,
+  label = 'AI can read',
+  disabled = false,
+  hint,
+  offHint,
+}: {
+  name: string;
+  checked: boolean;
+  onChange: (on: boolean) => void;
+  label?: string;
+  disabled?: boolean;
+  /** what the box means here; the default speaks of reading through a connection */
+  hint?: ReactNode;
+  /** what is left to the assistant while it is off, where it can still prepare things here */
+  offHint?: string;
+}) {
+  const hintId = useId();
+  // the server decides from the saved file, so a change that is not saved does not reach it
+  const { failure } = useStoreFailure();
+  return (
+    <div className="ai-read">
+      <label className="check" title={`Let the AI assistant use "${name}" without asking each time`}>
+        <input
+          type="checkbox"
+          checked={checked}
+          disabled={disabled}
+          aria-describedby={hintId}
+          onChange={(e) => {
+            onChange(e.target.checked);
+            // saved at once rather than after the usual pause: the assistant goes by the file
+            void (window as unknown as { __conduitFlush?: () => Promise<void> }).__conduitFlush?.();
+          }}
+        />
+        {label}
+      </label>
+      <span id={hintId} className="hint m-0">
+        {hint ??
+          (checked
+            ? `The assistant may read through "${name}" on its own; what it reads goes to its provider. Writes still need you.`
+            : (offHint ?? 'The assistant cannot read here on its own.'))}
+      </span>
+      {failure && (
+        <span className="error m-0">
+          Saving is off this launch, so this change does not reach Conduit's server: the assistant still goes by
+          what was saved before.
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** The right side of a panel with nothing open, when sources or connections are saved: each a
+ *  click away, rather than a hint to set one up. */
+export function SavedStart({ title, what, items, action, onOpen }: { title: string; what: string; items: { name: string; hint?: string }[]; action: string; onOpen: (name: string) => void }) {
+  return (
+    <div className="empty saved-start">
+      <div className="empty-title">{title}</div>
+      <div className="empty-hint">
+        Your saved {what}: {action.toLowerCase()} one, or set up another on the left.
+      </div>
+      <ul className="saved-start-list">
+        {items.map((it) => (
+          <li key={it.name}>
+            <button type="button" className="btn-secondary btn-sm" title={`${action} ${it.name}`} onClick={() => onOpen(it.name)}>
+              {action} <b>{it.name}</b>
+            </button>
+            {it.hint && <span className="faint mono">{it.hint}</span>}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** One panel's content kept apart from the rest: a panel that throws while it renders shows what
+ *  went wrong and a way back, instead of React unmounting the whole window. The other panels, their
+ *  tabs and what they hold stay as they are. */
+export class PanelBoundary extends Component<{ name: string; children: ReactNode }, { error: Error | null; tries: number }> {
+  state = { error: null as Error | null, tries: 0 };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error(`The ${this.props.name} panel stopped:`, error, info.componentStack);
+  }
+
+  render() {
+    const { error, tries } = this.state;
+    // a new key on retry mounts the panel afresh, its state from storage
+    if (!error) return <Fragment key={tries}>{this.props.children}</Fragment>;
+    const text = `${error.name}: ${error.message}\n${error.stack ?? ''}`.trim();
+    return (
+      <div className="panel-boundary" role="alert">
+        <Empty
+          icon="⚠"
+          title={`The ${this.props.name} panel hit a problem`}
+          hint={
+            <>
+              Something it was showing could not be drawn. The other panels are not affected. Try again to reopen this
+              panel; what it had saved is kept.
+            </>
+          }
+        >
+          <button className="btn-primary btn-sm" onClick={() => this.setState((s) => ({ error: null, tries: s.tries + 1 }))}>
+            Try again
+          </button>
+          <CopyButton text={text} label="Copy details" title="Copy the error and where it happened, to report it" />
+        </Empty>
+        <pre className="boundary-detail">{error.message}</pre>
+      </div>
+    );
+  }
+}

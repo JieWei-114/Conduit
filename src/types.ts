@@ -1,7 +1,12 @@
 export interface RpcDef {
   method: string;
+  /** the request message's full name (or its short name, when the file did not compile) */
   req: string;
   res: string;
+  /** `rpc X(stream Req)`: client or bidirectional streaming, which Conduit cannot send */
+  clientStream?: boolean;
+  /** `returns (stream Res)`: every message is read until the stream ends */
+  serverStream?: boolean;
 }
 
 export interface ServiceDef {
@@ -14,6 +19,8 @@ export interface FieldDef {
   type: string;
   repeated: boolean;
   comment: string;
+  /** the oneof it belongs to: only one field of a oneof may be set */
+  oneof?: string;
 }
 
 export interface MessageDef {
@@ -31,6 +38,8 @@ export interface ProtoInfo {
   services: ServiceDef[];
   messages: MessageDef[];
   enums: EnumDef[];
+  /** why the hints may be partial (the file did not compile, imports left out) */
+  warning?: string;
 }
 
 export interface CallRequest {
@@ -55,6 +64,14 @@ export interface CallRequest {
   plaintext?: boolean;
   /** direct mode: "/pkg.Service/Method" call path */
   grpcPath?: string;
+  /** gateway mode: messages as binary proto (default) or proto3 JSON (application/grpc-web+json) */
+  encoding?: 'proto' | 'json';
+  /** direct mode: the method streams its answer, read to the end */
+  serverStream?: boolean;
+  /** direct mode over TLS: accept any certificate */
+  skipVerify?: boolean;
+  /** direct mode: the `:authority` (and TLS name) to ask for, when not the host dialled */
+  authority?: string;
 }
 
 export interface StatusDetails {
@@ -144,6 +161,8 @@ export type CallResult =
 
 export interface HistoryEntry {
   at: string; // ISO time
+  /** the whole form as sent, credentials and secret values left out; older entries lack it */
+  form?: Record<string, unknown>;
   rpc: string;
   url: string;
   body: string;
@@ -183,7 +202,9 @@ export type RedisType =
 
 export interface RedisKeyView {
   key: string;
-  type: RedisType;
+  /** a module's type (ReJSON-RL, TSDB-TYPE, vectorset…) comes through as the server names it,
+   *  with no value read */
+  type: RedisType | (string & {});
   ttl: number; // seconds, -1 = no expiry, -2 = missing
   /** shape depends on type: string→string, hash→[field,val][], zset→[member,score][], list/set→string[], stream→{ id, fields: [field, value][] }[] */
   value: unknown;
@@ -191,6 +212,11 @@ export interface RedisKeyView {
   total?: number;
   /** pass back to /get to fetch the next page; null/absent = no more */
   nextCursor?: string | null;
+  /** some of `value` is not text and is shown escaped, as redis-cli writes it (`\xNN`) */
+  binary?: boolean;
+  /** the key's exact bytes when its name is not text (`key` is then its escaped form); sent
+   *  back with every request about this key */
+  keyHex?: string | null;
 }
 
 export interface RedisScanResult {
@@ -217,6 +243,14 @@ export interface PulsarConnConfig {
     clientSecret: string;
     audience: string;
   };
+  /** the admin API of this cluster (topics, subscriptions, stats), saved with the connection */
+  adminUrl?: string;
+  /** TLS (pulsar+ssl://, an https Admin URL): a CA file to trust, and whether any certificate is
+   *  accepted (a test cluster only) */
+  tlsCaPath?: string;
+  tlsAllowInsecure?: boolean;
+  /** the AI assistant may wait for messages through it */
+  aiRead?: boolean;
 }
 
 export interface PulsarMessageOut {

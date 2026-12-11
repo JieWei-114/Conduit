@@ -1,14 +1,17 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { SaveAs } from './SaveAs';
-import { AttemptLogBar, CopyButton, OutcomeView, type Outcome } from './AttemptLog';
+import { AttemptLogBar, CopyButton, OutcomeView, shareableLog, type Outcome } from './AttemptLog';
 import AuthBox, { AUTH_DEFAULTS, authHeader, type AuthState } from './AuthBox';
 import { rowKeyDown, rowTabIndex } from './rowNav';
 import { RequestVarsBox } from './RequestVarsBox';
 import { callConnect } from './connect';
 import { withoutSecretValues } from './VarList';
 import { useFlash } from './useFlash';
-import { Empty, LongField, PanelHead, ReqTabs, Section, persistLater } from './ui';
+import { Empty, LongField, PanelHead, ReqTabs, Section, SEND_KEY, persistLater } from './ui';
 import { EXAMPLES, useExample } from './examples';
+import { aiBody, aiHeaders, aiSecrets, preparedVars, reportAiResult, secretRefs, useAiHeld, useAiPrepare, type AiTag, type PreparedVars } from './ai';
+import { AiNote } from './AiNote';
+import { addFlags, tabScope, useFlagGuard, useFlagTabs } from './aiFlags';
 import {
   activeEnv,
   extractInto,
@@ -20,6 +23,7 @@ import {
   type RequestVars,
 } from './vars';
 import type {
+  AttemptError,
   CallRequest,
   CallResult,
   FieldDef,
@@ -28,7 +32,9 @@ import type {
   RpcDef,
 } from './types';
 import { joinUrl } from './url';
-import { fmtBytes, isSensitiveHeader, maskHeaderValue, maskUrl, shellQuote } from './share';
+import { fmtBytes, isSensitiveHeader, maskDeep, maskHeaderValue, maskUrl, shellQuote } from './share';
+import { OPEN_GRPC_REQUEST } from './nav';
+import { authLineOverridden, grpcurlOf, headersOf, portProblem, timeoutProblem } from './grpcForm';
 
 const LS_FORM = 'grpcwebtester.form.v3';
 const LS_HISTORY = 'grpcwebtester.history.v1';
@@ -39,7 +45,10 @@ const LS_TABS = 'conduit.grpc.tabs.v1';
 const LS_PREFIXES = 'conduit.grpc.prefixes.v1';
 const LS_TARGETS = 'conduit.grpc.targets.v1';
 const LS_REFL = 'conduit.grpc.reflect.v1';
+const LS_SAVED = 'conduit.grpc.saved.v1';
 const HISTORY_MAX = 30;
+/** How many methods' bodies are remembered; the least recently edited go first. */
+const BODIES_MAX = 200;
 
 // gRPC status code → canonical name (grpc.io status codes)
 const GRPC_STATUS: Record<string, string> = {
@@ -70,8 +79,16 @@ interface FormState {
   plaintext: boolean;
   /** Direct + reflection: send as native gRPC, or as Connect (JSON over HTTP). */
   rpcProtocol: 'grpc' | 'connect';
+  /** Gateway: each gRPC-Web message as binary proto, or as proto3 JSON. */
+  webEncoding: 'proto' | 'json';
   /** `{{name}}` variables, computed values and response extraction for this request. */
   vars: RequestVars;
+  /** How long to wait for the answer, in milliseconds, as typed. */
+  timeoutMs: string;
+  /** Direct over TLS: accept any certificate (a self-signed dev server). */
+  skipVerify: boolean;
+  /** Direct: the host name to ask the server for, when it is not the one dialled. */
+  authority: string;
 }
 
 const DEFAULTS: FormState = {
@@ -85,13 +102,38 @@ const DEFAULTS: FormState = {
   extraHeaders: '',
   body: '',
   transport: 'gateway',
-  methodSource: 'proto',
+  // where a direct call's methods come from; a gateway always uses .proto files
+  methodSource: 'reflection',
   targetHost: 'localhost',
   targetPort: '50051',
   plaintext: true,
   rpcProtocol: 'grpc',
+  webEncoding: 'proto',
   vars: NO_REQUEST_VARS,
+  timeoutMs: '15000',
+  skipVerify: false,
+  authority: '',
 };
+
+/** A kept form (a tab, a saved request, a history entry) merged into DEFAULTS, nested parts whole. */
+function hydrate(saved: Partial<FormState>): FormState {
+  return {
+    ...DEFAULTS,
+    ...saved,
+    auth: { ...AUTH_DEFAULTS, ...(saved.auth ?? {}) },
+    vars: { ...NO_REQUEST_VARS, ...(saved.vars ?? {}) },
+    timeoutMs: saved.timeoutMs ?? DEFAULTS.timeoutMs,
+  };
+}
+
+/** `form` as kept without the user saving it: no auth, no secret variable values. */
+function unsaved(form: FormState): FormState {
+  return { ...form, auth: AUTH_DEFAULTS, vars: { ...form.vars, vars: withoutSecretValues(form.vars.vars) } };
+}
+
+function hasAuth(a: AuthState): boolean {
+  return !!(authHeader(a) || (a.type === 'oauth2' && (a.oauthClientId || a.oauthClientSecret)));
+}
 
 /**
  * The text fields a call will actually use that may hold `{{name}}` references, keyed by how
@@ -114,19 +156,6 @@ function templatesOf(f: FormState, url: string): Record<string, string> {
   return t;
 }
 
-/** Request headers of `f`: its Authorization, then the extra header lines. */
-function headersOf(f: FormState): Record<string, string> {
-  const headers: Record<string, string> = { authorization: authHeader(f.auth) };
-  for (const line of f.extraHeaders.split('\n')) {
-    const i = line.indexOf(':');
-    if (i > 0) headers[line.slice(0, i).trim()] = line.slice(i + 1).trim();
-  }
-  return headers;
-}
-
-/** The key that sends from a multi-line field, as this OS spells it. */
-const SEND_KEY = typeof navigator !== 'undefined' && navigator.platform.includes('Mac') ? '⌘↵' : 'Ctrl↵';
-
 /**
  * The JSON Conduit's own server answered. Anything else (a crash page, a proxy) is named as an
  * error instead of failing to parse.
@@ -142,6 +171,13 @@ async function readJson(r: Response): Promise<any> {
       error: `Conduit's server answered HTTP ${r.status}${r.statusText ? ` ${r.statusText}` : ''} with a body that is not JSON${head ? `:\n${head}` : ' (empty)'}`,
     };
   }
+}
+
+/** "package.Service/Method" as its service and method (the last `/` divides them). */
+function splitRpc(rpc: string): [string, string] {
+  const r = rpc.replace(/^\//, '');
+  const i = r.lastIndexOf('/');
+  return i < 0 ? [r, ''] : [r.slice(0, i), r.slice(i + 1)];
 }
 
 /** direct target as host:port — tolerates a pasted host:port in the Host field */
@@ -200,22 +236,13 @@ function loadList<T>(key: string): T[] {
   }
 }
 
-/** Restore state that was shared via URL hash (#s=base64json). */
-function fromShareHash(): Partial<FormState> | null {
-  const m = location.hash.match(/^#s=(.+)$/);
-  if (!m) return null;
-  try {
-    return JSON.parse(decodeURIComponent(escape(atob(m[1]))));
-  } catch {
-    return null;
-  }
-}
-
 // ── Chrome-style request tabs: each holds an independent request form. The
 // response follows the ACTIVE tab (kept per tab, in memory); history is global.
 interface ReqTab {
   id: number;
   form: FormState;
+  /** set when the AI assistant prepared this call; its result is reported back */
+  ai?: AiTag;
 }
 
 interface ReflMethod {
@@ -257,7 +284,7 @@ function loadTabs(): { tabs: ReqTab[]; activeId: number } {
     const raw = JSON.parse(localStorage.getItem(LS_TABS) ?? 'null');
     if (raw && Array.isArray(raw.tabs) && raw.tabs.length) {
       const tabs: ReqTab[] = raw.tabs.map((t: any, i: number) => {
-        const form = { ...DEFAULTS, ...(t.form ?? {}) };
+        const form = hydrate(t.form ?? {});
         // migrate pre-split `target` ("host:port") into targetHost/targetPort
         if (t.form?.target && !t.form?.targetHost) {
           const m = String(t.form.target).match(/^(.+):(\d+)$/);
@@ -267,9 +294,7 @@ function loadTabs(): { tabs: ReqTab[]; activeId: number } {
         // migrate the pre-AuthBox flat `token` into auth.bearer
         if (t.form?.token && !t.form?.auth)
           form.auth = { ...AUTH_DEFAULTS, type: 'bearer', bearer: String(t.form.token) };
-        form.auth = { ...AUTH_DEFAULTS, ...(form.auth ?? {}) };
-        form.vars = { ...NO_REQUEST_VARS, ...(form.vars ?? {}) };
-        return { id: typeof t.id === 'number' ? t.id : i + 1, form };
+        return { id: typeof t.id === 'number' ? t.id : i + 1, form, ai: t.ai };
       });
       const activeId = tabs.some((t) => t.id === raw.activeId) ? raw.activeId : tabs[0].id;
       return { tabs, activeId };
@@ -278,7 +303,7 @@ function loadTabs(): { tabs: ReqTab[]; activeId: number } {
     /* fall through to migration */
   }
   // migrate the pre-tabs single form into tab 1
-  return { tabs: [{ id: 1, form: load(LS_FORM, DEFAULTS) }], activeId: 1 };
+  return { tabs: [{ id: 1, form: hydrate(load(LS_FORM, DEFAULTS)) }], activeId: 1 };
 }
 
 export default function GrpcPanel() {
@@ -308,25 +333,24 @@ export default function GrpcPanel() {
       }
       localStorage.setItem(MIGR, '1');
     }
-    const shared = fromShareHash();
-    if (shared) {
-      history.replaceState(null, '', location.pathname);
-      loaded.tabs = loaded.tabs.map((t) =>
-        t.id === loaded.activeId
-          ? {
-              ...t,
-              // shared payloads never carry auth (stripped on export); keep the
-              // tab's own auth and never let the spread null it out.
-              form: { ...t.form, ...shared, auth: t.form.auth },
-            }
-          : t,
-      );
-    }
     initRef.current = loaded;
   }
   const [reqTabs, setReqTabs] = useState<ReqTab[]>(initRef.current.tabs);
   const [activeId, setActiveId] = useState<number>(initRef.current.activeId);
+  // what the assistant prepared here, for the list of what waits for the user and its Not now
+  useAiHeld(
+    'grpc',
+    reqTabs.map((t) => t.ai),
+    (id) => setReqTabs((ts) => ts.map((t) => (t.ai?.id === id ? { ...t, ai: undefined } : t))),
+    (id) => {
+      const t = reqTabs.find((x) => x.ai?.id === id);
+      if (t) setActiveId(t.id);
+    },
+  );
   const active = reqTabs.find((t) => t.id === activeId) ?? reqTabs[0];
+  // the tabs as they are now, for an answer that arrives after a render
+  const reqTabsNow = useRef(reqTabs);
+  reqTabsNow.current = reqTabs;
   const form = active.form;
 
   const setActiveForm = (fn: (f: FormState) => FormState) =>
@@ -371,9 +395,15 @@ export default function GrpcPanel() {
   const [pickedTarget, setPickedTarget] = useState('');
   const [tab, setTab] = useState<'response' | 'history'>('response');
   const [methodFilter, setMethodFilter] = useState('');
-  const [timeout, setTimeoutMs] = useState('15000');
   const [showHeaders, setShowHeaders] = useState(false);
   const [pins, setPins] = useState<HistoryEntry[]>(() => loadList<HistoryEntry>(LS_PINS));
+  /** Saved calls: the whole form, auth included, kept because the user chose to save it. */
+  const [saved, setSaved] = useState<{ name: string; form: FormState }[]>(() =>
+    loadList<{ name: string; form: Partial<FormState> }>(LS_SAVED).map((x) => ({ name: x.name, form: hydrate(x.form ?? {}) })),
+  );
+  /** Which saved call each tab was opened from or saved as, for the auth note and Delete. */
+  const [savedOf, setSavedOf] = useState<Record<number, string>>({});
+  const pickedSaved = savedOf[active.id] ?? '';
 
   const [reflMap, setReflMap] = useState<Record<number, ReflCache>>(loadRefl);
   const reflEntry = reflMap[active.id];
@@ -430,7 +460,7 @@ export default function GrpcPanel() {
 
   // ── tab operations ─────────────────────────────────────────────────────────
   const tabLabel = (t: ReqTab) =>
-    t.form.rpc ? t.form.rpc.split('/')[1] || t.form.rpc : 'new';
+    `${t.ai ? 'AI · ' : ''}${t.form.rpc ? t.form.rpc.split('/')[1] || t.form.rpc : 'new'}`;
 
   const addTab = () => {
     const id = Math.max(...reqTabs.map((t) => t.id)) + 1;
@@ -446,6 +476,14 @@ export default function GrpcPanel() {
       targetPort: f.targetPort,
       plaintext: f.plaintext,
       rpcProtocol: f.rpcProtocol,
+      webEncoding: f.webEncoding,
+      skipVerify: f.skipVerify,
+      authority: f.authority,
+      timeoutMs: f.timeoutMs,
+      // the connection's credentials and metadata go with it, as do its variables
+      auth: f.auth,
+      extraHeaders: f.extraHeaders,
+      vars: f.vars,
     };
     setReqTabs((ts) => [...ts, { id, form: { ...DEFAULTS, ...conn } }]);
     if (reflEntry) setReflFor(id, reflEntry);
@@ -454,6 +492,8 @@ export default function GrpcPanel() {
 
   const closeTab = (id: number) => {
     if (reqTabs.length === 1) return;
+    // a call in flight for a closed tab is not waited for, nor written to History
+    aborts.current[id]?.abort();
     const idx = reqTabs.findIndex((t) => t.id === id);
     const next = reqTabs.filter((t) => t.id !== id);
     setReqTabs(next);
@@ -474,19 +514,6 @@ export default function GrpcPanel() {
 
   const [toast, flash] = useFlash();
 
-  // bootstrap: default root from server
-  useEffect(() => {
-    if (form.root) return;
-    fetch('/api/grpc/config')
-      .then(readJson)
-      .then((d) => {
-        if (d.defaultRoot) set('root', d.defaultRoot);
-        else if (d.error) setRootError(`Could not read the default proto folder: ${d.error}`);
-      })
-      .catch((e) => setRootError(`Could not read the default proto folder: ${e?.message ?? e}`));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   // load protos whenever root changes (debounced)
   useEffect(() => {
     if (!form.root) return;
@@ -501,7 +528,11 @@ export default function GrpcPanel() {
           }
           setRootError('');
           setProtos(d.protos ?? []);
-          if (!d.protos.includes(form.proto)) set('proto', d.protos[0] ?? '');
+          if (d.protos.includes(form.proto)) return;
+          // the assistant's choice is kept and named, not swapped for another file it did not pick
+          if (active.ai) {
+            if (form.proto) aiProblemOnce(active.ai, `${form.proto} is not in ${form.root}`);
+          } else set('proto', d.protos[0] ?? '');
         })
         .catch((e) => setRootError(String(e?.message ?? e)));
     }, 400);
@@ -514,33 +545,54 @@ export default function GrpcPanel() {
     if (!form.proto || !form.root) return;
     setInfo(null);
     setInspectErr('');
+    // a late answer for a file or tab left behind must not set this one's methods
+    let stale = false;
+    const tid = active.id;
+    const tag = active.ai;
     fetch(
       `/api/grpc/inspect?root=${encodeURIComponent(form.root)}&proto=${encodeURIComponent(form.proto)}`,
     )
       .then(readJson)
       .then((d: ProtoInfo & { error?: string }) => {
+        if (stale) return;
         if (d.error) return setInspectErr(d.error);
         setInfo(d);
         const all = d.services.flatMap((s) =>
           s.rpcs.map((r) => `${s.service}/${r.method}`),
         );
-        if (!all.includes(form.rpc)) set('rpc', all[0] ?? '');
+        // "package.Service/Method" names the same method as "Service/Method"
+        const shortOf = (rpc: string) => (d.pkg && rpc.startsWith(`${d.pkg}.`) ? rpc.slice(d.pkg.length + 1) : '');
+        // the assistant's method, not in the file: told here, outside the state update, which
+        // React may run twice
+        const now = reqTabsNow.current.find((t) => t.id === tid);
+        if (tag && now?.form.rpc && !all.includes(now.form.rpc) && !all.includes(shortOf(now.form.rpc)))
+          aiProblemOnce(tag, `${now.form.rpc} is not in ${now.form.proto}; it has ${all.slice(0, 20).join(', ') || 'no methods'}`);
+        setReqTabs((ts) =>
+          ts.map((t) => {
+            if (t.id !== tid || all.includes(t.form.rpc)) return t;
+            const short = shortOf(t.form.rpc);
+            if (all.includes(short)) {
+              // the same method, renamed: its body stays as it is
+              skipBodySwap.current = true;
+              return { ...t, form: { ...t.form, rpc: short } };
+            }
+            // the assistant's choice is kept and named above
+            if (tag) return t;
+            return { ...t, form: { ...t.form, rpc: all[0] ?? '' } };
+          }),
+        );
       })
-      .catch((e) => setInspectErr(String(e?.message ?? e)));
+      .catch((e) => !stale && setInspectErr(String(e?.message ?? e)));
+    return () => {
+      stale = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [form.proto, form.root]);
+  }, [form.proto, form.root, activeId]);
 
   useEffect(() => {
     // strip auth secrets from the persisted form — don't write tokens/passwords
     // to disk (saved prefixes/targets don't carry auth either).
-    const slim = reqTabs.map((t) => ({
-      ...t,
-      form: {
-        ...t.form,
-        auth: AUTH_DEFAULTS,
-        vars: { ...t.form.vars, vars: withoutSecretValues(t.form.vars.vars) },
-      },
-    }));
+    const slim = reqTabs.map((t) => ({ ...t, form: unsaved(t.form) }));
     persistLater(LS_TABS, () => JSON.stringify({ tabs: slim, activeId }));
   }, [reqTabs, activeId]);
 
@@ -594,7 +646,11 @@ export default function GrpcPanel() {
   // persist the current body under its method key as it's edited
   useEffect(() => {
     if (!form.rpc) return;
+    // re-inserted so the most recently edited come last, and the oldest past the cap go
+    delete bodies.current[bodyKey];
     bodies.current[bodyKey] = form.body;
+    const keys = Object.keys(bodies.current);
+    for (const k of keys.slice(0, Math.max(0, keys.length - BODIES_MAX))) delete bodies.current[k];
     persistLater(LS_BODIES, () => JSON.stringify(bodies.current));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [form.body]);
@@ -606,10 +662,8 @@ export default function GrpcPanel() {
   // filter narrows the list past the current selection → follow the list,
   // otherwise Service/Method silently keeps showing the previous proto.
   useEffect(() => {
-    if (
-      filteredProtos.length > 0 &&
-      !filteredProtos.includes(form.proto)
-    )
+    // a filter the user typed; the folder's own list is the scan's to follow
+    if (filter && filteredProtos.length > 0 && !filteredProtos.includes(form.proto))
       set('proto', filteredProtos[0]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filter, protos]);
@@ -624,15 +678,18 @@ export default function GrpcPanel() {
 
   const fq = (t: string) => (t.includes('.') ? t : `${info?.pkg}.${t}`);
   const short = (t: string) => t.split('.').pop() ?? t;
+  // a compiled file names types in full (pkg.Outer.Inner); a plain reading by their last part
+  const findMsg = (t: string) => info?.messages.find((m) => m.name === t) ?? info?.messages.find((m) => short(m.name) === short(t));
+  const findEnum = (t: string) => info?.enums.find((e) => e.name === t) ?? info?.enums.find((e) => short(e.name) === short(t));
 
   const reqFields: FieldDef[] = useMemo(() => {
     if (!info || !current) return [];
-    return info.messages.find((m) => m.name === short(current.req))?.fields ?? [];
+    return findMsg(current.req)?.fields ?? [];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [info, current]);
 
   // enum options for a field type (null if not an enum) — shown as a filling hint
-  const enumValues = (type: string): string[] | null =>
-    info?.enums.find((e) => e.name === short(type))?.values ?? null;
+  const enumValues = (type: string): string[] | null => findEnum(type)?.values ?? null;
 
   // #9 pinned requests (survive the 30-entry history cap)
   const pinKey = (e: HistoryEntry) => `${e.proto}|${e.rpc}|${e.url}|${e.body}`;
@@ -654,26 +711,36 @@ export default function GrpcPanel() {
 
   const templateFor = (typeName: string, depth: number): string[] => {
     if (!info) return [];
-    const msg = info.messages.find((m) => m.name === short(typeName));
+    const msg = findMsg(typeName);
     if (!msg) return [];
     const pad = '  '.repeat(depth);
     const lines: string[] = [];
+    // only one field of a oneof may be set: the first is filled, the others named as choices
+    const oneofs = new Set<string>();
     for (const f of msg.fields) {
       const note = [
         f.repeated ? 'repeated' : '',
+        f.oneof ? `oneof ${f.oneof}` : '',
         f.type,
         f.comment,
       ]
         .filter(Boolean)
         .join(' · ');
+      if (f.oneof) {
+        if (oneofs.has(f.oneof)) {
+          lines.push(`${pad}# or ${f.name}: ${f.type} (oneof ${f.oneof}: set only one)`);
+          continue;
+        }
+        oneofs.add(f.oneof);
+      }
       if (f.type in SCALAR_DEFAULTS) {
         lines.push(`${pad}${f.name}: ${SCALAR_DEFAULTS[f.type]}  # ${note}`);
-      } else if (info.enums.some((e) => e.name === short(f.type))) {
-        const first = info.enums.find((e) => e.name === short(f.type))!.values[0];
+      } else if (findEnum(f.type)) {
+        const first = findEnum(f.type)!.values[0];
         lines.push(`${pad}${f.name}: ${first ?? '0'}  # enum · ${note}`);
       } else if (f.type.startsWith('map<')) {
         lines.push(`${pad}# ${f.name}: map ${f.type} — add entries as ${f.name} { key: ... value: ... }`);
-      } else if (depth < 2 && info.messages.some((m) => m.name === short(f.type))) {
+      } else if (depth < 2 && findMsg(f.type)) {
         lines.push(`${pad}${f.name} {  # ${note}`);
         lines.push(...templateFor(f.type, depth + 1));
         lines.push(`${pad}}`);
@@ -697,10 +764,10 @@ export default function GrpcPanel() {
    * The request as it will be sent: `{{variables}}` filled in, and the secret values used.
    * Throws naming what could not be filled; the caller then sends nothing.
    */
-  const fillVars = async (f: FormState, fullUrl: string) => {
+  const fillVars = async (f: FormState, fullUrl: string, signal?: AbortSignal) => {
     const templates = templatesOf(f, fullUrl);
     if (!usesVars(Object.values(templates), f.vars)) return { form: f, url: fullUrl, secrets: [] as string[] };
-    const { rendered: r, secrets } = await resolve(templates, f.vars, activeEnv(envs));
+    const { rendered: r, secrets } = await resolve(templates, f.vars, activeEnv(envs), signal);
     const v = (key: string, fallback: string) => r[key] ?? fallback;
     const filled: FormState = {
       ...f,
@@ -720,12 +787,13 @@ export default function GrpcPanel() {
   };
 
   /**
-   * The direct target and headers with `{{variables}}` filled in, for the calls that do not go
-   * through `fillVars` (reflection, health). Throws naming what could not be filled.
+   * The direct target and headers with `{{variables}}` filled in, and the secret values used, for
+   * the calls that do not go through `fillVars` (reflection, health). Throws naming what could
+   * not be filled.
    */
   const directTarget = async () => {
-    const filled = (await fillVars({ ...form, transport: 'direct', body: '' }, '')).form;
-    return { target: buildTarget(filled.targetHost, filled.targetPort), headers: headersOf(filled) };
+    const filled = await fillVars({ ...form, transport: 'direct', body: '' }, '');
+    return { target: buildTarget(filled.form.targetHost, filled.form.targetPort), headers: headersOf(filled.form), secrets: filled.secrets };
   };
 
   /**
@@ -769,23 +837,6 @@ ${hdrs}
 python3 -c "import struct;d=open('/tmp/res.bin','rb').read();open('/tmp/p.bin','wb').write(d[5:5+struct.unpack('>I',d[1:5])[0]])" && \\
 protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.proto)} < /tmp/p.bin`;
     return script;
-  };
-
-  const shareLink = () => {
-    const { auth: _omit, ...rest } = {
-      ...form,
-      extraHeaders: form.extraHeaders
-        .split('\n')
-        .filter((line) => {
-          const i = line.indexOf(':');
-          return !(i > 0 && isSensitiveHeader(line.slice(0, i).trim()));
-        })
-        .join('\n'),
-      urlOverride: maskUrl(form.urlOverride),
-      vars: { ...form.vars, vars: withoutSecretValues(form.vars.vars) },
-    };
-    const payload = btoa(unescape(encodeURIComponent(JSON.stringify(rest))));
-    return `${location.origin}${location.pathname}#s=${payload}`;
   };
 
   // ---------------------------------------------------------- saved bases --
@@ -843,20 +894,42 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
     });
   };
 
-  const restoreHistory = (e: HistoryEntry) => {
-    // Keep the historical body — suppress the method-change body swap. Only arm
-    // the flag when the effect will actually fire (proto/rpc changing), else it
-    // would go stale and swallow the NEXT legitimate method switch.
-    if (e.proto !== form.proto || e.rpc !== form.rpc) skipBodySwap.current = true;
-    setActiveForm((f) => ({
-      ...f,
+  /** A form put in place whole is the user's own: the tab is no longer the assistant's. */
+  const replaceForm = (f: FormState) => setReqTabs((ts) => ts.map((t) => (t.id === active.id ? { id: t.id, form: f } : t)));
+
+  /** An entry kept before History stored the whole form: what it has, on the current form. */
+  const legacyForm = (e: HistoryEntry): FormState => {
+    const direct = e.url.startsWith('grpc://');
+    const m = e.url.slice('grpc://'.length).match(/^(.+):(\d+)$/);
+    return {
+      ...form,
       root: e.root,
       proto: e.proto,
       rpc: e.rpc,
-      // grpc:// entries were direct-mode calls — no gateway URL to restore
-      urlOverride: e.url.startsWith('grpc://') ? f.urlOverride : e.url,
       body: e.body,
-    }));
+      transport: direct ? 'direct' : 'gateway',
+      ...(direct && m ? { targetHost: m[1], targetPort: m[2] } : {}),
+      // the gateway's base and prefix were not kept then: the URL it went to is all there is
+      urlOverride: direct ? '' : e.url,
+    };
+  };
+
+  const restoreHistory = (e: HistoryEntry) => {
+    const f = e.form ? hydrate(e.form as Partial<FormState>) : legacyForm(e);
+    // Keep the historical body — suppress the method-change body swap. Only arm
+    // the flag when the effect will actually fire (proto/rpc changing), else it
+    // would go stale and swallow the NEXT legitimate method switch.
+    if (f.proto !== form.proto || f.rpc !== form.rpc) skipBodySwap.current = true;
+    // a request put back from history is the user's own: no longer the assistant's
+    replaceForm(f);
+    if (f.transport === 'direct' && f.methodSource === 'reflection') {
+      // the reflected method Send calls is the one picked in the lists: pick the restored one
+      const [svc, method] = splitRpc(f.rpc);
+      const listed = reflSvcs?.some((x) => x.service === svc && x.methods.some((mm) => mm.name === method));
+      setReflSvcSel(svc);
+      setReflMethodSel(listed ? method : '');
+      if (!listed) pendingPick.current[active.id] = [svc, method, f.body];
+    }
     // show the stored response snapshot without re-sending
     if (e.response) {
       const r = e.response;
@@ -880,11 +953,56 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
               httpStatus: r.httpStatus,
               error: r.text + note,
               durationMs: r.durationMs,
+              detail: r.detail ?? undefined,
+              log: r.log ?? undefined,
             },
       );
     }
     setTab('response');
   };
+
+  // ------------------------------------------------------------ saved calls --
+
+  const persistSaved = (next: { name: string; form: FormState }[]) => {
+    setSaved(next);
+    try {
+      localStorage.setItem(LS_SAVED, JSON.stringify(next));
+    } catch (e: any) {
+      flash(`Could not keep the saved calls: ${e?.message ?? e}`);
+    }
+  };
+
+  /** A saved call: into this tab when it is empty and the user's, else into a new tab. */
+  const openSaved = (name: string) => {
+    const x = saved.find((s) => s.name === name);
+    if (!x) return;
+    const blank = !form.rpc.trim() && !form.body.trim() && !active.ai;
+    let tid = active.id;
+    if (blank) {
+      if (x.form.proto !== form.proto || x.form.rpc !== form.rpc) skipBodySwap.current = true;
+      replaceForm(x.form);
+    } else {
+      tid = Math.max(...reqTabs.map((t) => t.id), aiNextId.current) + 1;
+      aiNextId.current = tid;
+      skipBodySwap.current = true;
+      setReqTabs((ts) => [...ts, { id: tid, form: x.form }]);
+      setActiveId(tid);
+    }
+    setSavedOf((m) => ({ ...m, [tid]: name }));
+    if (x.form.transport === 'direct' && x.form.methodSource === 'reflection') {
+      const [svc, method] = splitRpc(x.form.rpc);
+      setReflSvcSel(svc);
+      setReflMethodSel('');
+      pendingPick.current[tid] = [svc, method, x.form.body];
+    }
+    setTab('response');
+  };
+  // a saved call opened from elsewhere (⌘K): as if picked here
+  useEffect(() => {
+    const on = (e: Event) => openSaved((e as CustomEvent<string>).detail);
+    window.addEventListener(OPEN_GRPC_REQUEST, on);
+    return () => window.removeEventListener(OPEN_GRPC_REQUEST, on);
+  });
 
   const addQuickHeader = (v: string) =>
     set(
@@ -908,16 +1026,96 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
       httpStatus: res.httpStatus,
       durationMs: res.durationMs,
       frames: res.ok ? res.frames : undefined,
+      // a failure keeps why it failed and its record, masked, so a restored entry reads as it did
+      ...(res.ok
+        ? {}
+        : {
+            detail: res.detail ? (maskDeep(res.detail, secrets) as AttemptError) : undefined,
+            log: res.log ? shareableLog(res.log, secrets) : undefined,
+          }),
     };
   };
 
   const aborts = useRef<Record<number, AbortController>>({});
-  const cancelled = (tid: number, ctl: AbortController) => {
-    if (aborts.current[tid] === ctl) delete aborts.current[tid];
+  /** Tabs closed while a call was out: what comes back for them is dropped. */
+  const closedTabs = useRef(new Set<number>());
+  /**
+   * Whether the call `ctl` belongs to was cancelled (Cancel, or its tab closed); if so the tab
+   * says so. `finished`: the call is over, so its controller is let go.
+   */
+  const cancelled = (tid: number, ctl: AbortController, finished = true) => {
+    if (finished && aborts.current[tid] === ctl) delete aborts.current[tid];
     if (!ctl.signal.aborted) return false;
-    setResultFor(tid, { ok: false, stage: 'call', error: 'Cancelled: the response was not waited for.' });
-    setBusyMap((m) => ({ ...m, [tid]: false }));
+    if (aborts.current[tid] === ctl) delete aborts.current[tid];
+    if (!closedTabs.current.has(tid)) {
+      setResultFor(tid, { ok: false, stage: 'call', error: 'Cancelled: the response was not waited for.' });
+      setBusyMap((m) => ({ ...m, [tid]: false }));
+    }
     return true;
+  };
+
+  /** Starts a call on tab `tid`: its controller exists before variables are filled, so Cancel works then too. */
+  const begin = (tid: number) => {
+    const ctl = new AbortController();
+    aborts.current[tid] = ctl;
+    setBusyMap((m) => ({ ...m, [tid]: true }));
+    setTab('response');
+    return ctl;
+  };
+
+  /** Variables that could not be filled: nothing is sent; the assistant hears why, its tab kept. */
+  const variablesFailed = (tid: number, ctl: AbortController, tag: AiTag | undefined, e: any) => {
+    if (cancelled(tid, ctl)) return;
+    const error = `variables: ${e?.message ?? e}`;
+    setResultFor(tid, { ok: false, stage: 'encode', error });
+    setBusyMap((m) => ({ ...m, [tid]: false }));
+    if (tag) aiProblem(tag, error);
+  };
+
+  /** What a call goes out with besides its method: TLS choices for a direct call. */
+  const tlsOf = (f: FormState) => (f.transport === 'direct' && !f.plaintext ? { skipVerify: f.skipVerify, authority: f.authority.trim() || undefined } : { authority: f.transport === 'direct' ? f.authority.trim() || undefined : undefined });
+
+  /** A History entry for a call: the whole form as written, credentials and secret values left out. */
+  const historyEntry = (f: FormState, rpc: string, gatewayUrl: string, res: CallResult, secrets: string[]): HistoryEntry => ({
+    at: new Date().toISOString(),
+    form: unsaved({ ...f, rpc }) as unknown as Record<string, unknown>,
+    rpc,
+    // as written, {{templates}} included: history never holds a filled-in secret
+    url: f.transport === 'direct' ? `grpc://${buildTarget(f.targetHost, f.targetPort)}` : gatewayUrl,
+    body: f.body,
+    proto: f.proto,
+    root: f.root,
+    ok: res.ok && res.grpcStatus === '0',
+    grpcStatus: res.ok ? res.grpcStatus : `ERR:${res.stage}`,
+    httpStatus: res.httpStatus,
+    durationMs: res.durationMs,
+    response: snapResponse(res, secrets),
+  });
+
+  /** A Connect call (a JSON POST to /<service>/<method>); a protobuf-text body is turned into JSON first. */
+  const connectCall = async (f: FormState, service: string, method: string, signal: AbortSignal, reqType?: string): Promise<CallResult> => {
+    let body = f.body;
+    if (reqType && body.trim() && !body.trim().startsWith('{')) {
+      const j = await fetch('/api/grpc/json', {
+        method: 'POST',
+        signal,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ root: f.root, proto: f.proto, type: reqType, body }),
+      }).then(readJson);
+      if (!j.ok) return { ok: false, stage: 'encode', error: j.error ?? 'the body could not be turned into JSON' };
+      body = j.json;
+    }
+    const scheme = f.plaintext ? 'http' : 'https';
+    return callConnect({
+      base: `${scheme}://${buildTarget(f.targetHost, f.targetPort)}`,
+      service,
+      method,
+      body,
+      headers: headersOf(f),
+      timeoutMs: Number(f.timeoutMs) || 15000,
+      signal,
+      insecure: !f.plaintext && f.skipVerify,
+    });
   };
 
   const send = async () => {
@@ -925,76 +1123,85 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
     const tid = active.id; // pin the originating tab — user may switch mid-flight
     const sentForm = form;
     const sentEnv = envs.active; // extracted values go back to the environment that was used
-    setBusyMap((m) => ({ ...m, [tid]: true }));
-    setTab('response');
+    const tag = active.ai;
+    const rpc = current;
+    const pkg = info.pkg;
+    const ctl = begin(tid);
     let filled: Awaited<ReturnType<typeof fillVars>>;
     try {
-      filled = await fillVars(sentForm, url);
+      filled = await fillVars(sentForm, url, ctl.signal);
     } catch (e: any) {
-      setResultFor(tid, { ok: false, stage: 'encode', error: `variables: ${e?.message ?? e}` });
-      setBusyMap((m) => ({ ...m, [tid]: false }));
-      return;
+      return variablesFailed(tid, ctl, tag, e);
     }
+    if (cancelled(tid, ctl, false)) return;
     setSecretsMap((m) => ({ ...m, [tid]: filled.secrets }));
-    const req: CallRequest = {
-      url: filled.url,
-      root: sentForm.root,
-      proto: sentForm.proto,
-      reqType: fq(current.req),
-      resType: fq(current.res),
-      textBody: filled.form.body,
-      headers: headersOf(filled.form),
-      timeoutMs: Number(timeout) || 15000,
-      transport: sentForm.transport,
-      target: buildTarget(filled.form.targetHost, filled.form.targetPort),
-      plaintext: sentForm.plaintext,
-      grpcPath: `/${info!.pkg}.${current.service}/${current.method}`,
-    };
+    const direct = sentForm.transport === 'direct';
     let res: CallResult;
-    const ctl = new AbortController();
-    aborts.current[tid] = ctl;
-    try {
-      const r = await fetch('/api/grpc/call', {
-        method: 'POST',
-        signal: ctl.signal,
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(req),
-      });
-      res = (await readJson(r)) as CallResult;
-    } catch (e) {
-      res = { ok: false, stage: 'network', error: String(e) };
+    if (direct && sentForm.rpcProtocol === 'connect') {
+      try {
+        res = await connectCall(filled.form, `${pkg}.${rpc.service}`, rpc.method, ctl.signal, fq(rpc.req));
+      } catch (e) {
+        res = { ok: false, stage: 'network', error: String(e) };
+      }
+    } else {
+      const req: CallRequest = {
+        url: filled.url,
+        root: sentForm.root,
+        proto: sentForm.proto,
+        reqType: fq(rpc.req),
+        resType: fq(rpc.res),
+        textBody: filled.form.body,
+        headers: headersOf(filled.form),
+        timeoutMs: Number(sentForm.timeoutMs) || 15000,
+        transport: sentForm.transport,
+        target: buildTarget(filled.form.targetHost, filled.form.targetPort),
+        plaintext: sentForm.plaintext,
+        grpcPath: `/${pkg}.${rpc.service}/${rpc.method}`,
+        encoding: direct ? undefined : sentForm.webEncoding,
+        serverStream: direct && !!rpc.serverStream,
+        ...tlsOf(sentForm),
+      };
+      try {
+        const r = await fetch('/api/grpc/call', {
+          method: 'POST',
+          signal: ctl.signal,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(req),
+        });
+        res = (await readJson(r)) as CallResult;
+      } catch (e) {
+        res = { ok: false, stage: 'network', error: String(e) };
+      }
     }
     if (cancelled(tid, ctl)) return;
     setResultFor(tid, res);
-    extractAfter(sentForm, res, sentEnv, false);
-    pushHistory({
-      at: new Date().toISOString(),
-      rpc: sentForm.rpc,
-      // as written, {{templates}} included: history never holds a filled-in secret
-      url:
-        sentForm.transport === 'direct'
-          ? `grpc://${buildTarget(sentForm.targetHost, sentForm.targetPort)}`
-          : url,
-      body: sentForm.body,
-      proto: sentForm.proto,
-      root: sentForm.root,
-      ok: res.ok && res.grpcStatus === '0',
-      grpcStatus: res.ok ? res.grpcStatus : `ERR:${res.stage}`,
-      httpStatus: res.httpStatus,
-      durationMs: res.durationMs,
-      response: snapResponse(res, filled.secrets),
-    });
+    reportAi(tid, res, filled.secrets);
+    // JSON comes back from Connect and from a gateway asked for JSON; protobuf text otherwise
+    extractAfter(sentForm, res, sentEnv, (direct && sentForm.rpcProtocol === 'connect') || (!direct && sentForm.webEncoding === 'json'));
+    pushHistory(historyEntry(sentForm, sentForm.rpc, url, res, filled.secrets));
     setBusyMap((m) => ({ ...m, [tid]: false }));
   };
 
   // ── reflection: list services/methods off the live server (direct mode) ──────
+  const reflAbort = useRef<AbortController | null>(null);
+  /** The secret values the last listing was sent with, masked out of its shown failure. */
+  const [reflSecrets, setReflSecrets] = useState<string[]>([]);
   const runReflect = async (override?: { target: string; plaintext: boolean; pick?: [string, string, string]; tabId?: number }) => {
     const reflTab = override?.tabId ?? active.id;
+    const f = form;
     setReflBusy(true);
     setReflErr(null);
+    const ctl = new AbortController();
+    reflAbort.current = ctl;
     let target: string;
+    let headers: Record<string, string> = {};
     try {
-      target = override ? override.target : (await directTarget()).target;
+      if (override) target = override.target;
+      else {
+        const d = await directTarget();
+        ({ target, headers } = d);
+        setReflSecrets(d.secrets);
+      }
     } catch (e: any) {
       setReflErr({ ok: false, text: `variables: ${e?.message ?? e}` });
       setReflBusy(false);
@@ -1003,10 +1210,16 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
     try {
       const r = await fetch('/api/grpc/reflect', {
         method: 'POST',
+        signal: ctl.signal,
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           target,
-          plaintext: override ? override.plaintext : form.plaintext,
+          plaintext: override ? override.plaintext : f.plaintext,
+          // the request's metadata goes along: reflection is often behind the same auth
+          headers,
+          // a listing asks for many descriptors: never less time than a call gets
+          timeoutMs: Math.max(20000, Number(f.timeoutMs) || 0),
+          ...(override ? {} : tlsOf({ ...f, transport: 'direct' })),
         }),
       }).then(readJson);
       if (!r.ok) {
@@ -1015,7 +1228,13 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
         setReflFor(reflTab, null);
       } else {
         setReflFor(reflTab, { services: r.services, target, at: new Date().toISOString() });
-        const [pSvc, pMethod, pBody] = override?.pick ?? [];
+        const pending = pendingPick.current[reflTab];
+        delete pendingPick.current[reflTab];
+        const [pSvcRaw, pMethod, pBody] = override?.pick ?? pending ?? [];
+        // "Service/Method" names the same method as "package.Service/Method"
+        const pSvc = r.services.some((s: ReflSvc) => s.service === pSvcRaw)
+          ? pSvcRaw
+          : r.services.find((s: ReflSvc) => pSvcRaw && s.service.endsWith(`.${pSvcRaw}`))?.service ?? pSvcRaw;
         const picked = r.services.find((s: ReflSvc) => s.service === pSvc && s.methods.some((m) => m.name === pMethod));
         const first = picked ?? r.services.find((s: ReflSvc) => s.methods.length);
         if (first) {
@@ -1023,16 +1242,20 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
           setReflMethodSel(picked ? pMethod! : '');
           if (picked) {
             skipBodySwap.current = true;
-            const tid = override?.tabId ?? active.id;
+            const tid = reflTab;
             setReqTabs((ts) =>
               ts.map((t) => (t.id === tid ? { ...t, form: { ...t.form, rpc: `${pSvc}/${pMethod}`, body: pBody ?? '' } } : t)),
             );
           }
         }
+        // the assistant hears at once when the method it named is not on the server
+        const tag = reqTabs.find((t) => t.id === reflTab)?.ai;
+        if (tag && pSvcRaw && !picked) aiProblem(tag, `${pSvcRaw}/${pMethod} is not among the server's methods`);
       }
     } catch (e: any) {
-      setReflErr({ ok: false, text: String(e?.message ?? e) });
+      setReflErr({ ok: false, text: ctl.signal.aborted ? 'Cancelled: the listing was not waited for.' : String(e?.message ?? e) });
     }
+    if (reflAbort.current === ctl) reflAbort.current = null;
     setReflBusy(false);
   };
 
@@ -1055,80 +1278,52 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
     const tid = active.id;
     const sentForm = form;
     const sentEnv = envs.active;
-    setBusyMap((mm) => ({ ...mm, [tid]: true }));
-    setTab('response');
+    const tag = active.ai;
+    const service = reflSvcSel;
+    const method = reflMethodSel;
+    const ctl = begin(tid);
     let filled: Awaited<ReturnType<typeof fillVars>>;
     try {
-      filled = await fillVars(sentForm, url);
+      filled = await fillVars(sentForm, url, ctl.signal);
     } catch (e: any) {
-      setResultFor(tid, { ok: false, stage: 'encode', error: `variables: ${e?.message ?? e}` });
-      setBusyMap((mm) => ({ ...mm, [tid]: false }));
-      return;
+      return variablesFailed(tid, ctl, tag, e);
     }
+    if (cancelled(tid, ctl, false)) return;
     setSecretsMap((mm) => ({ ...mm, [tid]: filled.secrets }));
-    const record = (res: CallResult) =>
-      pushHistory({
-        at: new Date().toISOString(),
-        rpc: `${reflSvcSel}/${reflMethodSel}`,
-        // as written, {{templates}} included: history never holds a filled-in secret
-        url: `grpc://${buildTarget(sentForm.targetHost, sentForm.targetPort)}`,
-        body: sentForm.body,
-        proto: sentForm.proto,
-        root: sentForm.root,
-        ok: res.ok && res.grpcStatus === '0',
-        grpcStatus: res.ok ? res.grpcStatus : `ERR:${res.stage}`,
-        httpStatus: res.httpStatus,
-        durationMs: res.durationMs,
-        response: snapResponse(res, filled.secrets),
-      });
     let res: CallResult;
-    const ctl = new AbortController();
-    aborts.current[tid] = ctl;
     if (sentForm.rpcProtocol === 'connect') {
       try {
-        const scheme = sentForm.plaintext ? 'http' : 'https';
-        res = await callConnect({
-          base: `${scheme}://${buildTarget(filled.form.targetHost, filled.form.targetPort)}`,
-          service: reflSvcSel,
-          method: reflMethodSel,
-          body: filled.form.body,
-          headers: headersOf(filled.form),
-          timeoutMs: Number(timeout) || 15000,
-          signal: ctl.signal,
-        });
+        res = await connectCall(filled.form, service, method, ctl.signal);
       } catch (e) {
         res = { ok: false, stage: 'network', error: String(e) };
       }
-      if (cancelled(tid, ctl)) return;
-      setResultFor(tid, res);
-      extractAfter(sentForm, res, sentEnv, true);
-      record(res);
-      setBusyMap((mm) => ({ ...mm, [tid]: false }));
-      return;
-    }
-    try {
-      const r = await fetch('/api/grpc/reflect/call', {
-        method: 'POST',
-        signal: ctl.signal,
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          target: buildTarget(filled.form.targetHost, filled.form.targetPort),
-          plaintext: sentForm.plaintext,
-          service: reflSvcSel,
-          method: reflMethodSel,
-          requestJson: filled.form.body,
-          headers: headersOf(filled.form),
-          timeoutMs: Number(timeout) || 15000,
-        }),
-      });
-      res = (await readJson(r)) as CallResult;
-    } catch (e) {
-      res = { ok: false, stage: 'network', error: String(e) };
+    } else {
+      try {
+        const r = await fetch('/api/grpc/reflect/call', {
+          method: 'POST',
+          signal: ctl.signal,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            target: buildTarget(filled.form.targetHost, filled.form.targetPort),
+            plaintext: sentForm.plaintext,
+            service,
+            method,
+            requestJson: filled.form.body,
+            headers: headersOf(filled.form),
+            timeoutMs: Number(sentForm.timeoutMs) || 15000,
+            ...tlsOf(sentForm),
+          }),
+        });
+        res = (await readJson(r)) as CallResult;
+      } catch (e) {
+        res = { ok: false, stage: 'network', error: String(e) };
+      }
     }
     if (cancelled(tid, ctl)) return;
     setResultFor(tid, res);
+    reportAi(tid, res, filled.secrets);
     extractAfter(sentForm, res, sentEnv, true);
-    record(res);
+    pushHistory(historyEntry(sentForm, `${service}/${method}`, url, res, filled.secrets));
     setBusyMap((mm) => ({ ...mm, [tid]: false }));
   };
 
@@ -1144,16 +1339,45 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
   const reflMethod = reflecting
     ? reflSvc?.methods.find((m) => m.name === reflMethodSel) ?? null
     : null;
-  const unsupported = !reflMethod
+  // what the picked method streams, from the server's list or the .proto
+  const clientStreams = reflecting ? !!reflMethod?.requestStream : !!current?.clientStream;
+  const serverStreams = reflecting ? !!reflMethod?.responseStream : !!current?.serverStream;
+  const direct = form.transport === 'direct';
+  const unsupported = !(reflecting ? reflMethod : current)
     ? ''
-    : reflMethod.requestStream
+    : clientStreams
       ? 'client / bidi streaming — not supported'
-      : reflMethod.responseStream && form.rpcProtocol === 'connect'
+      : serverStreams && direct && form.rpcProtocol === 'connect'
         ? 'server streaming needs gRPC, not Connect'
         : '';
-  const canInvoke = reflecting ? !!reflMethod && !unsupported : !!current;
+  // what the form itself lacks before anything can be sent, in the words the action bar shows
+  const formProblem =
+    timeoutProblem(form.timeoutMs) ||
+    (direct
+      ? !form.targetHost.trim()
+        ? 'Enter a host first.'
+        : portProblem(form.targetHost, form.targetPort)
+      : !form.urlOverride.trim() && !form.base.trim()
+        ? 'Enter a gateway base URL first.'
+        : url && !/^https?:\/\/[^/\s]/i.test(url) && !/\{\{/.test(url)
+          ? 'The gateway URL must start with http:// or https://.'
+          : '');
+  const canInvoke = (reflecting ? !!reflMethod : !!current) && !unsupported && !formProblem;
+  const guard = useFlagGuard('gRPC', tabScope(active));
+  // the assistant's marks belong to the tab they were made in
+  useFlagTabs(
+    'gRPC',
+    reqTabs.map((t) => ({ scope: tabScope(t), title: tabLabel(t) })),
+    tabScope(active),
+    (scope) => {
+      const t = reqTabs.find((x) => tabScope(x) === scope);
+      if (t) setActiveId(t.id);
+    },
+  );
   const invoke = () => {
     if (busy || !canInvoke) return;
+    // fields the assistant asked the user to fill, still empty: say so once before calling
+    if (!guard.allow()) return;
     return reflecting ? sendReflect() : send();
   };
 
@@ -1164,6 +1388,121 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
   const methodMatches = (reflSvc?.methods ?? []).filter(
     (m) => m.name === reflMethodSel ||
       m.name.toLowerCase().includes(reflMethodFilter.trim().toLowerCase()),
+  );
+
+  // the result of a call the AI assistant prepared, for it to read: secret values masked,
+  // credential headers blanked
+  const reportAi = (tid: number, res: CallResult, filled: string[]) => {
+    const tab = reqTabs.find((t) => t.id === tid);
+    if (!tab?.ai) return;
+    const tag = tab.ai;
+    // the assistant reads the first call only: the tab is the user's from here
+    setReqTabs((ts) => ts.map((t) => (t.id === tid ? { ...t, ai: undefined } : t)));
+    const hidden = aiSecrets({ env: activeEnv(envs), vars: tab.form.vars.vars, auth: tab.form.auth, filled });
+    if (!res.ok) {
+      reportAiResult(tag, { sent: true, ok: false, stage: res.stage, httpStatus: res.httpStatus, error: maskSecrets(res.error, hidden) });
+      return;
+    }
+    const body = aiBody(res.decoded, hidden);
+    reportAiResult(tag, {
+      sent: true,
+      ok: true,
+      grpcStatus: res.grpcStatus,
+      grpcMessage: maskSecrets(res.grpcMessage, hidden),
+      httpStatus: res.httpStatus,
+      headers: aiHeaders(res.headers, hidden),
+      trailers: aiHeaders(res.trailers, hidden),
+      body: body.text,
+      bodyCut: body.cut,
+      durationMs: res.durationMs,
+    });
+  };
+
+  /** The service, method and body a tab picks once the user loads the server's methods: a prepared
+   *  reflection call, or one put back from History or a saved call. */
+  const pendingPick = useRef<Record<number, [string, string, string]>>({});
+  /** Tells the assistant why the call it prepared cannot go as it was: its tab stays as it is. */
+  const aiProblem = (tag: AiTag, error: string) => reportAiResult(tag, { sent: false, error }, true);
+  // a problem with what the assistant prepared is told once, however often the effect that
+  // finds it runs again (switching back to its tab reads the file again)
+  const aiTold = useRef(new Set<string>());
+  const aiProblemOnce = (tag: AiTag, error: string) => {
+    const key = `${tag.id}\n${error}`;
+    if (aiTold.current.has(key)) return;
+    aiTold.current.add(key);
+    aiProblem(tag, error);
+  };
+  const aiNextId = useRef(0);
+
+  // a call the AI assistant prepared: always a new tab, marked, for the user to check and send
+  useAiPrepare(
+    'grpc',
+    (
+      tag,
+      d: {
+        source: 'reflection' | 'proto';
+        transport: 'direct' | 'gateway';
+        host?: string;
+        port?: string;
+        plaintext?: boolean | null;
+        skipVerify?: boolean | null;
+        authority?: string | null;
+        base?: string;
+        prefix?: string;
+        root?: string;
+        proto?: string;
+        method: string;
+        headers: Record<string, string>;
+        body: string;
+        protocol?: 'grpc' | 'connect' | null;
+        encoding?: 'proto' | 'json' | null;
+        timeoutMs?: number | null;
+        vars?: PreparedVars | null;
+      },
+    ) => {
+      const reflection = d.source === 'reflection';
+      const prepared = preparedVars(d.vars, envs);
+      // Conduit's own note for a secret left empty, unless the assistant named that field itself
+      const named = new Set((tag.needs ?? []).map((n) => n.field.trim().toLowerCase()));
+      tag = { ...tag, needs: [...(tag.needs ?? []), ...prepared.needs.filter((n) => !named.has(n.field.trim().toLowerCase()))] };
+      const fields: FormState = {
+        ...DEFAULTS,
+        transport: reflection ? 'direct' : d.transport,
+        methodSource: reflection ? 'reflection' : 'proto',
+        targetHost: d.host ?? '',
+        targetPort: d.port ?? '',
+        // the panel's own default: a local server or a port-forward speaks plaintext
+        plaintext: d.plaintext ?? true,
+        skipVerify: !!d.skipVerify,
+        authority: d.authority ?? '',
+        ...(d.timeoutMs ? { timeoutMs: String(d.timeoutMs) } : {}),
+        base: d.base ?? '',
+        prefix: d.prefix ?? '',
+        root: d.root ?? form.root,
+        proto: d.proto ?? '',
+        rpc: d.method,
+        extraHeaders: Object.entries(d.headers ?? {})
+          .map(([k, v]) => `${k}: ${v}`)
+          .join('\n'),
+        body: d.body ?? '',
+        rpcProtocol: d.protocol ?? 'grpc',
+        webEncoding: d.encoding ?? 'proto',
+        vars: prepared.vars,
+      };
+      // ids come from a counter, not from the last render: two prepares in one moment get two tabs
+      aiNextId.current = Math.max(aiNextId.current, ...reqTabs.map((t) => t.id)) + 1;
+      const tabId = aiNextId.current;
+      setReqTabs((ts) => [...ts, { id: tabId, form: fields, ai: tag }]);
+      setActiveId(tabId);
+      setTab('response');
+      if (tag.needs?.length) addFlags('gRPC', tag.needs, tag.id);
+      if (reflection) {
+        // Nothing is contacted until the user loads the methods; then the prepared method and
+        // body are picked from what the server lists.
+        const [svc, method] = splitRpc(d.method);
+        pendingPick.current[tabId] = [svc, method, fields.body];
+      }
+    },
   );
 
   const loadExample = (ex: typeof EXAMPLES.grpc) => {
@@ -1193,6 +1532,25 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
   useExample<typeof EXAMPLES.grpc>('grpc', loadExample);
 
   const statusOk = result?.ok && result.grpcStatus === '0';
+  // a direct gRPC call as a grpcurl command (Connect is a plain JSON POST: not grpcurl's)
+  const grpcurlMethod = !direct || form.rpcProtocol === 'connect' ? '' : reflecting ? (reflMethod ? `${reflSvcSel}/${reflMethodSel}` : '') : current && info ? `${info.pkg ? `${info.pkg}.` : ''}${current.service}/${current.method}` : '';
+  const grpcurl = grpcurlMethod
+    ? (reveal: boolean) =>
+        grpcurlOf({
+          target: buildTarget(form.targetHost, form.targetPort),
+          plaintext: form.plaintext,
+          skipVerify: form.skipVerify,
+          authority: form.authority,
+          method: grpcurlMethod,
+          headers: headersOf(form),
+          body: form.body,
+          proto: reflecting ? undefined : { root: form.root, file: form.proto },
+          timeoutMs: form.timeoutMs,
+          reveal,
+        })
+    : null;
+  // the secret variables a prepared call would send, named on its banner
+  const aiSent = active.ai ? secretRefs(JSON.stringify({ ...form, vars: undefined }), activeEnv(envs), form.vars.vars, form.vars.computed) : [];
 
   return (
     <div className="grpc-wrap">
@@ -1206,18 +1564,68 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
         onSelect={setActiveId}
         onClose={closeTab}
         onAdd={addTab}
-        addTitle="New tab with the same connection"
+        addTitle="New tab with the same connection, auth and metadata"
       />
 
       <div className="layout">
-        <div className="left">
+        <div className="left" data-ai-scope={tabScope(active)}>
           <PanelHead
             title="gRPC"
             badge={reflecting ? 'reflection' : 'proto files'}
             tagline="Call a method on a gRPC server directly, or through a gRPC-Web gateway."
           />
+          {active.ai && (
+            <AiNote tag={active.ai}>
+              {reflecting ? 'Load the server\'s methods, check the call' : 'Check it'}, then Send; the assistant reads the response.
+              {aiSent.length > 0 && (
+                <>
+                  {' '}
+                  It sends your secret {aiSent.length === 1 ? 'variable' : 'variables'} {aiSent.join(', ')}: check the host
+                  first.
+                </>
+              )}
+            </AiNote>
+          )}
 
-          <Section title="Connection" flush>
+          <div className="saved-bar">
+            <select value={pickedSaved} aria-label="Saved requests" onChange={(e) => openSaved(e.target.value)}>
+              <option value="">{saved.length ? 'Open a saved request…' : 'No saved requests yet'}</option>
+              {saved.map((x) => (
+                <option key={x.name} value={x.name}>
+                  {x.name}
+                </option>
+              ))}
+            </select>
+            <SaveAs
+              suggested={pickedSaved}
+              canSave={() => (form.rpc.trim() ? null : 'Pick a method first')}
+              onSave={(name) => {
+                // saved whole, auth included: saving is how a credential is kept past a reload
+                persistSaved([...saved.filter((x) => x.name !== name), { name, form }]);
+                setSavedOf((m) => ({ ...m, [active.id]: name }));
+                return `Saved "${name}"`;
+              }}
+              onMessage={flash}
+            />
+            <button
+              className="btn-secondary btn-danger"
+              title={pickedSaved ? `Delete saved "${pickedSaved}"` : 'Open a saved request first'}
+              disabled={!pickedSaved}
+              onClick={() => {
+                persistSaved(saved.filter((x) => x.name !== pickedSaved));
+                setSavedOf((m) => {
+                  const c = { ...m };
+                  delete c[active.id];
+                  return c;
+                });
+              }}
+            >
+              Delete
+            </button>
+          </div>
+          {toast && <div className="toast">{toast}</div>}
+
+          <Section title="Connection">
             <div className="seg" role="group" aria-label="Send via">
               {(
                 [
@@ -1231,9 +1639,8 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                   className={form.transport === t ? 'on' : ''}
                   aria-pressed={form.transport === t}
                   title={title}
-                  onClick={() =>
-                    setActiveForm((f) => ({ ...f, transport: t, methodSource: t === 'gateway' ? 'proto' : 'reflection' }))
-                  }
+                  // a gateway always uses .proto files; going back to direct keeps the source chosen there
+                  onClick={() => set('transport', t)}
                 >
                   {label}
                 </button>
@@ -1279,40 +1686,74 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                     />
                   </div>
                   <div className="conn-sm">
-                    <label>Port</label>
-                    <input value={form.targetPort} aria-label="Port" placeholder="50051" onChange={(e) => set('targetPort', e.target.value)} />
+                    <label htmlFor="grpc-port">Port</label>
+                    <input
+                      id="grpc-port"
+                      value={form.targetPort}
+                      aria-label="Port"
+                      placeholder="50051"
+                      inputMode="numeric"
+                      aria-invalid={!!portProblem(form.targetHost, form.targetPort)}
+                      onChange={(e) => set('targetPort', e.target.value)}
+                    />
                   </div>
                   <label className="check" title="Plaintext means no TLS. Untick it for public TLS endpoints.">
                     <input type="checkbox" checked={form.plaintext} onChange={(e) => set('plaintext', e.target.checked)} />
                     Plaintext
                   </label>
                 </div>
-                <div className="hint">
-                  A local service or a kubectl port-forward. Plaintext means no TLS; untick it for public TLS endpoints.
-                </div>
-                {reflecting && (
-                  <div className="inline mt-3">
-                    <span className="block-label m-0">Protocol</span>
-                    <div className="seg seg-sm" role="group" aria-label="Protocol">
-                      {(['grpc', 'connect'] as const).map((p) => (
-                        <button
-                          type="button"
-                          key={p}
-                          className={form.rpcProtocol === p ? 'on' : ''}
-                          aria-pressed={form.rpcProtocol === p}
-                          title={p === 'grpc' ? 'Native gRPC over HTTP/2' : 'Connect: a JSON POST to /<service>/<method>'}
-                          onClick={() => set('rpcProtocol', p)}
-                        >
-                          {p === 'grpc' ? 'gRPC' : 'Connect'}
-                        </button>
-                      ))}
-                    </div>
-                    <span className="hint m-0">How reflected methods are called.</span>
+                {portProblem(form.targetHost, form.targetPort) ? (
+                  <div className="hint text-bad">{portProblem(form.targetHost, form.targetPort)}.</div>
+                ) : (
+                  <div className="hint">
+                    A local service or a kubectl port-forward. Plaintext means no TLS; untick it for public TLS endpoints.
                   </div>
                 )}
+                <div className="conn-row">
+                  <div className="grow">
+                    <label htmlFor="grpc-authority">Authority</label>
+                    <LongField
+                      id="grpc-authority"
+                      value={form.authority}
+                      aria-label="Authority"
+                      spellCheck={false}
+                      placeholder="same as host (optional)"
+                      onChange={(v) => set('authority', v)}
+                    />
+                  </div>
+                  {!form.plaintext && (
+                    <label className="check" title="Accept any certificate: a self-signed or internal dev server. The connection is still encrypted.">
+                      <input type="checkbox" checked={form.skipVerify} onChange={(e) => set('skipVerify', e.target.checked)} />
+                      Skip certificate check
+                    </label>
+                  )}
+                </div>
+                <div className="hint">
+                  Authority: the host name to ask for (<code>:authority</code>, the certificate&apos;s name) when it is not the one
+                  dialled, as through a port-forward.
+                </div>
+                <div className="inline mt-3">
+                  <span className="block-label m-0">Protocol</span>
+                  <div className="seg seg-sm" role="group" aria-label="Protocol">
+                    {(['grpc', 'connect'] as const).map((p) => (
+                      <button
+                        type="button"
+                        key={p}
+                        className={form.rpcProtocol === p ? 'on' : ''}
+                        aria-pressed={form.rpcProtocol === p}
+                        title={p === 'grpc' ? 'Native gRPC over HTTP/2' : 'Connect: a JSON POST to /<service>/<method>'}
+                        onClick={() => set('rpcProtocol', p)}
+                      >
+                        {p === 'grpc' ? 'gRPC' : 'Connect'}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="hint m-0">How the method is called.</span>
+                </div>
                 <HealthCheck
                   target={buildTarget(form.targetHost, form.targetPort)}
                   plaintext={form.plaintext}
+                  tls={tlsOf(form)}
                   prepare={directTarget}
                 />
               </>
@@ -1403,9 +1844,35 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                   </button>
                 </div>
                 <div className="hint">The gateway path inserted before /package.Service/Method.</div>
+
+                <div className="inline mt-3">
+                  <span className="block-label m-0">Encoding</span>
+                  <div className="seg seg-sm" role="group" aria-label="Encoding">
+                    {(['proto', 'json'] as const).map((e) => (
+                      <button
+                        type="button"
+                        key={e}
+                        className={form.webEncoding === e ? 'on' : ''}
+                        aria-pressed={form.webEncoding === e}
+                        title={
+                          e === 'proto'
+                            ? 'Binary protobuf messages (application/grpc-web+proto)'
+                            : 'Proto3 JSON messages (application/grpc-web+json), as JSON gRPC-Web clients send'
+                        }
+                        onClick={() => set('webEncoding', e)}
+                      >
+                        {e === 'proto' ? 'Proto' : 'JSON'}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="hint m-0">
+                    {form.webEncoding === 'json'
+                      ? 'Write the body as JSON or proto text; it is sent as JSON.'
+                      : 'How each message is written on the wire.'}
+                  </span>
+                </div>
               </>
             )}
-            {toast && <div className="toast">{toast}</div>}
           </Section>
 
           <Section
@@ -1419,7 +1886,16 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
               ) : (
                 <button
                   className="btn-ghost btn-sm"
-                  onClick={() => set('methodSource', 'reflection')}
+                  onClick={() => {
+                    set('methodSource', 'reflection');
+                    // the listed method Send calls follows the form's own
+                    const [svc, method] = splitRpc(form.rpc);
+                    const listed = reflSvcs?.find((x) => x.service === svc);
+                    if (listed) {
+                      setReflSvcSel(svc);
+                      setReflMethodSel(listed.methods.some((m) => m.name === method) ? method : '');
+                    }
+                  }}
                   title="Ask the server for its services instead"
                 >
                   Use server reflection
@@ -1430,17 +1906,26 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
             {reflecting && !(reflSvcs && reflSvcs.length > 0) && (
               <>
                 <div className="row">
-                  <button className="btn-secondary" disabled={reflBusy} onClick={() => runReflect()}>
-                    {reflBusy ? 'Reflecting…' : 'Reflect services'}
-                  </button>
-                  <span className="hint grow">Lists the server's services and methods. Needs gRPC reflection enabled.</span>
+                  {reflBusy ? (
+                    <button className="btn-secondary" title="Stop waiting for the server's list" onClick={() => reflAbort.current?.abort()}>
+                      Cancel
+                    </button>
+                  ) : (
+                    <button className="btn-secondary" disabled={!form.targetHost.trim() || !!portProblem(form.targetHost, form.targetPort)} onClick={() => runReflect()}>
+                      Reflect services
+                    </button>
+                  )}
+                  <span className="hint grow">
+                    {reflBusy ? 'Reflecting…' : "Lists the server's services and methods. Needs gRPC reflection enabled."}
+                  </span>
                 </div>
-                <OutcomeView o={reflErr} secrets={[]} />
+                <OutcomeView o={reflErr} secrets={reflSecrets} />
                 {reflSvcs && reflSvcs.length === 0 && (
                   <div className="hint">The server exposes no services through reflection. Use .proto files instead.</div>
                 )}
               </>
             )}
+            {reflecting && reflSvcs && reflSvcs.length > 0 && reflErr && <OutcomeView o={reflErr} secrets={reflSecrets} />}
             {reflecting && reflSvcs && reflSvcs.length > 0 && (
               <div className="refl-box">
                 <div className="refl-head">
@@ -1453,9 +1938,15 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                     )}
                   </span>
                   <span className="spacer" />
-                  <button className="btn-ghost btn-sm" disabled={reflBusy} onClick={() => runReflect()}>
-                    {reflBusy ? 'Refreshing…' : 'Refresh'}
-                  </button>
+                  {reflBusy ? (
+                    <button className="btn-ghost btn-sm" title="Stop waiting for the server's list" onClick={() => reflAbort.current?.abort()}>
+                      Cancel refresh
+                    </button>
+                  ) : (
+                    <button className="btn-ghost btn-sm" onClick={() => runReflect()}>
+                      Refresh
+                    </button>
+                  )}
                   <button className="btn-ghost btn-sm" onClick={clearReflect}>
                     Clear
                   </button>
@@ -1483,10 +1974,14 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                     {svcMatches.map((s) => (
                       <option key={s.service} value={s.service}>
                         {s.service}
+                        {s.error ? ' (error)' : ''}
                       </option>
                     ))}
                   </select>
                 </div>
+                {reflSvc?.error && (
+                  <div className="error break">Its methods could not be read: {reflSvc.error}</div>
+                )}
                 <label>
                   Method <span className="count">({methodMatches.length}/{reflSvc?.methods.length ?? 0})</span>
                 </label>
@@ -1523,8 +2018,14 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
             {!reflecting && (
               <>
                 <label className="field-first">Proto folder</label>
-                <LongField aria-label="Proto folder" value={form.root} spellCheck={false} onChange={(v) => set('root', v)} />
-                <div className="hint">Folder scanned for .proto files.</div>
+                <LongField
+                  aria-label="Proto folder"
+                  value={form.root}
+                  spellCheck={false}
+                  placeholder="~/code/my-protos"
+                  onChange={(v) => set('root', v)}
+                />
+                <div className="hint">Folder scanned for .proto files. A full path, or one starting with ~.</div>
                 {rootError && <div className="error break">{rootError}</div>}
 
                 <label>
@@ -1533,12 +2034,20 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                 <div className="filter-select">
                   <input placeholder="Filter" aria-label="Filter proto files" value={filter} onChange={(e) => setFilter(e.target.value)} />
                   <select value={form.proto} aria-label="Proto file" onChange={(e) => set('proto', e.target.value)}>
+                    {/* a file named (by the assistant, a saved call) that the folder does not have stays shown */}
+                    {form.proto && !filteredProtos.includes(form.proto) && (
+                      <option value={form.proto}>
+                        {form.proto}
+                        {protos.length && !protos.includes(form.proto) ? ' (not in this folder)' : ''}
+                      </option>
+                    )}
                     {filteredProtos.map((p) => (
                       <option key={p}>{p}</option>
                     ))}
                   </select>
                 </div>
                 {inspectErr && <div className="error break">Could not read {form.proto}: {inspectErr}</div>}
+                {info?.warning && <div className="hint text-warn break">{info.warning}</div>}
 
                 <label>Service / method</label>
                 <div className="filter-select">
@@ -1556,20 +2065,38 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                       set('urlOverride', '');
                     }}
                   >
+                    {/* the method Send calls is always the one shown: kept when the filter hides it, named when the file lacks it */}
+                    {form.rpc && !current && (
+                      <option value={form.rpc}>
+                        {form.rpc}
+                        {info ? ' (not in this file)' : ''}
+                      </option>
+                    )}
                     {info?.services.flatMap((s) =>
                       s.rpcs
-                        .filter((r) =>
-                          methodFilter
-                            ? `${s.service}/${r.method}`.toLowerCase().includes(methodFilter.toLowerCase())
-                            : true,
-                        )
+                        .filter((r) => {
+                          const v = `${s.service}/${r.method}`;
+                          return v === form.rpc || !methodFilter || v.toLowerCase().includes(methodFilter.toLowerCase());
+                        })
                         .map((r) => {
                           const v = `${s.service}/${r.method}`;
-                          return <option key={v}>{v}</option>;
+                          return (
+                            <option key={v} value={v}>
+                              {v}
+                              {r.clientStream ? ' (client stream)' : r.serverStream ? ' (stream)' : ''}
+                            </option>
+                          );
                         }),
                     )}
                   </select>
                 </div>
+                {current && (
+                  <div className="hint break">
+                    {current.req} → {current.serverStream ? 'stream of ' : ''}
+                    {current.res}
+                    {current.serverStream ? '. Every message is read until the stream ends or the timeout.' : ''}
+                  </div>
+                )}
               </>
             )}
             {form.transport === 'gateway' && (
@@ -1582,6 +2109,7 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
           </Section>
 
           <RequestVarsBox
+            panel="gRPC"
             key={active.id}
             value={form.vars}
             onChange={(v) => set('vars', v)}
@@ -1589,9 +2117,17 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
             onMessage={flash}
           />
 
-          <AuthBox value={form.auth} onChange={(a) => set('auth', a)} />
+          <AuthBox
+            value={form.auth}
+            onChange={(a) => set('auth', a)}
+            note={
+              hasAuth(form.auth) && !saved.some((x) => x.name === pickedSaved)
+                ? 'Auth is not kept in the draft after a reload; save the request to keep it.'
+                : undefined
+            }
+          />
 
-          <Section title="Metadata" hint={<>Extra headers, one <code>name: value</code> per line.</>}>
+          <Section title="Metadata" hint={<>Extra headers, one <code>name: value</code> per line. Auth adds its own authorization.</>}>
             <textarea
               rows={3}
               value={form.extraHeaders}
@@ -1600,9 +2136,18 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
               aria-label="Metadata"
               onChange={(e) => set('extraHeaders', e.target.value)}
             />
+            {authLineOverridden(form) && (
+              <div className="hint text-warn">The Auth box&apos;s authorization is sent; the authorization line here is not.</div>
+            )}
             <div className="chips">
               {Object.entries(QUICK_HEADERS).map(([k, v]) => (
-                <button type="button" key={k} className="chip chip-mono" title={`Add the ${k} header`} onClick={() => addQuickHeader(v)}>
+                <button
+                  type="button"
+                  key={k}
+                  className="chip chip-mono"
+                  title={k === 'authorization' ? 'Add an authorization line. The Auth box above sets the same header, and wins when both are set.' : `Add the ${k} header`}
+                  onClick={() => addQuickHeader(v)}
+                >
                   + {k}
                 </button>
               ))}
@@ -1614,7 +2159,7 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
             hint={
               reflecting
                 ? 'JSON. Conduit encodes it using the descriptor the server sent.'
-                : 'Protobuf text format, not JSON, e.g. name: "value" and limit: 10.'
+                : 'Proto3 JSON ({"name": "value"}) or protobuf text (name: "value"). Fill a template writes protobuf text.'
             }
             actions={
               !reflecting && (
@@ -1632,6 +2177,7 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                     <div key={f.name} className="break">
                       <b>{f.name}</b>: {f.repeated ? 'repeated ' : ''}
                       {f.type}
+                      {f.oneof && <span className="fcomment"> · oneof {f.oneof} (set one)</span>}
                       {evs && <span className="fcomment"> {'{ ' + evs.join(' | ') + ' }'}</span>}
                       {f.comment && <span className="fcomment"> · {f.comment}</span>}
                     </div>
@@ -1651,7 +2197,22 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
               }}
             />
             <div className="chips">
-              {form.transport === 'gateway' && current && (
+              {grpcurl && (
+                <>
+                  <CopyButton
+                    text={() => grpcurl(false)}
+                    label="Copy as grpcurl"
+                    title="This call as a grpcurl command, with credential metadata and body fields masked. {{variables}} are left as written."
+                  />
+                  <CopyButton
+                    text={() => grpcurl(true)}
+                    label="Copy with secrets"
+                    title="The same grpcurl command exactly as it would be sent, credentials included"
+                  />
+                </>
+              )}
+              {/* protoc encodes protobuf text only: a JSON body has no script */}
+              {form.transport === 'gateway' && current && form.webEncoding === 'proto' && !form.body.trim().startsWith('{') && (
                 <>
                   <CopyButton
                     text={() => curlScript()}
@@ -1665,7 +2226,6 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                   />
                 </>
               )}
-              <CopyButton text={shareLink} label="Copy share link" title="A link that opens this request, without auth" />
             </div>
           </Section>
 
@@ -1679,9 +2239,14 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                 Send
               </button>
             )}
-            {unsupported ? (
+            {/* the fields to fill are listed once, at the top; here only once Send has been pressed */}
+            {guard.armed && guard.pending.length ? (
+              <span className="hint text-bad" role="status">
+                Still to fill: {guard.pending.map((f) => f.field).join(', ')}. Press Send again to call it anyway.
+              </span>
+            ) : unsupported ? (
               <span className="hint text-warn">{unsupported}</span>
-            ) : !canInvoke ? (
+            ) : !(reflecting ? reflMethod : current) ? (
               <span className="hint">
                 {reflecting
                   ? 'Reflect and pick a method first.'
@@ -1689,6 +2254,8 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                     ? 'The .proto file could not be read (see Method above).'
                     : 'Pick a method first.'}
               </span>
+            ) : formProblem ? (
+              <span className="hint text-bad">{formProblem.replace(/([^.])$/, '$1.')}</span>
             ) : (
               <span className="hint">
                 <kbd>{SEND_KEY}</kbd> in the body also sends
@@ -1697,7 +2264,14 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
             <span className="spacer" />
             <label className="check" title="Request timeout in milliseconds">
               Timeout
-              <input className="w-xs" value={timeout} aria-label="Timeout in milliseconds" inputMode="numeric" onChange={(e) => setTimeoutMs(e.target.value)} />
+              <input
+                className="w-xs"
+                value={form.timeoutMs}
+                aria-label="Timeout in milliseconds"
+                inputMode="numeric"
+                aria-invalid={!!timeoutProblem(form.timeoutMs)}
+                onChange={(e) => set('timeoutMs', e.target.value)}
+              />
               <span className="faint">ms</span>
             </label>
           </div>
@@ -1868,9 +2442,13 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                 <div className="mt-2">
                   <button
                     className="btn-secondary btn-danger btn-sm"
+                    title="Delete every entry in the call history, and the request bodies remembered for each method"
                     onClick={() => {
                       setHistEntries([]);
                       localStorage.removeItem(LS_HISTORY);
+                      // the bodies kept per method are a record of what was sent too
+                      bodies.current = {};
+                      localStorage.removeItem(LS_BODIES);
                     }}
                   >
                     Clear history
@@ -1957,7 +2535,7 @@ function HistItem({
       tabIndex={rowTabIndex(index)}
       onClick={onRestore}
       onKeyDown={rowKeyDown(onRestore)}
-      title="Restore this request into the form"
+      title="Restore this request and its response"
     >
       <div className="hist-head">
         <b className="break">{h.rpc}</b>
@@ -1992,24 +2570,29 @@ function HistItem({
 function HealthCheck({
   target,
   plaintext,
+  tls,
   prepare,
 }: {
   target: string;
   plaintext: boolean;
-  prepare: () => Promise<{ target: string; headers: Record<string, string> }>;
+  /** the TLS choices the call itself goes with */
+  tls: { skipVerify?: boolean; authority?: string };
+  prepare: () => Promise<{ target: string; headers: Record<string, string>; secrets: string[] }>;
 }) {
   const [service, setService] = useState('');
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<Outcome | null>(null);
+  /** the secret values the check went with, masked out of its shown failure */
+  const [secrets, setSecrets] = useState<string[]>([]);
 
   // a result is about the target it was taken against
-  useEffect(() => setResult(null), [target, plaintext]);
+  useEffect(() => setResult(null), [target, plaintext, tls.skipVerify, tls.authority]);
 
   const check = async () => {
     if (busy) return;
     setBusy(true);
     setResult(null);
-    let prepared: { target: string; headers: Record<string, string> };
+    let prepared: { target: string; headers: Record<string, string>; secrets: string[] };
     try {
       prepared = await prepare();
     } catch (e: any) {
@@ -2018,11 +2601,12 @@ function HealthCheck({
       return;
     }
     const { target: filled, headers } = prepared;
+    setSecrets(prepared.secrets);
     try {
       const r = await fetch('/api/grpc/health', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ target: filled, plaintext, service: service.trim(), headers }),
+        body: JSON.stringify({ target: filled, plaintext, service: service.trim(), headers, ...tls }),
       }).then(readJson);
       setResult(
         r.ok
@@ -2064,7 +2648,7 @@ function HealthCheck({
           {busy ? 'Checking…' : 'Check'}
         </button>
       </div>
-      <OutcomeView o={busy ? { ok: false, busy: true, text: 'Checking…' } : result} secrets={[]} />
+      <OutcomeView o={busy ? { ok: false, busy: true, text: 'Checking…' } : result} secrets={secrets} />
       <div className="hint">
         Calls <code>grpc.health.v1.Health/Check</code> to see whether the server is <code>SERVING</code>. Name a service to
         check just that one.

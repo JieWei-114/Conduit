@@ -16,6 +16,7 @@ export function SecretField({
   placeholder,
   ariaLabel,
   onEnter,
+  id,
 }: {
   value: string;
   onChange: (next: string) => void;
@@ -24,6 +25,8 @@ export function SecretField({
   placeholder?: string;
   ariaLabel?: string;
   onEnter?: () => void;
+  /** the field's id, for a `<label htmlFor>` naming it */
+  id?: string;
 }) {
   const [revealed, setRevealed] = useState(false);
   const masked = secret && !revealed && hasLiteral(value);
@@ -47,6 +50,7 @@ export function SecretField({
           rows={4}
           value={value}
           spellCheck={false}
+          id={id}
           placeholder={placeholder}
           aria-label={ariaLabel}
           className={masked ? 'masked' : undefined}
@@ -57,6 +61,7 @@ export function SecretField({
           value={value}
           spellCheck={false}
           autoComplete="off"
+          id={id}
           placeholder={placeholder}
           aria-label={ariaLabel}
           className={masked ? 'masked' : undefined}

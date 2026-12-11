@@ -1,0 +1,20 @@
+{
+  "about": "MongoDB commands ({\"command\": {…}}) that only read. Read by the DB panel (any other command asks a second click before it runs) and by the server (db::read_only_refusal: the assistant may run no other). Lower case. A read that holds $out or $merge anywhere still writes, and both sides refuse or confirm it.",
+  "commands": [
+    "find",
+    "aggregate",
+    "count",
+    "distinct",
+    "listcollections",
+    "listindexes",
+    "listdatabases",
+    "collstats",
+    "dbstats",
+    "ping",
+    "buildinfo",
+    "hello",
+    "ismaster",
+    "explain",
+    "serverstatus"
+  ]
+}

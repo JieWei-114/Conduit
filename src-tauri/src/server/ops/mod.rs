@@ -7,7 +7,7 @@
 //! - `POST /api/ops/render`  — run recipes, then fill a set of templates (a request's URL,
 //!   headers, body…) from the variables and the recipes' outputs.
 
-mod catalog;
+pub(crate) mod catalog;
 mod codec;
 mod crypto;
 mod jwt;
@@ -15,6 +15,8 @@ mod step;
 mod template;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use axum::{
     routing::{get, post},
@@ -102,13 +104,23 @@ pub fn run_recipes(
     vars: &HashMap<String, String>,
     recipes: &[Recipe],
 ) -> (Vars, Vec<RecipeResult>) {
+    run_recipes_until(vars, recipes, &AtomicBool::new(false))
+}
+
+/// [`run_recipes`] that stops before its next step once `stop` is set: a send the user
+/// cancelled while its variables were filled does not go on computing them.
+fn run_recipes_until(
+    vars: &HashMap<String, String>,
+    recipes: &[Recipe],
+    stop: &AtomicBool,
+) -> (Vars, Vec<RecipeResult>) {
     let mut vars: Vars = vars
         .iter()
         .map(|(k, v)| (k.clone(), v.as_bytes().to_vec()))
         .collect();
     let mut results = Vec::with_capacity(recipes.len());
     for recipe in recipes {
-        let result = run_recipe(recipe, &vars);
+        let result = run_recipe(recipe, &vars, stop);
         if let (true, Some(out)) = (!recipe.name.trim().is_empty(), result.1.as_ref()) {
             vars.insert(recipe.name.trim().to_string(), out.clone());
         }
@@ -118,7 +130,7 @@ pub fn run_recipes(
 }
 
 /// One recipe's report, and its output bytes when every step succeeded.
-fn run_recipe(recipe: &Recipe, vars: &Vars) -> (RecipeResult, Option<Vec<u8>>) {
+fn run_recipe(recipe: &Recipe, vars: &Vars, stop: &AtomicBool) -> (RecipeResult, Option<Vec<u8>>) {
     let with_defaults;
     let vars = if recipe.defaults.is_empty() {
         vars
@@ -147,6 +159,10 @@ fn run_recipe(recipe: &Recipe, vars: &Vars) -> (RecipeResult, Option<Vec<u8>>) {
         }
     };
     for (i, s) in recipe.steps.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            report.error = Some("cancelled".into());
+            return (report, None);
+        }
         if s.disabled {
             report.steps.push(StepResult {
                 op: s.op.clone(),
@@ -203,7 +219,7 @@ fn exec(s: &Step, vars: &Vars, input: &[u8]) -> Result<Vec<u8>, String> {
     for prm in spec.params {
         let shown = prm
             .when
-            .map_or(true, |(other, values)| values.contains(&given(other)));
+            .is_none_or(|(other, values)| values.contains(&given(other)));
         let raw = if shown { given(prm.name) } else { prm.default };
         let value = render(raw, vars).map_err(|e| format!("{}: {e}", prm.label))?;
         params.insert(prm.name.to_string(), value);
@@ -224,8 +240,8 @@ pub struct RenderReq {
 /// Run `recipes`, then render every template. The first failure — a recipe or a template —
 /// is the error, naming what failed. `computed` holds each named recipe's output as text, so
 /// the caller can mask the secret ones wherever it shows what was sent.
-pub fn render_all(req: &RenderReq) -> Result<Rendered, String> {
-    let (vars, results) = run_recipes(&req.vars, &req.recipes);
+pub fn render_all(req: &RenderReq, stop: &AtomicBool) -> Result<Rendered, String> {
+    let (vars, results) = run_recipes_until(&req.vars, &req.recipes, stop);
     if let Some(failed) = results.iter().find(|r| !r.ok) {
         let what = if failed.name.is_empty() {
             "a recipe".to_string()
@@ -267,7 +283,17 @@ pub struct Rendered {
 }
 
 async fn render_templates(Json(req): Json<RenderReq>) -> Json<Value> {
-    let outcome = tokio::task::spawn_blocking(move || render_all(&req)).await;
+    // the client gone (Cancel aborts the request) drops this handler, and with it `_cancel`,
+    // which stops the recipes running on the blocking thread at their next step
+    struct SetOnDrop(Arc<AtomicBool>);
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let _cancel = SetOnDrop(stop.clone());
+    let outcome = tokio::task::spawn_blocking(move || render_all(&req, &stop)).await;
     Json(match outcome {
         Ok(Ok(r)) => json!({ "ok": true, "rendered": r.rendered, "computed": r.computed }),
         Ok(Err(error)) => json!({ "ok": false, "error": error }),
@@ -337,6 +363,17 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_render_stops_before_its_next_step() {
+        let req = RenderReq {
+            vars: HashMap::new(),
+            recipes: vec![recipe("sig", "x", vec![step("hash", &[("alg", "md5")])])],
+            templates: HashMap::from([("url".to_string(), "{{sig}}".to_string())]),
+        };
+        let err = render_all(&req, &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(err, "`sig`: cancelled");
+    }
+
+    #[test]
     fn render_fills_templates_from_variables_and_recipe_outputs() {
         let req = RenderReq {
             vars: HashMap::from([("host".to_string(), "api.local".to_string())]),
@@ -350,7 +387,7 @@ mod tests {
                 ("header.x-sign".to_string(), "{{sig}}".to_string()),
             ]),
         };
-        let Rendered { rendered, computed } = render_all(&req).unwrap();
+        let Rendered { rendered, computed } = render_all(&req, &AtomicBool::new(false)).unwrap();
         assert_eq!(rendered["url"], "https://api.local/v1");
         assert_eq!(
             rendered["header.x-sign"],
@@ -366,7 +403,7 @@ mod tests {
             recipes: vec![recipe("sig", "zz", vec![step("hex.decode", &[])])],
             templates: HashMap::new(),
         };
-        assert!(render_all(&bad_recipe)
+        assert!(render_all(&bad_recipe, &AtomicBool::new(false))
             .unwrap_err()
             .starts_with("`sig`: step 1 (hex.decode)"));
         let binary = RenderReq {
@@ -374,14 +411,16 @@ mod tests {
             recipes: vec![recipe("raw", "x", vec![step("hash", &[])])],
             templates: HashMap::new(),
         };
-        assert!(render_all(&binary).unwrap_err().contains("is binary"));
+        assert!(render_all(&binary, &AtomicBool::new(false))
+            .unwrap_err()
+            .contains("is binary"));
         let missing = RenderReq {
             vars: HashMap::new(),
             recipes: vec![],
             templates: HashMap::from([("body".to_string(), "{{nope}}".to_string())]),
         };
         assert_eq!(
-            render_all(&missing).unwrap_err(),
+            render_all(&missing, &AtomicBool::new(false)).unwrap_err(),
             "body: unknown variable `nope`"
         );
     }

@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { useFlags } from './aiFlags';
 import { SaveAs } from './SaveAs';
 import { useArmedConfirm } from './useArmedConfirm';
 import { useDialog } from './useDialog';
@@ -16,6 +17,10 @@ import {
   type RequestVars,
 } from './vars';
 
+/** Fields of the box by the names the assistant marks them with (see `aiFlags`). */
+const INSIDE = new Set(['variable name']);
+const ADVANCED = new Set(['computed variable name', 'recipe', 'extracted variable name', 'read from', 'json path', 'header name']);
+
 /**
  * The variables section of a request form: which environment is active, the request's own
  * variables, values computed by saved recipes before each send, and values read from the
@@ -29,16 +34,30 @@ export function RequestVarsBox({
   onChange,
   texts,
   onMessage,
+  panel,
+  extract = true,
 }: {
   value: RequestVars;
   onChange: (next: RequestVars) => void;
   texts: string[];
   onMessage: (message: string) => void;
+  /** The panel it is in, whose marks for the user may name a field in here. */
+  panel: string;
+  /** Whether values can be read from the response: a stream (WS/SSE) has no single response. */
+  extract?: boolean;
 }) {
   const envs = useEnvs();
   const env = activeEnv(envs);
   const [open, setOpen] = useState(false);
   const [advanced, setAdvanced] = useState(() => value.computed.length + value.extract.length > 0);
+  // a field the assistant asks the user to fill is shown, not left folded away
+  const marked = useFlags(panel).map((f) => f.field.toLowerCase());
+  const marksInside = marked.some((f) => f.startsWith('value of ') || INSIDE.has(f));
+  const marksAdvanced = marked.some((f) => ADVANCED.has(f));
+  useEffect(() => {
+    if (marksInside || marksAdvanced) setOpen(true);
+    if (marksAdvanced) setAdvanced(true);
+  }, [marksInside, marksAdvanced]);
   const [editing, setEditing] = useState(false);
   const recipes = useSavedRecipes();
 
@@ -123,7 +142,7 @@ export function RequestVarsBox({
 
           <div className="vars-sub">Environment</div>
           <div className="hint">
-            Shared values for every HTTP and gRPC request. Switch environments to move between dev and prod.
+            Shared values for every HTTP, gRPC and WS/SSE request. Switch environments to move between dev and prod.
           </div>
           <div className="inline">
             <span className="muted">
@@ -151,7 +170,7 @@ export function RequestVarsBox({
             <span className={`caret ${advanced ? 'open' : ''}`} aria-hidden>
               ▶
             </span>
-            Advanced: computed and extracted values
+            {extract ? 'Advanced: computed and extracted values' : 'Advanced: computed values'}
             {advCount > 0 && <span className="count">({advCount})</span>}
           </button>
 
@@ -220,6 +239,8 @@ export function RequestVarsBox({
                 </button>
               </div>
 
+              {extract && (
+              <>
               <div className="vars-sub">Extract from the response</div>
               <div className="hint">
                 Save a value from a successful response into the environment, e.g. <code>data.token</code> →{' '}
@@ -285,6 +306,8 @@ export function RequestVarsBox({
                   + Extract rule
                 </button>
               </div>
+              </>
+              )}
             </>
           )}
         </div>
@@ -322,7 +345,7 @@ function EnvDialog({ onClose, onMessage }: { onClose: () => void; onMessage: (m:
           </button>
         </div>
         <div className="hint m-0">
-          Named sets of values, e.g. dev and prod, shared by HTTP and gRPC. Kept in conduit-data.json with their
+          Named sets of values, e.g. dev and prod, shared by HTTP, gRPC and WS/SSE. Kept in conduit-data.json with their
           secrets.
         </div>
 

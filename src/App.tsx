@@ -1,8 +1,7 @@
 import { useEffect, useState } from 'react';
-import { useArmedConfirm } from './useArmedConfirm';
-import { useStoreFailure } from './storeStatus';
+import { reportNotice, useStoreFailure, useStoreNotice } from './storeStatus';
 import { runExample, type ExampleTarget } from './examples';
-import { discardPending } from './ui';
+import { PanelBoundary } from './ui';
 import GrpcPanel from './GrpcPanel';
 import HttpPanel from './HttpPanel';
 import RedisPanel from './RedisPanel';
@@ -13,8 +12,22 @@ import WsPanel from './WsPanel';
 import WebhookPanel from './WebhookPanel';
 import DiagPanel from './DiagPanel';
 import UtilsPanel from './UtilsPanel';
+import AiPanel from './aipanel/AiPanel';
+import CommandsPanel from './CommandsPanel';
+import LogsPanel from './LogsPanel';
+import ConfigPanel from './ConfigPanel';
+import MetricsPanel from './MetricsPanel';
+import SettingsPanel from './SettingsPanel';
+import { startAi, useAiWaiting } from './ai';
+import { AiArrivals } from './AiArrivals';
+import { call } from './aipanel/api';
+import { useLoad } from './aipanel/ui';
+import { Switcher } from './Switcher';
+import { setNavigator } from './nav';
+import DeployPanel from './DeployPanel';
+import { AiFlagKeeper, AiFlagList } from './aiFlags';
 
-type Tab = 'http' | 'grpc' | 'db' | 'redis' | 'ws' | 'pulsar' | 'kafka' | 'webhook' | 'diag' | 'utils';
+type Tab = 'http' | 'grpc' | 'db' | 'redis' | 'ws' | 'pulsar' | 'kafka' | 'webhook' | 'diag' | 'utils' | 'commands' | 'logs' | 'config' | 'metrics' | 'deploy' | 'ai';
 
 const LS_TAB = 'conduit.tab.v1';
 const LS_THEME = 'conduit.theme.v1';
@@ -34,17 +47,25 @@ function applyTheme(t: Theme): void {
   else root.setAttribute('data-theme', t);
 }
 
-const TABS: { id: Tab; label: string; Panel: () => JSX.Element }[] = [
-  { id: 'http', label: 'HTTP', Panel: HttpPanel },
-  { id: 'grpc', label: 'gRPC', Panel: GrpcPanel },
-  { id: 'db', label: 'DB', Panel: DbPanel },
-  { id: 'redis', label: 'Redis', Panel: RedisPanel },
-  { id: 'ws', label: 'WS/SSE', Panel: WsPanel },
-  { id: 'pulsar', label: 'Pulsar', Panel: PulsarPanel },
-  { id: 'kafka', label: 'Kafka', Panel: KafkaPanel },
-  { id: 'webhook', label: 'Webhook', Panel: WebhookPanel },
-  { id: 'diag', label: 'Diag', Panel: DiagPanel },
-  { id: 'utils', label: 'Utils', Panel: UtilsPanel },
+/** The panels in groups, in order: what Conduit talks to first, then what it watches and runs,
+ *  then the tools. A thin line on the tab row marks where a group starts. */
+const TABS: { id: Tab; label: string; group: string; Panel: () => JSX.Element }[] = [
+  { id: 'http', label: 'HTTP', group: 'Requests', Panel: HttpPanel },
+  { id: 'grpc', label: 'gRPC', group: 'Requests', Panel: GrpcPanel },
+  { id: 'ws', label: 'WS/SSE', group: 'Requests', Panel: WsPanel },
+  { id: 'webhook', label: 'Webhook', group: 'Requests', Panel: WebhookPanel },
+  { id: 'db', label: 'DB', group: 'Data', Panel: DbPanel },
+  { id: 'redis', label: 'Redis', group: 'Data', Panel: RedisPanel },
+  { id: 'kafka', label: 'Kafka', group: 'Messaging', Panel: KafkaPanel },
+  { id: 'pulsar', label: 'Pulsar', group: 'Messaging', Panel: PulsarPanel },
+  { id: 'logs', label: 'Logs', group: 'Observe', Panel: LogsPanel },
+  { id: 'metrics', label: 'Metrics', group: 'Observe', Panel: MetricsPanel },
+  { id: 'config', label: 'Config', group: 'Observe', Panel: ConfigPanel },
+  { id: 'diag', label: 'Diag', group: 'Observe', Panel: DiagPanel },
+  { id: 'deploy', label: 'Deploy', group: 'Operate', Panel: DeployPanel },
+  { id: 'commands', label: 'Commands', group: 'Operate', Panel: CommandsPanel },
+  { id: 'utils', label: 'Utils', group: 'Tools', Panel: UtilsPanel },
+  { id: 'ai', label: 'AI', group: 'AI', Panel: AiPanel },
 ];
 
 const MOD = navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl+';
@@ -66,12 +87,48 @@ export default function App() {
     localStorage.setItem(LS_THEME, theme);
   }, [theme]);
 
+  const [settings, setSettings] = useState(false);
+  const [switching, setSwitching] = useState(false);
+  // what the assistant prepared that waits, counted on each panel's tab
+  const waiting = useAiWaiting();
+  // and on the AI tab, what waits in the inbox: red when the assistant cannot go on without it
+  const inbox = useLoad(() => call<{ inbox: number; blocking: number }>('GET', '/overview/status'), ['inbox']).value;
+  const waitingIn = (id: string) => (id === 'ai' ? (inbox?.inbox ?? 0) : waiting.filter((w) => w.target === id).length);
+
+  // something about this start the user should know (data that could not be moved, say)
+  useEffect(() => {
+    fetch('/api/settings')
+      .then((r) => r.json())
+      .then((v) => v?.notice && reportNotice(v.notice))
+      .catch(() => undefined);
+  }, []);
+
+  // what the AI assistant prepares opens in its panel, brought forward
+  useEffect(() => {
+    const openPanel = (name: string) => {
+      const n = name.trim().toLowerCase();
+      const t = TABS.find((x) => x.id === n || x.label.toLowerCase() === n);
+      if (!t) return null;
+      select(t.id);
+      return t.label;
+    };
+    // a panel opening another (Deploy a pod's log in Logs) goes the same way
+    setNavigator(openPanel);
+    return startAi(openPanel);
+  }, []);
+
+  // the chosen tab scrolled into view when the tab row scrolls
+  useEffect(() => {
+    document.querySelector('.toptab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [tab]);
+
   const closeWelcome = () => {
     setWelcome(false);
     localStorage.setItem(LS_WELCOMED, '1');
   };
 
   const select = (t: Tab) => {
+    setSettings(false);
     setTab(t);
     localStorage.setItem(LS_TAB, t);
     closeWelcome();
@@ -85,6 +142,11 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSwitching((s) => !s);
+        return;
+      }
       const i = e.key === '0' ? 9 : Number(e.key) - 1;
       if (!Number.isInteger(i) || i < 0 || i >= TABS.length) return;
       e.preventDefault();
@@ -94,13 +156,19 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const reset = useArmedConfirm();
-
-  const resetAll = async () => {
-    await discardPending();
-    localStorage.clear();
-    await fetch('/api/store', { method: 'DELETE' }).catch(() => {});
-    location.reload();
+  // the tab row is one stop for Tab: the arrows move along it (and open what they reach), Home
+  // and End go to its ends
+  const shownTab = welcome || settings ? null : tab;
+  const onTabKey = (e: React.KeyboardEvent, i: number) => {
+    const to = e.key === 'ArrowRight' ? i + 1 : e.key === 'ArrowLeft' ? i - 1 : e.key === 'Home' ? 0 : e.key === 'End' ? TABS.length - 1 : null;
+    if (to === null) {
+      if (e.key === 'Enter' || e.key === ' ') select(TABS[i].id);
+      return;
+    }
+    e.preventDefault();
+    const next = (to + TABS.length) % TABS.length;
+    select(TABS[next].id);
+    document.getElementById(`toptab-${TABS[next].id}`)?.focus();
   };
 
   return (
@@ -112,42 +180,84 @@ export default function App() {
           </span>
           <span className="brand-text">Conduit</span>
         </span>
-        <nav className="toptabs" role="tablist" aria-label="Protocol">
-          {TABS.map((t, i) => (
+        <nav className="toptabs" role="tablist" aria-label="Panels">
+          {TABS.map((t, i) => [
+            i > 0 && TABS[i - 1].group !== t.group && <span key={`sep-${t.group}`} className="toptab-sep" aria-hidden title={t.group} />,
             <span
               key={t.id}
-              className={`toptab ${!welcome && tab === t.id ? 'active' : ''}`}
+              id={`toptab-${t.id}`}
+              className={`toptab ${!welcome && !settings && tab === t.id ? 'active' : ''}`}
               role="tab"
-              aria-selected={!welcome && tab === t.id}
-              tabIndex={0}
-              title={`${t.label} (${MOD}${i === 9 ? 0 : i + 1})`}
+              // named by the panel alone; how many things wait there is said beside the name
+              aria-label={t.label}
+              aria-describedby={waitingIn(t.id) > 0 ? `waiting-${t.id}` : undefined}
+              aria-selected={!welcome && !settings && tab === t.id}
+              // one tab in the Tab order: the open one, or the first while none is
+              tabIndex={(shownTab ?? TABS[0].id) === t.id ? 0 : -1}
+              title={i < 10 ? `${t.label} (${MOD}${i === 9 ? 0 : i + 1})` : `${t.label} (${MOD}K, then its name)`}
               onClick={() => select(t.id)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') select(t.id);
-              }}
+              onKeyDown={(e) => onTabKey(e, i)}
             >
               {t.label}
-            </span>
-          ))}
+              {waitingIn(t.id) > 0 && (
+                <span
+                  className={`toptab-count ${t.id === 'ai' && inbox?.blocking ? 'toptab-count-bad' : ''}`}
+                  id={`waiting-${t.id}`}
+                  title={t.id === 'ai' ? 'Waiting for you in the inbox' : 'Prepared by the AI assistant, waiting for you'}
+                >
+                  {waitingIn(t.id)}
+                  <span className="sr-only">{t.id === 'ai' ? ' waiting in the inbox' : ' prepared by the AI assistant, waiting'}</span>
+                </span>
+              )}
+            </span>,
+          ])}
         </nav>
+        {/* a phone: the panels as one menu rather than rows of tabs */}
+        <select
+          className="toptabs-select"
+          aria-label="Panel"
+          value={welcome ? '' : settings ? 'settings' : tab}
+          onChange={(e) => (e.target.value === 'settings' ? (closeWelcome(), setSettings(true)) : select(e.target.value as Tab))}
+        >
+          {welcome && <option value="">Start here</option>}
+          {settings && <option value="settings">Settings</option>}
+          {[...new Set(TABS.map((t) => t.group))].map((g) => (
+            <optgroup key={g} label={g}>
+              {TABS.filter((t) => t.group === g).map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.label}
+                  {waitingIn(t.id) > 0 ? (t.id === 'ai' ? ` (${waitingIn(t.id)} in the inbox)` : ` (${waitingIn(t.id)} from the AI)`) : ''}
+                </option>
+              ))}
+            </optgroup>
+          ))}
+        </select>
         <div className="top-actions">
+          <button type="button" className="btn-ghost btn-sm switcher-open" title={`Go to a panel, an AI page, or what the assistant prepared (${MOD}K)`} onClick={() => setSwitching(true)}>
+            Go to… <kbd>{MOD}K</kbd>
+          </button>
           <button
             type="button"
             className={`btn-ghost btn-sm ${welcome ? 'btn-on' : ''}`}
             title="What Conduit does and where to start"
-            onClick={() => (welcome ? closeWelcome() : setWelcome(true))}
+            onClick={() => {
+              setSettings(false);
+              if (welcome) closeWelcome();
+              else setWelcome(true);
+            }}
           >
             Start here
           </button>
           <button
             type="button"
-            className={`btn-ghost btn-sm ${reset.showsArmed('all') ? 'btn-danger btn-on' : ''}`}
-            title="Clear every saved connection, request and form in the app"
-            onClick={() => (reset.isArmed('all') ? resetAll() : reset.arm('all'))}
-            onMouseLeave={reset.disarm}
-            onBlur={reset.disarm}
+            className={`btn-ghost btn-sm ${settings ? 'btn-on' : ''}`}
+            title="Ports, the data folder, and Reset data"
+            onClick={() => {
+              closeWelcome();
+              setSettings((o) => !o);
+            }}
           >
-            {reset.showsArmed('all') ? 'Click again to erase everything' : 'Reset data'}
+            Settings
           </button>
           <div className="seg seg-sm" role="group" aria-label="Theme">
             {THEMES.map((t) => (
@@ -166,17 +276,34 @@ export default function App() {
         </div>
       </header>
       <StoreAlert />
+      <AiFlagKeeper />
+      <AiArrivals shown={welcome || settings ? null : tab} labelOf={(id) => TABS.find((t) => t.id === id)?.label ?? id} />
+      {switching && (
+        <Switcher
+          panels={TABS}
+          onPanel={(id) => select(id as Tab)}
+          onSettings={() => {
+            closeWelcome();
+            setSettings(true);
+          }}
+          onClose={() => setSwitching(false)}
+        />
+      )}
       <main className="panel">
         {welcome && <Welcome onStart={start} onOpen={select} onClose={closeWelcome} />}
+        {settings && !welcome && <SettingsPanel />}
         {TABS.map((t) => (
           <div
             key={t.id}
             className="panel-slot"
             role="tabpanel"
             aria-label={t.label}
-            hidden={welcome || tab !== t.id}
+            hidden={welcome || settings || tab !== t.id}
           >
-            <t.Panel />
+            <AiFlagList panel={t.label} />
+            <PanelBoundary name={t.label}>
+              <t.Panel />
+            </PanelBoundary>
           </div>
         ))}
       </main>
@@ -234,8 +361,9 @@ function Welcome({
         <div className="welcome-kicker">Welcome to Conduit</div>
         <h1>Talk to any backend from one window.</h1>
         <p className="welcome-lead">
-          Conduit is a local console for HTTP, gRPC, Redis, databases, Kafka, Pulsar and WebSockets. Pick a starting
-          point below; each one opens with a working example filled in.
+          Conduit is a local console for HTTP, gRPC, Redis, databases, Kafka, Pulsar and WebSockets, and for watching
+          and running what you ship: logs, metrics, config, deploys and your own shell commands. Pick a starting point
+          below; each one opens with a working example filled in.
         </p>
         <div className="welcome-cards">
           {STARTS.map((s) => (
@@ -252,11 +380,39 @@ function Welcome({
             </button>
           ))}
         </div>
+        <section className="welcome-ai" aria-label="Use it with an AI assistant">
+          <div className="grow">
+            <div className="welcome-card-title">Use it with an AI assistant</div>
+            <ol className="welcome-ai-steps">
+              <li>
+                In the AI panel's Connect page, <b>Add to Claude Code</b> (or copy the setup for Codex, Cursor or another assistant).
+              </li>
+              <li>Open a new session of your assistant: it finds Conduit when a session starts.</li>
+              <li>
+                Start with <code>/mcp__conduit__start</code> (in Claude Code): it reads your instructions, its memory and your tasks, and works through Conduit. End with{' '}
+                <code>/mcp__conduit__wrap-up</code>.
+              </li>
+            </ol>
+            <div className="welcome-tip">It reads only what you let it, every change waits for you, and the AI panel shows everything it did: tasks, memory, questions, rules.</div>
+          </div>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => {
+              onOpen('ai');
+              // the panel is there once selected: then its Connect page
+              setTimeout(() => window.dispatchEvent(new CustomEvent('conduit:ai-page', { detail: { page: 'connect' } })), 0);
+            }}
+          >
+            Connect an assistant →
+          </button>
+        </section>
         <div className="welcome-tips">
           <div>
             <div className="welcome-tip-title">Tabs everywhere</div>
             <div className="welcome-tip">
-              Each panel keeps several requests open. <kbd>{MOD}1</kbd> to <kbd>{MOD}0</kbd> switch panels.
+              Each panel keeps several requests open. <kbd>{MOD}K</kbd> goes to any panel by name; <kbd>{MOD}1</kbd> to{' '}
+              <kbd>{MOD}0</kbd> open the first ten.
             </div>
           </div>
           <div>
@@ -267,7 +423,7 @@ function Welcome({
           </div>
           <div>
             <div className="welcome-tip-title">Your data stays local</div>
-            <div className="welcome-tip">Everything is saved to conduit-data.json on this machine. Reset data clears it.</div>
+            <div className="welcome-tip">Everything is saved to conduit-data.json on this machine. Reset data, in Settings, clears it.</div>
           </div>
         </div>
         <div className="welcome-foot">
@@ -279,7 +435,12 @@ function Welcome({
               ['kafka', 'Kafka'],
               ['pulsar', 'Pulsar'],
               ['webhook', 'Webhook capture'],
+              ['logs', 'Logs'],
+              ['metrics', 'Metrics'],
+              ['config', 'Config'],
               ['diag', 'Network diagnostics'],
+              ['deploy', 'Deploy'],
+              ['commands', 'Commands'],
             ] as const
           ).map(([id, label]) => (
             <button type="button" key={id} className="btn-link" onClick={() => onOpen(id)}>
@@ -298,13 +459,25 @@ function Welcome({
 
 function StoreAlert() {
   const { failure, retry } = useStoreFailure();
-  if (!failure) return null;
+  const { notice, dismiss } = useStoreNotice();
   return (
-    <div className="store-alert" role="alert">
-      <span>Settings are not being saved to disk, so changes would be lost on restart: {failure}</span>
-      <button type="button" className="btn-secondary" onClick={retry}>
-        Retry
-      </button>
-    </div>
+    <>
+      {failure && (
+        <div className="store-alert" role="alert">
+          <span>Your data is not being saved to disk, so changes would be lost on restart: {failure}</span>
+          <button type="button" className="btn-secondary" onClick={retry}>
+            Retry
+          </button>
+        </div>
+      )}
+      {notice && (
+        <div className="store-alert store-notice" role="status">
+          <span>{notice}</span>
+          <button type="button" className="btn-secondary" onClick={dismiss}>
+            Dismiss
+          </button>
+        </div>
+      )}
+    </>
   );
 }

@@ -1,4 +1,5 @@
 import { memo, useState } from 'react';
+import { BigNumber } from './json';
 
 const PAGE = 200;
 
@@ -12,7 +13,8 @@ export default memo(function JsonTree({ data }: { data: unknown }) {
 });
 
 function Node({ k, v, path, depth }: { k: string | null; v: unknown; path: string; depth: number }) {
-  const isObj = v !== null && typeof v === 'object';
+  // An exact big integer is a leaf, shown as the number it is.
+  const isObj = v !== null && typeof v === 'object' && !(v instanceof BigNumber);
   const isArr = Array.isArray(v);
   const [open, setOpen] = useState(depth < 2);
   const [limit, setLimit] = useState(PAGE);
@@ -28,7 +30,7 @@ function Node({ k, v, path, depth }: { k: string | null; v: unknown; path: strin
     return (
       <div className="jrow" onClick={copyPath} title={path ? `copy path: ${path}` : ''}>
         <span className="jkey">{keyLabel}</span>
-        <span className={`jval jv-${v === null ? 'null' : typeof v}`}>
+        <span className={`jval jv-${v === null ? 'null' : v instanceof BigNumber ? 'number' : typeof v}`}>
           {typeof v === 'string' ? `"${v}"` : String(v)}
         </span>
       </div>

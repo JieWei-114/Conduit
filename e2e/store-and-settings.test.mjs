@@ -1,0 +1,145 @@
+// Saved data that is broken or unreadable is never overwritten; Settings move the data folder and
+// the ports safely.
+
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { launchBrowser, startConduit, tempPath } from './lib/conduit.mjs';
+
+let browser;
+before(async () => {
+  browser = await launchBrowser();
+});
+after(async () => {
+  await browser?.close();
+});
+
+describe('Saved data', () => {
+  it('moves a file that is not saved data aside, says so, and starts empty without overwriting it', async () => {
+    const c = await startConduit({ files: { 'conduit-data.json': 'this is not json {' } });
+    try {
+      const page = await c.page(browser);
+      await page.locator('.store-notice').waitFor({ timeout: 5000 });
+      const aside = readdirSync(c.dir).find((f) => f.startsWith('conduit-data.json.unreadable'));
+      assert.ok(aside, 'the broken file was not kept aside');
+      assert.equal(readFileSync(join(c.dir, aside), 'utf8'), 'this is not json {');
+      assert.deepEqual(page.errors, []);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('saves nothing over a file it cannot read, whoever asks: a save, a page closing, a reset', async () => {
+    const c = await startConduit({ files: { 'conduit-data.json': '{"conduit.keep.v1":"\\"precious\\""}' } });
+    const f = join(c.dir, 'conduit-data.json');
+    try {
+      chmodSync(f, 0o000);
+      assert.equal((await c.api('/api/store')).status, 500, 'an unreadable file was read');
+      for (const [method, path] of [['PUT', '/api/store'], ['POST', '/api/store'], ['DELETE', '/api/store']]) {
+        const r = await c.api(path, { method, body: method === 'DELETE' ? undefined : { 'conduit.x.v1': '1' } });
+        assert.equal(r.json?.ok, false, `${method} went through: ${r.text}`);
+        assert.match(r.json.error, /nothing is saved over it/);
+      }
+      chmodSync(f, 0o600);
+      assert.match(readFileSync(f, 'utf8'), /precious/, 'the file was replaced');
+      // readable again: saving works again
+      assert.equal((await c.api('/api/store', { method: 'PUT', body: { 'conduit.x.v1': '1' } })).json?.ok, true);
+    } finally {
+      chmodSync(f, 0o600);
+      await c.stop();
+    }
+  });
+
+  it('a page without the session key gets nothing, and says why', async () => {
+    const c = await startConduit();
+    try {
+      const ctx = await browser.newContext();
+      const page = await ctx.newPage();
+      await page.goto(c.base + '/');
+      await page.getByText(/not being saved|not Conduit's own window/).first().waitFor({ timeout: 5000 });
+      await ctx.close();
+    } finally {
+      await c.stop();
+    }
+  });
+});
+
+describe('Settings', () => {
+  let c;
+  let page;
+  let panel;
+  const target = tempPath('conduit-e2e-move');
+  const withFiles = tempPath('conduit-e2e-has');
+  before(async () => {
+    c = await startConduit();
+    page = await c.page(browser);
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    panel = page.locator('.settings');
+    mkdirSync(withFiles, { recursive: true });
+    writeFileSync(join(withFiles, 'conduit-todo.json'), '[]');
+  });
+  after(async () => c?.stop());
+
+  it('shows the running ports and refuses a port below 1024', async () => {
+    await panel.getByText(`Running now on ${c.port} and ${c.receiverPort}`).waitFor();
+    await page.locator('#set-port').fill('80');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await panel.getByText(/from 1024 to 65535/).waitFor();
+  });
+
+  it('refuses a folder with Conduit’s files unless told to use them, and a folder others can write in', async () => {
+    await page.locator('#set-port').fill('');
+    await panel.getByRole('textbox', { name: 'Data folder' }).fill(withFiles);
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await panel.getByText(/already has Conduit/).waitFor();
+    await panel.getByRole('textbox', { name: 'Data folder' }).fill('/tmp');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await panel.getByText(/other accounts on this machine can write/).waitFor();
+  });
+
+  it('records a move to a new folder for the next start, and notes the command line wins', async () => {
+    await panel.getByRole('textbox', { name: 'Data folder' }).fill(target);
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.waitForTimeout(500);
+    const saved = JSON.parse(readFileSync(join(c.dir, 'conduit-settings.json'), 'utf8'));
+    assert.equal(saved.dataDir, target);
+    assert.ok(saved.movingFrom, 'the move is recorded');
+    assert.ok(existsSync(target), 'the folder was made');
+    await panel.getByText(/This run was started with --port and --data/).waitFor();
+    assert.deepEqual(page.errors, []);
+  });
+});
+
+describe('Reset data', () => {
+  it('lives in Settings, asks for the word, stops what runs in the window, and leaves the store empty', async () => {
+    const c = await startConduit();
+    try {
+      await c.seed({ 'conduit.commands.v1': [{ name: 'keep-me', command: 'echo hi', cwd: '', mode: 'once', timeoutSecs: '60', changes: false, description: '' }] });
+      const page = await c.page(browser, { tab: 'Commands' });
+      // a stream left running in the window: the reset ends it with the page
+      const commands = page.getByRole('tabpanel', { name: 'Commands' });
+      await commands.getByRole('button', { name: 'Stream lines' }).click();
+      await commands.getByRole('textbox', { name: 'Command' }).fill('while true; do echo tick; sleep 0.2; done');
+      await commands.getByRole('button', { name: 'Run', exact: true }).click();
+      await commands.getByText('tick').first().waitFor({ timeout: 10000 });
+      // not in the top bar any more; found with ⌘K
+      assert.equal(await page.locator('.topbar').getByRole('button', { name: /Reset data/ }).count(), 0);
+      await page.keyboard.press('Meta+k');
+      await page.keyboard.type('Reset data');
+      await page.keyboard.press('Enter');
+      const zone = page.locator('#danger-zone');
+      await zone.waitFor();
+      const erase = zone.getByRole('button', { name: 'Erase all saved data' });
+      assert.ok(await erase.isDisabled(), 'erases before the word is typed');
+      await zone.getByLabel('Type reset to confirm').fill('reset');
+      await Promise.all([page.waitForEvent('load'), erase.click()]);
+      await page.waitForTimeout(800);
+      const store = (await c.api('/api/store')).json;
+      assert.ok(!JSON.stringify(store).includes('keep-me'), JSON.stringify(store).slice(0, 300));
+      assert.deepEqual(page.errors, []);
+    } finally {
+      await c.stop();
+    }
+  });
+});

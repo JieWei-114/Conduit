@@ -1,8 +1,8 @@
 [package]
 name = "conduit-tauri"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.95"
 default-run = "conduit-app"
 
 [lib]
@@ -22,12 +22,29 @@ required-features = ["app"]
 [dependencies]
 axum = { version = "0.7", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
+libc = "0.2"
+regex = "1"
+# the Config panel's files: YAML (and JSON, read the same way, numbers kept as written), TOML
+yaml-rust2 = "0.10"
+toml = "0.8"
+aho-corasick = "1"
+# the AI panel's store (tasks, memory, inbox, agents, sessions): SQLite built in, with FTS5 search
+rusqlite = { version = "0.43", features = ["bundled"] }
+# the Deploy panel's Kubernetes side: the user's kubeconfig (exec plugins included), watches.
+# The oldest API version it offers: Deployments, ReplicaSets, Pods and Events read the same on
+# every cluster still supported.
+kube = { version = "5", default-features = false, features = ["client", "rustls-tls", "ring", "runtime", "jsonpatch"] }
+k8s-openapi = { version = "0.29", features = ["v1_33"] }
+# a rollback replaces the pod template whole, as `kubectl rollout undo` does (kube's JSON patch type)
+json-patch = "4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-hickory-resolver = "0.24"
+hickory-resolver = "0.26"
 tokio-rustls = "0.26"
 rustls = { version = "0.23", features = ["ring"] }
 webpki-roots = "0.26"
+# the TLS check also asks macOS whether it trusts a chain (an internal or corporate CA)
+rustls-platform-verifier = "0.7"
 x509-parser = "0.16"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart", "stream"] }
 base64 = "0.22"
@@ -42,11 +59,17 @@ tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-uuid-
 tokio-postgres-rustls = "0.14"
 mysql_async = "0.34"
 mongodb = "3"
-redis = { version = "0.27", features = ["tokio-comp", "cluster-async"] }
-rdkafka = { version = "0.36", features = ["cmake-build", "ssl-vendored"] }
+# rediss:// over rustls with the OS trust store; `#insecure` on a URL skips verification (self-signed dev servers)
+redis = { version = "0.27", features = ["tokio-comp", "cluster-async", "tokio-rustls-comp", "tls-rustls-insecure"] }
+# zstd: librdkafka's own decoder, built from the zstd-sys C sources (no Rust zstd wrapper)
+rdkafka = { version = "0.36", features = ["cmake-build", "ssl-vendored", "zstd"] }
 tauri = { version = "2", optional = true , features = [] }
-pulsar = { version = "6.9.0", default-features = false, features = ["tokio-runtime", "auth-oauth2"] }
+# the codecs producers compress with (Java clients often LZ4). zstd is the `zstd` crate, already
+# here through mysql_async, at 0.13.6 / zstd-safe 7.4.2: past the fixes for RUSTSEC-2026-0391..0406
+pulsar = { version = "6.9.0", default-features = false, features = ["tokio-runtime", "auth-oauth2", "lz4", "flate2", "snap", "zstd"] }
 tonic = { version = "0.12", features = ["tls", "tls-roots"] }
+# gRPC "Skip certificate check": Conduit's own TLS connector hands tonic a hyper IO
+hyper-util = { version = "0.1", features = ["tokio"] }
 bytes = "1"
 http = "1"
 tonic-reflection = "0.12"
@@ -56,6 +79,8 @@ prost-types = "0.13"
 async-stream = "0.3.6"
 protobuf = "3"
 protobuf-parse = "3"
+# gRPC-Web with JSON messages: the proto3 JSON mapping of a message built from its .proto
+protobuf-json-mapping = "3"
 rust-embed = "8"
 mime_guess = "2"
 # ops engine (Utils recipes, request variables): encodings, hashes, ciphers, signatures
@@ -74,10 +99,29 @@ rand = "0.8"
 rsa = { version = "0.9", features = ["sha2"] }
 sha1 = { version = "0.10", features = ["oid"] }
 sha2 = { version = "0.10", features = ["oid"] }
+rmcp = { version = "3.11.0", features = ["server", "macros", "transport-streamable-http-server"] }
+# rmcp's session store trait is an async_trait one
+async-trait = "0.1"
+tauri-plugin-single-instance = { version = "2", optional = true }
+tauri-plugin-dialog = { version = "2", optional = true }
 
 [build-dependencies]
 tauri-build = { version = "2", optional = true , features = [] }
 
+[lints.rust]
+# `cargo fuzz` builds with `--cfg fuzzing` (the fuzz entry points in server/)
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [features]
-app = ["dep:tauri", "dep:tauri-build"]
+app = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-single-instance", "dep:tauri-plugin-dialog"]
 devserve = []
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# the macOS Keychain, for the secrets kept out of the data file (server/keychain.rs)
+security-framework = "3"
+# a quit from the Dock, an AppleEvent or logout waits for the page to save (main.rs)
+objc2 = "0.6"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+proptest = "1"

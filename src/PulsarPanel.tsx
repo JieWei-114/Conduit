@@ -1,35 +1,46 @@
 import { useEffect, useRef, useState } from 'react';
+import { reportAiResult, useAiPrepare, type AiTag } from './ai';
+import { AiNote } from './AiNote';
 import { useFlash } from './useFlash';
 import { SaveAs } from './SaveAs';
+import { SecretField } from './SecretField';
 import { useArmedConfirm } from './useArmedConfirm';
-import { ConnPill, Empty, FeedRow, LongField, PanelHead, ReqTabs, Section, persistLater } from './ui';
+import { AiReadToggle, Empty, FeedRow, LongField, PanelHead, ReqTabs, Section, persistLater } from './ui';
 import { CopyButton, Outcome, OutcomeView } from './AttemptLog';
 import { downloadJson } from './share';
+import { looksProd } from './kube';
+import { fmtWhen, isLoopback, plural, type FeedWarning, type StreamState } from './feed';
 import type { AttemptError, AttemptLog, PulsarConnConfig, PulsarMessageIn } from './types';
+import { dropKey, useStreamTabs } from './useStreamTabs';
+import { ConnectButton, LiveFeed, StreamStatus } from './LiveFeed';
+import { ViewTabs } from './ViewTabs';
 
 /** A consumed message as the server streams it now: the full id, key and event time too. */
 interface PMsg extends PulsarMessageIn {
   topic?: string;
   key?: string | null;
   eventTime?: number | null;
-  /** 'base64' when the payload was not UTF-8; the note says so */
-  payloadEncoding?: 'utf8' | 'base64' | null;
+  /** 'base64' when the payload was not UTF-8 (the note says so); 'protobuf' when decoded */
+  payloadEncoding?: 'utf8' | 'base64' | 'protobuf' | null;
   payloadNote?: string | null;
 }
-/** A line in the live feed: a message, or a warning such as a failed ack. */
-type PFeed = PMsg | { at: string; warning: string };
-const isWarning = (m: PFeed): m is { at: string; warning: string } => 'warning' in m;
+/** A line in the live feed: a message, or a warning such as a failed ack or a skipped message. */
+type PFeed = PMsg | FeedWarning;
 
 interface PeekMsg {
   pos: number;
+  /** which part of a partitioned topic it is from */
+  partition?: number;
+  /** its place in a batch entry */
+  batchIndex?: number;
   payload: string;
   payloadEncoding?: 'utf8' | 'base64' | null;
   payloadNote?: string | null;
   publishTime?: string | null;
-  eventTime?: string | null;
+  eventTime?: string | number | null;
   messageId?: string | null;
   key?: string | null;
-  batchSize?: string | null;
+  batchSize?: number | string | null;
   properties?: Record<string, string>;
 }
 
@@ -47,7 +58,11 @@ type Op = 'admin' | 'produce' | 'subs' | 'peek' | 'stats';
 /** What a tab has loaded and done (memory only): never shown on another tab. */
 interface TabRun {
   subs?: SubRow[] | null;
+  /** the topic's partitions, when it is a partitioned one */
+  partitions?: number;
   peeked?: PeekMsg[] | null;
+  /** the end the shown peek read from */
+  peekFrom?: 'latest' | 'earliest';
   peekWarning?: string;
   stats?: unknown;
   /** the id of the last message published from this tab */
@@ -57,17 +72,20 @@ interface TabRun {
 const NO_RUN: TabRun = { outcomes: {} };
 
 const SEND_KEY = navigator.platform.includes('Mac') ? '⌘↵' : 'Ctrl↵';
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const TOPIC_PREFIX = 'persistent://public/default/';
 
-/** The live filter, matched the way it always was (case-sensitive) against what a person reads. */
-function matchesLiveFilter(m: PMsg, filter: string): boolean {
-  if (!filter) return true;
+/** The feed's filter: any case, over what a person reads (payload, id, key, properties). */
+function matchesFilter(m: PMsg, q: string): boolean {
+  if (!q) return true;
   return (
-    m.payload.includes(filter) || (m.key ?? '').includes(filter) || JSON.stringify(m.properties ?? {}).includes(filter)
+    m.payload.toLowerCase().includes(q) ||
+    m.messageId.toLowerCase().includes(q) ||
+    (m.key ?? '').toLowerCase().includes(q) ||
+    JSON.stringify(m.properties ?? {}).toLowerCase().includes(q)
   );
 }
 
-/** One line of metadata for a message: key, times, properties, and a note about binary bytes. */
+/** One line of metadata for a message: key, times, properties, and a note about its bytes. */
 function msgMeta(m: {
   key?: string | null;
   publishTime?: number | string | null;
@@ -75,14 +93,26 @@ function msgMeta(m: {
   properties?: Record<string, string>;
   payloadNote?: string | null;
 }): string | undefined {
-  const time = (t: number | string) => (typeof t === 'number' ? new Date(t).toISOString() : t);
   const parts: string[] = [];
   if (m.key != null) parts.push(`key ${m.key === '' ? '""' : m.key}`);
-  if (m.publishTime) parts.push(`published ${time(m.publishTime)}`);
-  if (m.eventTime) parts.push(`event ${time(m.eventTime)}`);
+  if (m.publishTime) parts.push(`published ${fmtWhen(m.publishTime)}`);
+  if (m.eventTime) parts.push(`event ${fmtWhen(m.eventTime)}`);
   if (m.properties && Object.keys(m.properties).length) parts.push(JSON.stringify(m.properties));
   if (m.payloadNote) parts.push(`payload ${m.payloadNote}`);
   return parts.length ? parts.join('  ·  ') : undefined;
+}
+
+/** The state a stream's `error` event leaves: the server sends `{error, detail, log}`; a native
+ *  failure (blocked, broker down) has no data. */
+function streamFailure(data: string | undefined): StreamState {
+  let failure: { error?: string; detail?: AttemptError; log?: AttemptLog } = {};
+  try {
+    if (data) failure = JSON.parse(data);
+  } catch {
+    failure = { error: data };
+  }
+  const msg = failure.error || 'The connection failed before the broker answered: check the service URL, auth and network.';
+  return { s: 'error', msg, detail: failure.detail, log: failure.log };
 }
 
 const LS_CONNS = 'conduit.pulsar.conns.v1';
@@ -98,13 +128,14 @@ function loadConns(): PulsarConnConfig[] {
   }
 }
 
-
 const EMPTY: PulsarConnConfig = {
   name: '',
   serviceUrl: 'pulsar://localhost:6650',
   authType: 'none',
   token: '',
   oauth: { issuerUrl: '', clientId: '', clientSecret: '', audience: '' },
+  tlsCaPath: '',
+  tlsAllowInsecure: false,
 };
 
 // ── Chrome-style tabs: connection is SHARED across all tabs (left panel); each
@@ -118,24 +149,35 @@ interface PTab {
   subscription: string;
   subType: string;
   position: string;
+  /** the feed's filter (only what is shown; every message is received and acked) */
   filter: string;
   payload: string;
+  /** the payload is base64 of the bytes to send */
+  payloadBase64?: boolean;
   props: string;
   key: string; // produce: partition key (optional)
   delayMs: string; // produce: deliverAfter in ms (optional — delayed message)
+  /** decode payloads as this Protobuf message: a .proto file and the message's full name */
+  protoFile?: string;
+  protoType?: string;
+  /** a message the AI assistant prepared on the saved connection `conn`; kept (across a reload too) until it is published once */
+  ai?: AiTag & { conn: string };
 }
 
 const NEW_TAB = (id: number, over: Partial<PTab> = {}): PTab => ({
   id,
-  topic: 'persistent://public/default/',
+  topic: '',
   subscription: '',
   subType: 'Exclusive',
   position: 'latest',
   filter: '',
   payload: '',
+  payloadBase64: false,
   props: '',
   key: '',
   delayMs: '',
+  protoFile: '',
+  protoType: '',
   ...over,
 });
 
@@ -143,7 +185,8 @@ function loadTabs(): { tabs: PTab[]; activeId: number } {
   try {
     const raw = JSON.parse(localStorage.getItem(LS_TABS) ?? 'null');
     if (raw && Array.isArray(raw.tabs) && raw.tabs.length) {
-      const tabs: PTab[] = raw.tabs.map((t: any, i: number) => NEW_TAB(t.id ?? i + 1, t));
+      // a topic that ends in / (the prefix a new tab used to start with) names no topic
+      const tabs: PTab[] = raw.tabs.map((t: any, i: number) => NEW_TAB(t.id ?? i + 1, { ...t, topic: /\/$/.test(t.topic ?? '') ? '' : (t.topic ?? '') }));
       const activeId = tabs.some((t) => t.id === raw.activeId) ? raw.activeId : tabs[0].id;
       return { tabs, activeId };
     }
@@ -152,6 +195,15 @@ function loadTabs(): { tabs: PTab[]; activeId: number } {
   }
   return { tabs: [NEW_TAB(1)], activeId: 1 };
 }
+
+type RTab = 'consume' | 'produce' | 'subs' | 'peek' | 'stats';
+const RTABS: [RTab, string][] = [
+  ['consume', 'Consume'],
+  ['produce', 'Publish'],
+  ['subs', 'Subscriptions'],
+  ['peek', 'Peek'],
+  ['stats', 'Stats'],
+];
 
 export default function PulsarPanel() {
   const [conn, setConn] = useState<PulsarConnConfig>(() => {
@@ -165,44 +217,57 @@ export default function PulsarPanel() {
   const [pickedConn, setPickedConn] = useState('');
 
   // admin API (topic list / stats) — separate from the broker URL
-  const [adminUrl, setAdminUrl] = useState<string>(
-    () => localStorage.getItem('conduit.pulsar.adminUrl.v1') ?? '',
-  );
+  const [adminUrl, setAdminUrl] = useState<string>(() => localStorage.getItem('conduit.pulsar.adminUrl.v1') ?? '');
   const [topics, setTopics] = useState<string[]>([]);
+  const [partitionedTopics, setPartitionedTopics] = useState<string[]>([]);
 
   // tenant / namespace for topic listing (defaults match a stock Pulsar)
   const [tenants, setTenants] = useState<string[]>([]);
   const [namespaces, setNamespaces] = useState<string[]>([]);
-  const [tenant, setTenant] = useState<string>(
-    () => localStorage.getItem('conduit.pulsar.tenant.v1') ?? 'public',
-  );
-  const [namespace, setNamespace] = useState<string>(
-    () => localStorage.getItem('conduit.pulsar.namespace.v1') ?? 'default',
-  );
+  const [tenant, setTenant] = useState<string>(() => localStorage.getItem('conduit.pulsar.tenant.v1') ?? 'public');
+  const [namespace, setNamespace] = useState<string>(() => localStorage.getItem('conduit.pulsar.namespace.v1') ?? 'default');
 
   const [peekPos, setPeekPos] = useState<'latest' | 'earliest'>('latest');
   const [peekCount, setPeekCount] = useState('5');
 
   // ── tabs (persisted, minus runtime feed state) ─────────────────────────────
-  const init = useRef<{ tabs: PTab[]; activeId: number } | null>(null);
-  if (!init.current) init.current = loadTabs();
-  const [tabs, setTabs] = useState<PTab[]>(init.current.tabs);
-  const [activeId, setActiveId] = useState<number>(init.current.activeId);
-  const active = tabs.find((t) => t.id === activeId) ?? tabs[0];
-  // the latest tabs, for a call that finishes after its tab moved to another topic
-  const tabsRef = useRef(tabs);
-  tabsRef.current = tabs;
-
-  // per-tab runtime (in memory only): live feed + consuming flag + EventSource
-  const [feeds, setFeeds] = useState<Record<number, PFeed[]>>({});
-  const [feedFilter, setFeedFilter] = useState<Record<number, string>>({});
-  const [consuming, setConsuming] = useState<Record<number, boolean>>({});
-  // real connection state per tab: idle | connecting | live (subscribed) | error
-  type ConnS = { s: 'idle' | 'connecting' | 'live' | 'error'; msg?: string; detail?: AttemptError; log?: AttemptLog };
-  const [connState, setConnState] = useState<Record<number, ConnS>>({});
+  // per-tab runtime (in memory only): live feed + consuming flag + EventSource; the connection
+  // state per tab: idle | connecting | live (subscribed) | error
+  const { tabs, setTabs, activeId, setActiveId, active, tabsRef, setA, addTab, closeTab, feed: rawFeed, dropped: fell, consuming: isConsuming, stateOf, streaming, isOpen, toggleConsume, clearFeed } = useStreamTabs<
+    PTab,
+    PFeed
+  >({
+    system: 'pulsar',
+    storeKey: LS_TABS,
+    load: loadTabs,
+    newTab: NEW_TAB,
+    // the settings (the token, the OAuth secret) go in a POST; the stream's URL names only a
+    // ticket. A blank subscription is named by the server (conduit-<time>); a typed one needs the
+    // confirmation.
+    open: (t, id) => {
+      const sub = t.subscription.trim();
+      return call('consume-open', {
+        conn,
+        topic: t.topic.trim(),
+        subscription: sub,
+        type: t.subType,
+        position: t.position,
+        confirmJoin: !!sub && joinOk[id] === sub,
+        proto: { file: (t.protoFile ?? '').trim(), type: (t.protoType ?? '').trim() },
+      });
+    },
+    // a warning: e.g. a failed ack, or a message that could not be read: the stream goes on, the feed says so
+    frames: ['message', 'warning'],
+    closed: (data) => data || 'Disconnected by the broker',
+    failed: streamFailure,
+    onClose: (id) => {
+      setRuns((m) => dropKey(m, id));
+      setJoinOk((m) => dropKey(m, id));
+    },
+  });
   // the subscription name a tab's person agreed to join (valid only while the name is unchanged)
   const [joinOk, setJoinOk] = useState<Record<number, string>>({});
-  const esRefs = useRef<Map<number, EventSource>>(new Map());
+  const [protoOpen, setProtoOpen] = useState(() => !!(active.protoFile || active.protoType));
 
   // per-tab results: subscriptions, peeked messages, stats and every operation's outcome
   const [runs, setRuns] = useState<Record<number, TabRun>>({});
@@ -211,29 +276,19 @@ export default function PulsarPanel() {
       const r = m[id] ?? NO_RUN;
       return { ...m, [id]: { ...r, ...fn(r) } };
     });
-  const note = (
-    id: number,
-    op: Op,
-    r: { ok?: boolean; error?: string; durationMs?: number; detail?: AttemptError; log?: AttemptLog },
-    done: string,
-  ) =>
+  const note = (id: number, op: Op, r: { ok?: boolean; error?: string; durationMs?: number; detail?: AttemptError; log?: AttemptLog }, done: string) =>
     patchRun(id, (x) => ({
       outcomes: { ...x.outcomes, [op]: { ok: !!r.ok, text: r.ok ? done : r.error, ms: r.durationMs ?? r.log?.durationMs, detail: r.detail, log: r.log } },
     }));
-  const working = (id: number, op: Op, text: string) =>
-    patchRun(id, (x) => ({ outcomes: { ...x.outcomes, [op]: { ok: true, busy: true, text } } }));
+  const working = (id: number, op: Op, text: string) => patchRun(id, (x) => ({ outcomes: { ...x.outcomes, [op]: { ok: true, busy: true, text } } }));
   /** Whether tab `id` still shows `topic`: a reply for a topic the tab has left is dropped. */
   const stillOn = (id: number, topic: string) => tabsRef.current.find((t) => t.id === id)?.topic.trim() === topic;
 
-  const setC = <K extends keyof PulsarConnConfig>(k: K, v: PulsarConnConfig[K]) =>
-    setConn((c) => ({ ...c, [k]: v }));
-  const setActive = (fn: (t: PTab) => PTab) =>
-    setTabs((ts) => ts.map((t) => (t.id === active.id ? fn(t) : t)));
-  const setA = <K extends keyof PTab>(k: K, v: PTab[K]) => setActive((t) => ({ ...t, [k]: v }));
+  const setC = <K extends keyof PulsarConnConfig>(k: K, v: PulsarConnConfig[K]) => setConn((c) => ({ ...c, [k]: v }));
   // editing a consume field while live → auto-stop so stale params can't keep
   // running silently (you always re-consume to apply the change).
   const editConsumeField = <K extends keyof PTab>(k: K, v: PTab[K]) => {
-    if (esRefs.current.get(active.id)) toggleConsume(active.id);
+    if (isOpen(active.id)) toggleConsume(active.id);
     // what was loaded for the old topic does not describe the new one
     if (k === 'topic' && v !== active.topic) {
       setRuns((m) => ({ ...m, [active.id]: { outcomes: { admin: m[active.id]?.outcomes.admin } } }));
@@ -247,43 +302,60 @@ export default function PulsarPanel() {
   useEffect(() => {
     localStorage.setItem('conduit.pulsar.adminUrl.v1', adminUrl);
   }, [adminUrl]);
-  useEffect(() => {
-    persistLater(LS_TABS, () => JSON.stringify({ tabs, activeId }));
-  }, [tabs, activeId]);
-  // close every stream on unmount
-  useEffect(() => () => esRefs.current.forEach((es) => es.close()), []);
 
   useEffect(() => {
     localStorage.setItem('conduit.pulsar.tenant.v1', tenant);
     localStorage.setItem('conduit.pulsar.namespace.v1', namespace);
   }, [tenant, namespace]);
 
-  // never rejects — network/non-JSON failure comes back as { ok:false, error }
-  const adminPost = (path: string, body: Record<string, unknown>) =>
-    fetch(`/api/pulsar/${path}`, {
+  // a call can be cancelled: the page stops waiting (the broker may still have done it)
+  const aborts = useRef<Record<string, AbortController>>({});
+  const cancelOp = (id: number, op: Op) => aborts.current[`${id}|${op}`]?.abort();
+  /** POST to the server, never rejecting: a network failure, a non-JSON answer or a cancel comes
+   *  back as `{ ok:false, error }` (`cancelled` set for the last). */
+  const call = (path: string, body: Record<string, unknown>, id?: number, op?: Op) => {
+    const ctl = new AbortController();
+    if (id != null && op) aborts.current[`${id}|${op}`] = ctl;
+    return fetch(`/api/pulsar/${path}`, {
       method: 'POST',
+      signal: ctl.signal,
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ adminUrl, token: conn.token, ...body }),
+      body: JSON.stringify(body),
     })
       .then((x) => x.json())
-      .catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+      .catch((e) => (ctl.signal.aborted ? { ok: false, cancelled: true, error: 'Cancelled: the answer was not waited for.' } : { ok: false, error: String(e?.message ?? e) }))
+      .finally(() => {
+        if (id != null && op && aborts.current[`${id}|${op}`] === ctl) delete aborts.current[`${id}|${op}`];
+      });
+  };
+  // the admin API signs in the way the connection does: a token only for Token, OAuth2 through
+  // its issuer, nothing for None
+  const auth = () => ({
+    authType: conn.authType,
+    token: conn.authType === 'token' ? conn.token : undefined,
+    oauth: conn.authType === 'oauth2' ? conn.oauth : undefined,
+    tlsCaPath: conn.tlsCaPath?.trim() || undefined,
+    tlsAllowInsecure: !!conn.tlsAllowInsecure,
+  });
+  const adminPost = (path: string, body: Record<string, unknown>, id?: number, op?: Op) => call(path, { adminUrl, ...auth(), ...body }, id, op);
 
   const loadTenants = async () => {
     const id = active.id;
     working(id, 'admin', 'Loading tenants…');
-    const r = await adminPost('tenants', {});
+    const r = await adminPost('tenants', {}, id, 'admin');
     note(id, 'admin', r, r.ok ? plural(r.tenants.length, 'tenant') : '');
     if (!r.ok) return;
     setTenants(r.tenants);
-    const r2 = await adminPost('namespaces', { tenant });
+    const r2 = await adminPost('namespaces', { tenant }, id, 'admin');
     if (r2.ok) setNamespaces(r2.namespaces);
+    else note(id, 'admin', r2, '');
   };
 
   const pickTenant = async (t: string) => {
     const id = active.id;
     setTenant(t);
     working(id, 'admin', 'Loading namespaces…');
-    const r = await adminPost('namespaces', { tenant: t });
+    const r = await adminPost('namespaces', { tenant: t }, id, 'admin');
     note(id, 'admin', r, r.ok ? `${plural(r.namespaces.length, 'namespace')} in ${t}` : '');
     if (!r.ok) return;
     setNamespaces(r.namespaces);
@@ -293,10 +365,11 @@ export default function PulsarPanel() {
   const listTopics = async () => {
     const id = active.id;
     working(id, 'admin', 'Listing topics…');
-    const r = await adminPost('topics', { tenant, namespace });
+    const r = await adminPost('topics', { tenant, namespace }, id, 'admin');
     note(id, 'admin', r, r.ok ? `${plural(r.topics.length, 'topic')} in ${tenant}/${namespace}` : '');
     if (!r.ok) return;
     setTopics(r.topics);
+    setPartitionedTopics(r.partitioned ?? []);
   };
 
   const loadSubs = async () => {
@@ -304,31 +377,31 @@ export default function PulsarPanel() {
     const topic = active.topic.trim();
     patchRun(id, () => ({ subs: null }));
     working(id, 'subs', 'Loading subscriptions…');
-    const r = await adminPost('subs', { topic });
+    const r = await adminPost('subs', { topic }, id, 'subs');
     if (!stillOn(id, topic)) return;
-    note(id, 'subs', r, r.ok ? plural(r.subs.length, 'subscription') : '');
-    if (r.ok) patchRun(id, () => ({ subs: r.subs }));
+    note(id, 'subs', r, r.ok ? `${plural(r.subs.length, 'subscription')}${r.partitions ? ` · across ${plural(r.partitions, 'partition')}` : ''}` : '');
+    if (r.ok) patchRun(id, () => ({ subs: r.subs, partitions: r.partitions }));
   };
 
-  const subAction = useArmedConfirm();
+  const armed = useArmedConfirm();
 
   const skipBacklog = async (sub: string) => {
-    subAction.disarm();
+    armed.disarm();
     const id = active.id;
     const topic = active.topic.trim();
     working(id, 'subs', `Clearing the backlog of ${sub}…`);
-    const r = await adminPost('sub-skip', { topic, sub });
+    const r = await adminPost('sub-skip', { topic, sub }, id, 'subs');
     if (!stillOn(id, topic)) return;
     note(id, 'subs', r, `Backlog cleared for ${sub}`);
     if (r.ok) loadSubs();
   };
 
   const deleteSub = async (sub: string) => {
-    subAction.disarm();
+    armed.disarm();
     const id = active.id;
     const topic = active.topic.trim();
     working(id, 'subs', `Deleting ${sub}…`);
-    const r = await adminPost('sub-delete', { topic, sub });
+    const r = await adminPost('sub-delete', { topic, sub }, id, 'subs');
     if (!stillOn(id, topic)) return;
     note(id, 'subs', r, `Deleted ${sub}`);
     if (r.ok) loadSubs();
@@ -337,12 +410,13 @@ export default function PulsarPanel() {
   const doPeek = async () => {
     const id = active.id;
     const topic = active.topic.trim();
+    const from = peekPos;
     patchRun(id, () => ({ peeked: null, peekWarning: '' }));
     working(id, 'peek', 'Peeking…');
-    const r = await adminPost('peek', { topic, position: peekPos, count: Number(peekCount) || 5 });
+    const r = await adminPost('peek', { topic, position: from, count: Number(peekCount) || 5 }, id, 'peek');
     if (!stillOn(id, topic)) return;
-    note(id, 'peek', r, r.ok ? `${plural(r.messages.length, 'message')} peeked, nothing consumed` : '');
-    if (r.ok) patchRun(id, () => ({ peeked: r.messages, peekWarning: r.warning ?? '' }));
+    note(id, 'peek', r, r.ok ? `${plural(r.messages.length, 'message')} peeked${r.partitions ? ` from ${plural(r.partitions, 'partition')}` : ''}, nothing consumed` : '');
+    if (r.ok) patchRun(id, () => ({ peeked: r.messages, peekFrom: from, peekWarning: r.warning ?? '', partitions: r.partitions }));
   };
 
   const loadStats = async () => {
@@ -351,10 +425,10 @@ export default function PulsarPanel() {
     if (!topic) return;
     patchRun(id, () => ({ stats: undefined }));
     working(id, 'stats', 'Loading stats…');
-    const r = await adminPost('stats', { topic });
+    const r = await adminPost('stats', { topic }, id, 'stats');
     if (!stillOn(id, topic)) return;
-    note(id, 'stats', r, 'Stats loaded');
-    if (r.ok) patchRun(id, () => ({ stats: r.stats }));
+    note(id, 'stats', r, r.partitions ? `Stats loaded · ${plural(r.partitions, 'partition')} added together` : 'Stats loaded');
+    if (r.ok) patchRun(id, () => ({ stats: r.stats, partitions: r.partitions }));
   };
 
   const persistConns = (next: PulsarConnConfig[]) => {
@@ -363,14 +437,36 @@ export default function PulsarPanel() {
   };
   const applyConn = (name: string) => {
     setPickedConn(name);
+    armed.disarm();
     const c = conns.find((x) => x.name === name);
-    if (c) setConn(c);
+    if (c) {
+      // another cluster's topics, tenants and namespaces are not this one's
+      if (c.serviceUrl !== conn.serviceUrl || (c.adminUrl !== undefined && c.adminUrl !== adminUrl)) {
+        setTopics([]);
+        setPartitionedTopics([]);
+        setTenants([]);
+        setNamespaces([]);
+      }
+      setConn({ ...EMPTY, ...c });
+      // a connection saved before admin URLs were saved with it keeps the one in use
+      if (c.adminUrl !== undefined) setAdminUrl(c.adminUrl);
+    }
   };
+  // still on the default broker with connections saved: the first saved one, as if picked; one
+  // in use that is saved is named in the picker
+  useEffect(() => {
+    if (pickedConn || !conns.length) return;
+    const same = conns.find((c) => c.serviceUrl === conn.serviceUrl);
+    if (same) setPickedConn(same.name);
+    else if (conn.serviceUrl === EMPTY.serviceUrl) applyConn(conns[0].name);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [flashMsg, flash] = useFlash();
 
   const deleteConn = () => {
     persistConns(conns.filter((c) => c.name !== pickedConn));
     setPickedConn('');
+    armed.disarm();
   };
 
   const parseProps = (): Record<string, string> => {
@@ -385,30 +481,64 @@ export default function PulsarPanel() {
   const run = runs[active.id] ?? NO_RUN;
   const outcomes = run.outcomes;
   const publishing = !!outcomes.produce?.busy;
+  const delayText = active.delayMs.trim();
+  const delayBad = delayText !== '' && !/^\d+$/.test(delayText);
+  const topicSet = !!active.topic.trim();
+  const publishBlock = !topicSet ? 'Enter a topic first.' : delayBad ? 'Deliver after is a whole number of milliseconds, or blank.' : '';
+
+  // ── publishing: a second click where a slip would cost ───────────────────
+  const savedNow = conns.find((c) => c.name === pickedConn);
+  const aiConn = active.ai ? conns.find((c) => c.name === active.ai!.conn) : undefined;
+  const sameAsSaved =
+    !!savedNow &&
+    savedNow.serviceUrl === conn.serviceUrl &&
+    savedNow.authType === conn.authType &&
+    (savedNow.token ?? '') === (conn.token ?? '') &&
+    JSON.stringify(savedNow.oauth ?? null) === JSON.stringify(conn.oauth ?? null);
+  const publishRisks: string[] = [];
+  if (!isLoopback(conn.serviceUrl) && !sameAsSaved) publishRisks.push('this connection is not saved as it is now');
+  if (looksProd(pickedConn) || looksProd(conn.serviceUrl)) publishRisks.push('its name or service URL says production');
+  if (active.ai && aiConn && aiConn.serviceUrl.trim() !== conn.serviceUrl.trim()) publishRisks.push(`this is not ${active.ai.conn}'s broker`);
 
   const produce = async () => {
     const id = active.id;
     const topic = active.topic.trim();
-    if (!topic || publishing) return;
+    if (publishBlock || publishing) return;
+    armed.disarm();
     working(id, 'produce', 'Publishing…');
     patchRun(id, () => ({ published: undefined }));
-    const r = await fetch('/api/pulsar/produce', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
+    const r = await call(
+      'produce',
+      {
         conn,
-        topic: active.topic,
+        topic,
         payload: active.payload,
+        payloadBase64: !!active.payloadBase64,
         properties: parseProps(),
         key: active.key,
-        deliverAfterMs: Number(active.delayMs) || 0,
-      }),
-    })
-      .then((x) => x.json())
-      .catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+        deliverAfterMs: delayText ? Number(delayText) : 0,
+      },
+      id,
+      'produce',
+    );
+    if (r.cancelled) return note(id, 'produce', r, '');
     if (!stillOn(id, topic)) return;
     note(id, 'produce', r, r.ok ? (r.messageId ? `Published · id ${r.messageId}` : 'Published · no id in the receipt') : '');
     if (r.ok && r.messageId) patchRun(id, () => ({ published: r.messageId }));
+    const tag = tabsRef.current.find((t) => t.id === id)?.ai;
+    if (tag) {
+      reportAiResult(tag, r.ok ? { published: true, topic, messageId: r.messageId ?? null } : { published: false, error: r.error });
+      setTabs((ts) => ts.map((t) => (t.id === id ? { ...t, ai: undefined } : t)));
+    }
+  };
+  /** Publish, or the first of two clicks where the target needs a second look. */
+  const publishClick = () => {
+    if (publishBlock || publishing) return;
+    if (publishRisks.length && !armed.isArmed('publish')) {
+      if (!armed.showsArmed('publish')) armed.arm('publish');
+      return;
+    }
+    void produce();
   };
   const secrets = [conn.token, conn.oauth?.clientSecret].filter((s): s is string => !!s);
 
@@ -418,132 +548,41 @@ export default function PulsarPanel() {
     return leaf || 'new';
   };
 
-  const addTab = () => {
-    const id = Math.max(0, ...tabs.map((t) => t.id)) + 1;
-    setTabs((ts) => [...ts, NEW_TAB(id)]);
-    setActiveId(id);
-  };
-
-  const dropKey = <V,>(m: Record<number, V>, id: number) => {
-    const c = { ...m };
-    delete c[id];
-    return c;
-  };
-
-  const closeTab = (id: number) => {
-    if (tabs.length === 1) return;
-    esRefs.current.get(id)?.close();
-    esRefs.current.delete(id);
-    const idx = tabs.findIndex((t) => t.id === id);
-    const next = tabs.filter((t) => t.id !== id);
-    setTabs(next);
-    setFeeds((m) => dropKey(m, id));
-    setConsuming((m) => dropKey(m, id));
-    setConnState((m) => dropKey(m, id));
-    setFeedFilter((m) => dropKey(m, id));
-    setRuns((m) => dropKey(m, id));
-    setJoinOk((m) => dropKey(m, id));
-    if (id === activeId) setActiveId(next[Math.max(0, idx - 1)].id);
-  };
-
-  /** Stop tab `id`'s stream and leave its state at `state`. */
-  const stopStream = (id: number, state: ConnS) => {
-    esRefs.current.get(id)?.close();
-    esRefs.current.delete(id);
-    setConsuming((m) => ({ ...m, [id]: false }));
-    setConnState((m) => ({ ...m, [id]: state }));
-  };
-
-  const toggleConsume = (id: number) => {
-    if (esRefs.current.get(id)) return stopStream(id, { s: 'idle' });
-    const t = tabs.find((x) => x.id === id);
-    if (!t) return;
-    const sub = t.subscription.trim();
-    const b64 = btoa(unescape(encodeURIComponent(JSON.stringify(conn))));
-    // a blank subscription is named by the server (conduit-<time>); a typed one needs the confirmation
-    const q = new URLSearchParams({
-      conn: b64,
-      topic: t.topic,
-      subscription: sub,
-      type: t.subType,
-      position: t.position,
-      confirmJoin: sub && joinOk[id] === sub ? '1' : '0',
-    });
-    const es = new EventSource(`/api/pulsar/consume?${q}`);
-    setConnState((m) => ({ ...m, [id]: { s: 'connecting' } }));
-    // native open = HTTP stream established (not yet subscribed on broker)
-    es.onopen = () => setConnState((m) => ({ ...m, [id]: m[id]?.s === 'live' ? m[id] : { s: 'connecting' } }));
-    // server 'ready' = broker subscription actually succeeded → truly listening
-    es.addEventListener('ready', (e) => {
-      setConnState((m) => ({ ...m, [id]: { s: 'live', msg: (e as MessageEvent).data } }));
-    });
-    const push = (d: PFeed) => setFeeds((f) => ({ ...f, [id]: [d, ...(f[id] ?? [])].slice(0, 200) }));
-    es.addEventListener('message', (e) => {
-      let d: PMsg;
-      try { d = JSON.parse((e as MessageEvent).data) as PMsg; } catch { return; } // drop malformed frame, keep stream
-      push(d);
-    });
-    // e.g. a failed ack: the stream goes on, the feed says so
-    es.addEventListener('warning', (e) => {
-      try { push(JSON.parse((e as MessageEvent).data)); } catch { /* malformed frame */ }
-    });
-    // the broker ended the consumer (topic or subscription removed, unloaded): not an error of ours
-    es.addEventListener('close', (e) => {
-      stopStream(id, { s: 'idle', msg: (e as MessageEvent).data || 'Disconnected by the broker' });
-    });
-    // both server-sent 'error' events AND native connection failures land here.
-    // Native failures (blocked by IP whitelist / auth / broker down) carry no
-    // data → EventSource would silently retry forever, so we stop & flag it.
-    es.addEventListener('error', (e) => {
-      // the server sends `{error, detail, log}`; a native failure (blocked, broker down) has no data
-      const data = (e as MessageEvent).data as string | undefined;
-      let failure: { error?: string; detail?: AttemptError; log?: AttemptLog } = {};
-      try { if (data) failure = JSON.parse(data); } catch { failure = { error: data }; }
-      const msg = failure.error || 'The connection failed before the broker answered: check the service URL, auth and network.';
-      stopStream(id, { s: 'error', msg, detail: failure.detail, log: failure.log });
-    });
-    esRefs.current.set(id, es);
-    setConsuming((m) => ({ ...m, [id]: true }));
-  };
-
   // right-column sub-tabs — Consume first (the primary probe action)
-  const [rtab, setRtab] = useState<'consume' | 'produce' | 'subs' | 'peek' | 'stats'>('consume');
+  const [rtab, setRtab] = useState<RTab>('consume');
 
-  const rawFeed = feeds[active.id] ?? [];
-  const fq = (feedFilter[active.id] ?? '').trim().toLowerCase();
-  // the live filter only hides: every message was received and acked all the same
-  const live = active.filter.trim();
-  const feed = rawFeed.filter((m) => {
-    if (isWarning(m)) return true;
-    if (!matchesLiveFilter(m, live)) return false;
-    return (
-      !fq ||
-      m.payload.toLowerCase().includes(fq) ||
-      m.messageId.toLowerCase().includes(fq) ||
-      (m.key ?? '').toLowerCase().includes(fq) ||
-      JSON.stringify(m.properties).toLowerCase().includes(fq)
-    );
-  });
-  const filtering = !!(fq || live);
-  const isConsuming = !!consuming[active.id];
-  // one wording for connection state across every streaming panel
-  const cs = connState[active.id]?.s ?? 'idle';
-  const csMsg = connState[active.id]?.msg;
-  const connText =
-    cs === 'live'
-      ? `Connected${csMsg ? ` · ${csMsg}` : ''}`
-      : cs === 'connecting'
-        ? 'Connecting…'
-        : cs === 'error'
-          ? 'Error'
-          : csMsg || 'Disconnected';
+  // a message the assistant prepares opens in a tab of its own, on its saved connection
+  useAiPrepare(
+    'pulsar',
+    (tag, d: { connection: string; topic: string; value: string; valueBase64?: boolean; key?: string | null; headers?: Record<string, string>; deliverAfterMs?: number | null }) => {
+      const c = conns.find((x) => x.name.toLowerCase() === d.connection.toLowerCase());
+      if (!c) return reportAiResult(tag, { opened: false, error: `no saved connection named ${d.connection} in this window` });
+      applyConn(c.name);
+      const props = Object.entries(d.headers ?? {})
+        .map(([k, v]) => `${k}: ${v}`)
+        .join('\n');
+      addTab({
+        topic: d.topic,
+        payload: d.value ?? '',
+        payloadBase64: !!d.valueBase64,
+        props,
+        key: d.key ?? '',
+        delayMs: d.deliverAfterMs ? String(d.deliverAfterMs) : '',
+        ai: { ...tag, conn: c.name },
+      });
+      setRtab('produce');
+    },
+  );
+
+  const activeState = stateOf(active.id);
+  const cs = activeState?.s ?? 'idle';
 
   const needAdmin = !adminUrl.trim();
-  const topicSet = !!active.topic.trim();
   // a typed subscription name joins a real subscription: Connect waits for the confirmation
   const typedSub = active.subscription.trim();
   const joinConfirmed = !!typedSub && joinOk[active.id] === typedSub;
-  const connectBlock = !topicSet ? 'Enter a topic first.' : typedSub && !joinConfirmed ? 'Tick the confirmation above first.' : '';
+  const protoBlock = !!(active.protoFile ?? '').trim() !== !!(active.protoType ?? '').trim() ? 'Give both the .proto file and the message type, or neither.' : '';
+  const connectBlock = !topicSet ? 'Enter a topic first.' : typedSub && !joinConfirmed ? 'Tick the confirmation above first.' : protoBlock;
   const statsText = run.stats !== undefined ? JSON.stringify(run.stats, null, 2) : '';
   const subs = run.subs;
   const subExists = subs ? subs.some((x) => x.name === typedSub) : null;
@@ -555,6 +594,13 @@ export default function PulsarPanel() {
         : `joins the subscription ${typedSub} if it exists, or creates it on the broker,`;
   const peeked = run.peeked;
   const adminHint = needAdmin ? 'Set the Admin URL on the left first.' : !topicSet ? 'Enter a topic first.' : '';
+  const tls = conn.serviceUrl.trim().startsWith('pulsar+ssl://') || adminUrl.trim().startsWith('https://');
+  const authHint =
+    conn.authType === 'oauth2'
+      ? 'The broker and the admin API both sign in with a token from the issuer (client credentials).'
+      : conn.authType === 'token'
+        ? 'Sent to the broker and, as a bearer token, to the admin API.'
+        : '';
 
   return (
     <div className="grpc-wrap">
@@ -565,22 +611,25 @@ export default function PulsarPanel() {
         label={tabLabel}
         title={(t) => t.topic}
         state={(t) => {
-          const s = connState[t.id]?.s;
+          const s = stateOf(t.id)?.s;
           return s === 'idle' ? undefined : s;
         }}
         onSelect={setActiveId}
         onClose={closeTab}
-        onAdd={addTab}
+        onAdd={() => addTab()}
         addTitle="New tab with the same connection"
       />
 
       <div className="layout">
         <div className="left">
-          <PanelHead
-            title="Pulsar"
-            badge="pulsar-rs"
-            tagline="Connect to a broker, then consume, publish, peek or inspect a topic. Each tab is its own consumer."
-          />
+          <PanelHead title="Pulsar" badge="pulsar-rs" tagline="Connect to a broker, then consume, publish, peek or inspect a topic. Each tab is its own consumer." />
+          {active.ai && (
+            <AiNote tag={active.ai}>
+              For {active.ai.conn}: it publishes to {conn.serviceUrl || 'no service URL yet'}
+              {aiConn?.serviceUrl !== conn.serviceUrl ? ` (the broker in use now, not ${active.ai.conn}'s)` : ''}. Check the message, then Publish;
+              the assistant reads how it went.
+            </AiNote>
+          )}
 
           <div className="saved-bar">
             <select value={pickedConn} aria-label="Saved connections" onChange={(e) => applyConn(e.target.value)}>
@@ -588,13 +637,19 @@ export default function PulsarPanel() {
               {conns.map((c) => (
                 <option key={c.name} value={c.name}>
                   {c.name}
+                  {c.aiRead ? ' (AI can read)' : ''}
                 </option>
               ))}
             </select>
             <SaveAs
               canSave={() => (conn.serviceUrl?.trim() ? null : 'Enter a service URL first')}
               onSave={(name) => {
-                const c = { ...conn, name };
+                // saving again under the same name keeps whether the assistant may read through it,
+                // as long as it still points at the same broker and admin API (its token goes to
+                // both); another starts unticked
+                const old = conns.find((x) => x.name === name);
+                const same = old?.serviceUrl.trim() === conn.serviceUrl.trim() && (old?.adminUrl ?? '').trim() === adminUrl.trim();
+                const c = { ...conn, name, adminUrl: adminUrl.trim(), aiRead: same ? old!.aiRead : undefined };
                 persistConns([...conns.filter((x) => x.name !== name), c]);
                 setConn(c);
                 setPickedConn(name);
@@ -602,43 +657,48 @@ export default function PulsarPanel() {
               }}
               onMessage={flash}
             />
-            <button className="btn-secondary btn-danger" disabled={!pickedConn} onClick={deleteConn}>
-              Delete
+            <button
+              className="btn-secondary btn-danger"
+              disabled={!pickedConn}
+              title={pickedConn ? `Delete the saved connection ${pickedConn}` : undefined}
+              onClick={() => (armed.isArmed('delete') ? deleteConn() : armed.arm('delete'))}
+              onMouseLeave={armed.disarm}
+              onBlur={armed.disarm}
+            >
+              {armed.showsArmed('delete') ? 'Confirm delete' : 'Delete'}
             </button>
           </div>
+          {pickedConn && conns.some((c) => c.name === pickedConn) && (
+            <AiReadToggle
+              name={pickedConn}
+              checked={!!savedNow?.aiRead}
+              onChange={(on) => persistConns(conns.map((c) => (c.name === pickedConn ? { ...c, aiRead: on } : c)))}
+              offHint="The assistant cannot read here on its own. A message it prepares you publish, and it learns only how that went."
+            />
+          )}
           {flashMsg && <div className="toast">{flashMsg}</div>}
 
           <Section title="Broker" hint="Shared by every tab in this panel.">
-            <label className="field-first" htmlFor="pulsar-service-url">Service URL</label>
+            <label className="field-first" htmlFor="pulsar-service-url">
+              Service URL
+            </label>
             <LongField url id="pulsar-service-url" value={conn.serviceUrl} spellCheck={false} placeholder="pulsar://localhost:6650" onChange={(v) => setC('serviceUrl', v)} />
             <div className="hint">
               <code>pulsar://host:6650</code> or <code>pulsar+ssl://host:6651</code>.
             </div>
 
             <label id="pulsar-auth-label">Auth</label>
-            <div className="seg" role="group" aria-labelledby="pulsar-auth-label">
+            <div className="seg" role="group" aria-label="Auth">
               {(['none', 'token', 'oauth2'] as const).map((t) => (
-                <button
-                  type="button"
-                  key={t}
-                  className={conn.authType === t ? 'on' : ''}
-                  aria-pressed={conn.authType === t}
-                  onClick={() => setC('authType', t)}
-                >
+                <button type="button" key={t} className={conn.authType === t ? 'on' : ''} aria-pressed={conn.authType === t} onClick={() => setC('authType', t)}>
                   {t === 'none' ? 'None' : t === 'token' ? 'Token' : 'OAuth2'}
                 </button>
               ))}
             </div>
             {conn.authType === 'token' && (
-              <textarea
-                className="mt-2"
-                rows={3}
-                aria-label="Token"
-                placeholder="eyJhbGciOi…"
-                value={conn.token}
-                spellCheck={false}
-                onChange={(e) => setC('token', e.target.value)}
-              />
+              <div className="mt-2">
+                <SecretField secret multiline ariaLabel="Token" placeholder="eyJhbGciOi…" value={conn.token ?? ''} onChange={(v) => setC('token', v)} />
+              </div>
             )}
             {conn.authType === 'oauth2' && (
               <>
@@ -658,22 +718,37 @@ export default function PulsarPanel() {
                 <LongField id="pulsar-audience" value={conn.oauth!.audience} spellCheck={false} onChange={(v) => setC('oauth', { ...conn.oauth!, audience: v })} />
               </>
             )}
+            {authHint && <div className="hint">{authHint}</div>}
+            {tls && (
+              <div className="refl-box">
+                <label className="field-first" htmlFor="pulsar-tls-ca">
+                  CA certificate file
+                </label>
+                <LongField id="pulsar-tls-ca" value={conn.tlsCaPath ?? ''} spellCheck={false} placeholder="blank: this machine's CA bundle" onChange={(v) => setC('tlsCaPath', v)} />
+                <div className="hint">A PEM file on the machine running Conduit: the CA that signed the broker's (and the admin API's) certificate.</div>
+                <label className="check mt-2">
+                  <input type="checkbox" checked={!!conn.tlsAllowInsecure} onChange={(e) => setC('tlsAllowInsecure', e.target.checked)} />
+                  Skip certificate verification (insecure)
+                </label>
+                {conn.tlsAllowInsecure && (
+                  <div className="hint text-warn">Any certificate is accepted, so a machine in the middle can read and change the traffic. Use it only against a test cluster.</div>
+                )}
+              </div>
+            )}
           </Section>
 
-          <Section title="Admin API" hint="Optional. Lists topics and enables Subscriptions, Peek and Stats.">
+          <Section title="Admin API" hint="Optional. Lists topics and enables Subscriptions, Peek and Stats. Saved with the connection.">
             <div className="row row-tight">
-              <LongField
-                url
-                className="grow"
-                value={adminUrl}
-                spellCheck={false}
-                aria-label="Admin URL"
-                placeholder="http://localhost:8080"
-                onChange={setAdminUrl}
-              />
-              <button className="btn-secondary" disabled={needAdmin || !!outcomes.admin?.busy} onClick={loadTenants}>
-                Load tenants
-              </button>
+              <LongField url className="grow" value={adminUrl} spellCheck={false} aria-label="Admin URL" placeholder="http://localhost:8080" onChange={setAdminUrl} />
+              {outcomes.admin?.busy ? (
+                <button className="btn-secondary" title="Stop waiting for the admin API" onClick={() => cancelOp(active.id, 'admin')}>
+                  Cancel
+                </button>
+              ) : (
+                <button className="btn-secondary" disabled={needAdmin} onClick={loadTenants}>
+                  Load tenants
+                </button>
+              )}
             </div>
             <label id="pulsar-tenant-ns">Tenant / namespace</label>
             <div className="row">
@@ -710,7 +785,10 @@ export default function PulsarPanel() {
                     aria-pressed={t === active.topic}
                     onClick={() => editConsumeField('topic', t)}
                   >
-                    <span className="kname" title={t}>{t}</span>
+                    <span className="kname" title={t}>
+                      {t}
+                    </span>
+                    {partitionedTopics.includes(t) && <span className="badge">partitioned</span>}
                   </button>
                 ))}
               </div>
@@ -722,57 +800,35 @@ export default function PulsarPanel() {
           <label className="field-first" htmlFor="pulsar-topic">
             Topic <span className="count">(this tab)</span>
           </label>
-          <LongField
-            url
-            id="pulsar-topic"
-            suggestions={topics}
-            value={active.topic}
-            spellCheck={false}
-            onChange={(v) => editConsumeField('topic', v)}
-            placeholder="persistent://public/default/my-topic"
-          />
+          <LongField url id="pulsar-topic" suggestions={topics} value={active.topic} spellCheck={false} onChange={(v) => editConsumeField('topic', v)} placeholder={`${TOPIC_PREFIX}my-topic`} />
 
-          <div className="tabs mt-4" role="tablist" aria-label="Pulsar view">
-            {(
-              [
-                ['consume', 'Consume'],
-                ['produce', 'Publish'],
-                ['subs', 'Subscriptions'],
-                ['peek', 'Peek'],
-                ['stats', 'Stats'],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                type="button"
-                key={id}
-                className={rtab === id ? 'tab active' : 'tab'}
-                role="tab"
-                aria-selected={rtab === id}
-                onClick={() => setRtab(id)}
-              >
-                {label}
-                {id === 'consume' && isConsuming && <span className="dot live" />}
-              </button>
-            ))}
-          </div>
+          <ViewTabs idPrefix="pulsar" ariaLabel="Pulsar view" views={RTABS} value={rtab} onChange={setRtab} live={isConsuming ? 'consume' : undefined} />
 
-          <div hidden={rtab !== 'produce'}>
-            <label className="field-first" htmlFor="pulsar-payload">Payload</label>
+          <div hidden={rtab !== 'produce'} role="tabpanel" id="pulsar-view-produce" aria-labelledby="pulsar-tab-produce">
+            <label className="field-first" htmlFor="pulsar-payload">
+              Payload
+            </label>
             <textarea
               id="pulsar-payload"
               rows={7}
               value={active.payload}
               spellCheck={false}
-              placeholder='{"event":"order-created"}'
+              placeholder={active.payloadBase64 ? 'The bytes as base64, e.g. /wAQ' : '{"event":"order-created"}'}
               onChange={(e) => setA('payload', e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
                   e.preventDefault();
-                  produce();
+                  publishClick();
                 }
               }}
             />
-            <div className="hint">JSON or plain text.</div>
+            <div className="inline">
+              <label className="check m-0" title="The payload is the base64 of the bytes to send: binary data">
+                <input type="checkbox" checked={!!active.payloadBase64} onChange={(e) => setA('payloadBase64', e.target.checked)} />
+                Base64
+              </label>
+              <span className="hint m-0">{active.payloadBase64 ? 'Sent as the bytes it decodes to.' : 'JSON or plain text.'}</span>
+            </div>
             <label htmlFor="pulsar-props">Properties</label>
             <textarea id="pulsar-props" rows={2} value={active.props} spellCheck={false} placeholder="source: conduit" onChange={(e) => setA('props', e.target.value)} />
             <div className="hint">
@@ -785,25 +841,47 @@ export default function PulsarPanel() {
               </div>
               <div className="w-md">
                 <label htmlFor="pulsar-delay">Deliver after (ms)</label>
-                <input id="pulsar-delay" value={active.delayMs} inputMode="numeric" placeholder="blank = now" onChange={(e) => setA('delayMs', e.target.value)} />
+                <input id="pulsar-delay" value={active.delayMs} inputMode="numeric" placeholder="blank = now" aria-invalid={delayBad} onChange={(e) => setA('delayMs', e.target.value)} />
               </div>
             </div>
-            <div className="hint">
-              Key routes the message and orders Key_Shared consumers.
-              {Number(active.delayMs) > 0 && ' Delayed messages are only honoured by Shared and Key_Shared subscriptions.'}
+            <div className={`hint ${delayBad ? 'text-bad' : ''}`}>
+              {delayBad ? (
+                'Deliver after is a whole number of milliseconds, or blank.'
+              ) : (
+                <>
+                  Key routes the message and orders Key_Shared consumers.
+                  {Number(delayText) > 0 && ' Delayed messages are only honoured by Shared and Key_Shared subscriptions.'}
+                </>
+              )}
             </div>
             <div className="inline mt-3">
-              <button className="btn-primary" disabled={!topicSet || publishing} onClick={produce}>
-                {publishing ? 'Publishing…' : 'Publish'}
-              </button>
-              <span className="hint m-0">
-                {topicSet ? (
-                  <>
-                    <kbd>{SEND_KEY}</kbd> in the payload also publishes
-                  </>
-                ) : (
-                  'Enter a topic first.'
-                )}
+              {publishing ? (
+                <button className="btn-secondary" title="Stop waiting for the broker" onClick={() => cancelOp(active.id, 'produce')}>
+                  Cancel
+                </button>
+              ) : (
+                <button
+                  className={armed.showsArmed('publish') ? 'btn-primary btn-danger' : 'btn-primary'}
+                  disabled={!!publishBlock}
+                  title={publishBlock || undefined}
+                  onClick={publishClick}
+                  onMouseLeave={armed.disarm}
+                  onBlur={armed.disarm}
+                >
+                  {armed.showsArmed('publish') ? 'Confirm publish' : 'Publish'}
+                </button>
+              )}
+              <span className={`hint m-0 ${publishRisks.length && !publishBlock ? 'text-warn' : ''}`}>
+                {publishBlock ||
+                  (publishRisks.length ? (
+                    <>
+                      To {conn.serviceUrl.trim()}: {publishRisks.join('; ')}. {armed.showsArmed('publish') ? 'Press again to publish.' : 'Publish asks twice.'}
+                    </>
+                  ) : (
+                    <>
+                      <kbd>{SEND_KEY}</kbd> in the payload also publishes
+                    </>
+                  ))}
               </span>
             </div>
             <OutcomeView o={outcomes.produce} secrets={secrets} />
@@ -815,11 +893,17 @@ export default function PulsarPanel() {
             )}
           </div>
 
-          <div hidden={rtab !== 'subs'}>
+          <div hidden={rtab !== 'subs'} role="tabpanel" id="pulsar-view-subs" aria-labelledby="pulsar-tab-subs">
             <div className="inline">
-              <button className="btn-secondary" disabled={!!adminHint || !!outcomes.subs?.busy} onClick={loadSubs}>
-                Load subscriptions
-              </button>
+              {outcomes.subs?.busy ? (
+                <button className="btn-secondary" onClick={() => cancelOp(active.id, 'subs')}>
+                  Cancel
+                </button>
+              ) : (
+                <button className="btn-secondary" disabled={!!adminHint} onClick={loadSubs}>
+                  Load subscriptions
+                </button>
+              )}
               <span className="hint m-0">{adminHint || 'Who consumes this topic, and how far behind they are.'}</span>
             </div>
             <OutcomeView o={outcomes.subs} secrets={secrets} />
@@ -869,27 +953,25 @@ export default function PulsarPanel() {
                         <td className={s.backlog > 0 ? 'text-warn' : undefined}>{s.backlog}</td>
                         <td className={s.consumers === 0 ? 'text-bad' : undefined}>{s.consumers}</td>
                         <td>{s.msgRateOut}/s</td>
-                        <td>{s.lastConsumedTimestamp ? new Date(s.lastConsumedTimestamp).toLocaleString() : '-'}</td>
+                        <td>{s.lastConsumedTimestamp ? fmtWhen(s.lastConsumedTimestamp) : '-'}</td>
                         <td className="nowrap">
                           <button
                             className="btn-secondary btn-sm btn-danger"
                             title={`Skip the whole backlog (${plural(s.backlog, 'message')}) for ${s.name}: those messages are never delivered to it`}
-                            onClick={() =>
-                              subAction.isArmed(`skip:${s.name}`) ? skipBacklog(s.name) : subAction.arm(`skip:${s.name}`)
-                            }
-                            onMouseLeave={subAction.disarm}
-                            onBlur={subAction.disarm}
+                            onClick={() => (armed.isArmed(`skip:${s.name}`) ? skipBacklog(s.name) : armed.arm(`skip:${s.name}`))}
+                            onMouseLeave={armed.disarm}
+                            onBlur={armed.disarm}
                           >
-                            {subAction.showsArmed(`skip:${s.name}`) ? `Confirm: skip ${s.backlog}` : 'Clear backlog'}
+                            {armed.showsArmed(`skip:${s.name}`) ? `Confirm: skip ${s.backlog}` : 'Clear backlog'}
                           </button>{' '}
                           <button
                             className="btn-secondary btn-sm btn-danger"
                             title={`Delete subscription ${s.name}; fails if consumers are still connected`}
-                            onClick={() => (subAction.isArmed(`del:${s.name}`) ? deleteSub(s.name) : subAction.arm(`del:${s.name}`))}
-                            onMouseLeave={subAction.disarm}
-                            onBlur={subAction.disarm}
+                            onClick={() => (armed.isArmed(`del:${s.name}`) ? deleteSub(s.name) : armed.arm(`del:${s.name}`))}
+                            onMouseLeave={armed.disarm}
+                            onBlur={armed.disarm}
                           >
-                            {subAction.showsArmed(`del:${s.name}`) ? 'Confirm delete' : 'Delete'}
+                            {armed.showsArmed(`del:${s.name}`) ? 'Confirm delete' : 'Delete'}
                           </button>
                         </td>
                       </tr>
@@ -900,22 +982,28 @@ export default function PulsarPanel() {
             )}
             {subs && subs.length > 0 && (
               <div className="hint mt-2">
-                Backlog above 0 with no consumers means nobody is reading (stuck or not deployed). A high backlog with consumers
-                attached means they are too slow.
+                Backlog above 0 with no consumers means nobody is reading (stuck or not deployed). A high backlog with consumers attached means they
+                are too slow.{run.partitions ? ` A partitioned topic: its ${run.partitions} partitions added together.` : ''}
               </div>
             )}
           </div>
 
-          <div hidden={rtab !== 'peek'}>
+          <div hidden={rtab !== 'peek'} role="tabpanel" id="pulsar-view-peek" aria-labelledby="pulsar-tab-peek">
             <div className="row">
               <select className="w-sm" value={peekPos} aria-label="Peek from" onChange={(e) => setPeekPos(e.target.value as 'latest' | 'earliest')} title="Read from the newest or the oldest end">
                 <option value="latest">latest</option>
                 <option value="earliest">earliest</option>
               </select>
               <input className="w-xs" value={peekCount} inputMode="numeric" aria-label="How many messages to peek" title="How many messages to read (max 20)" onChange={(e) => setPeekCount(e.target.value)} />
-              <button className="btn-secondary" disabled={!!adminHint || !!outcomes.peek?.busy} onClick={doPeek}>
-                {outcomes.peek?.busy ? 'Peeking…' : 'Peek'}
-              </button>
+              {outcomes.peek?.busy ? (
+                <button className="btn-secondary" onClick={() => cancelOp(active.id, 'peek')}>
+                  Cancel
+                </button>
+              ) : (
+                <button className="btn-secondary" disabled={!!adminHint} onClick={doPeek}>
+                  Peek
+                </button>
+              )}
               <span className="hint grow">{adminHint || 'Reads without consuming: nothing is acked and no subscription is touched.'}</span>
             </div>
             <OutcomeView o={outcomes.peek} secrets={secrets} />
@@ -954,10 +1042,17 @@ export default function PulsarPanel() {
                   </button>
                 </div>
                 <div className="feed">
-                  {peeked.map((m) => (
+                  {peeked.map((m, i) => (
                     <FeedRow
-                      key={m.pos}
-                      channel={`#${m.pos} from ${peekPos}${m.messageId ? ` · ${m.messageId}` : ''}${m.batchSize ? ` · batch of ${m.batchSize}` : ''}`}
+                      key={`${m.partition ?? ''}|${m.pos}|${m.batchIndex ?? ''}|${i}`}
+                      channel={[
+                        `#${m.pos} from ${run.peekFrom ?? 'latest'}`,
+                        m.partition != null ? `partition ${m.partition}` : '',
+                        m.messageId ?? '',
+                        m.batchIndex != null ? `message ${m.batchIndex + 1} of a batch of ${m.batchSize}` : m.batchSize ? `batch of ${m.batchSize}` : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
                       at={m.publishTime ?? undefined}
                       text={m.payload}
                       pretty={m.payloadEncoding !== 'base64'}
@@ -970,15 +1065,9 @@ export default function PulsarPanel() {
             )}
           </div>
 
-          <div hidden={rtab !== 'consume'}>
+          <div hidden={rtab !== 'consume'} role="tabpanel" id="pulsar-view-consume" aria-labelledby="pulsar-tab-consume">
             <div className="row">
-              <LongField
-                className="grow"
-                placeholder="subscription (blank = new, unique)"
-                aria-label="Subscription name"
-                value={active.subscription}
-                onChange={(v) => editConsumeField('subscription', v)}
-              />
+              <LongField className="grow min-field" placeholder="subscription (blank = new, unique)" aria-label="Subscription name" value={active.subscription} onChange={(v) => editConsumeField('subscription', v)} />
               <select className="w-sm" value={active.subType} aria-label="Subscription type" onChange={(e) => editConsumeField('subType', e.target.value)} title="Subscription type">
                 <option>Exclusive</option>
                 <option>Shared</option>
@@ -989,19 +1078,7 @@ export default function PulsarPanel() {
                 <option value="latest">latest</option>
                 <option value="earliest">earliest</option>
               </select>
-              <button
-                className={isConsuming && cs !== 'connecting' ? 'btn-secondary btn-on' : 'btn-primary'}
-                disabled={cs === 'connecting' || (!isConsuming && !!connectBlock)}
-                title={!isConsuming ? connectBlock || undefined : undefined}
-                onClick={() => toggleConsume(active.id)}
-              >
-                {cs === 'connecting' ? 'Connecting…' : isConsuming ? 'Disconnect' : 'Connect'}
-              </button>
-              {cs === 'connecting' && (
-                <button className="btn-ghost btn-sm" title="Stop connecting" onClick={() => toggleConsume(active.id)}>
-                  Cancel
-                </button>
-              )}
+              <ConnectButton state={activeState} consuming={isConsuming} connectBlock={connectBlock} onToggle={() => toggleConsume(active.id)} />
             </div>
             {typedSub && (
               <div className="mt-2">
@@ -1017,7 +1094,7 @@ export default function PulsarPanel() {
                     type="checkbox"
                     checked={joinConfirmed}
                     onChange={(e) => {
-                      if (esRefs.current.get(active.id)) toggleConsume(active.id);
+                      if (streaming(active.id)) toggleConsume(active.id);
                       setJoinOk((m) => ({ ...m, [active.id]: e.target.checked ? typedSub : '' }));
                     }}
                   />
@@ -1025,112 +1102,80 @@ export default function PulsarPanel() {
                 </label>
               </div>
             )}
-            <input
-              className="mt-2"
-              placeholder="Live filter: only show messages containing this (blank = all)"
-              aria-label="Live filter"
-              value={active.filter}
-              spellCheck={false}
-              onChange={(e) => setA('filter', e.target.value)}
-            />
-            <div className="inline mt-2">
-              <ConnPill state={cs} text={connText} />
-              <span className="hint m-0">
-                {!isConsuming && connectBlock
-                  ? connectBlock
-                  : live
-                    ? `Filtering on "${live}": only what is shown changes. Every message is still received and acked.`
-                    : 'Other tabs keep streaming in the background.'}
+            <button type="button" className="disclosure mt-2" aria-expanded={protoOpen} onClick={() => setProtoOpen((o) => !o)}>
+              <span className={`caret ${protoOpen ? 'open' : ''}`} aria-hidden>
+                ▶
               </span>
-            </div>
-            {cs === 'error' && (
-              <OutcomeView
-                o={{ ok: false, text: csMsg, detail: connState[active.id]?.detail, log: connState[active.id]?.log }}
-                secrets={secrets}
-              />
-            )}
-            {rawFeed.length === 0 && (
-              <Empty
-                className="mt-3"
-                icon="⇣"
-                title="No messages yet"
-                hint={
-                  cs === 'live' ? (
-                    <>
-                      Connected. Messages published to this topic appear here; press <kbd>Publish</kbd> on the Publish tab to
-                      check the path end to end.
-                    </>
-                  ) : (
-                    <>
-                      Set a topic such as <code>persistent://public/default/my-topic</code> and press <kbd>Connect</kbd>.
-                    </>
-                  )
-                }
-              />
-            )}
-            {rawFeed.length > 0 && (
-              <>
-                <div className="feed-head">
-                  <span className="count">
-                    {filtering ? `${feed.length} / ${rawFeed.length} messages` : plural(rawFeed.length, 'message')}
-                  </span>
-                  <input
-                    className="grow"
-                    placeholder="Filter messages"
-                    aria-label="Filter messages"
-                    value={feedFilter[active.id] ?? ''}
-                    spellCheck={false}
-                    onChange={(e) => setFeedFilter((f) => ({ ...f, [active.id]: e.target.value }))}
-                  />
-                  <span className="spacer" />
-                  <button
-                    className="btn-ghost btn-sm"
-                    title="Save the messages shown (with the filters applied) as a JSON file"
-                    onClick={() => downloadJson('pulsar', 'feed', feed)}
-                  >
-                    Export JSON
-                  </button>
-                  <button
-                    className="btn-ghost btn-sm"
-                    title="Discard the messages received so far"
-                    onClick={() => setFeeds((f) => ({ ...f, [active.id]: [] }))}
-                  >
-                    Clear
-                  </button>
+              Decode payloads as Protobuf
+              {(active.protoType ?? '').trim() && <span className="count">({(active.protoType ?? '').trim()})</span>}
+            </button>
+            {protoOpen && (
+              <div className="refl-box">
+                <div className="conn-row mt-0">
+                  <div className="grow">
+                    <label className="field-first" htmlFor="pulsar-proto-file">
+                      .proto file
+                    </label>
+                    <LongField id="pulsar-proto-file" value={active.protoFile ?? ''} spellCheck={false} placeholder="~/proto/orders.proto" onChange={(v) => editConsumeField('protoFile', v)} />
+                  </div>
+                  <div className="grow">
+                    <label className="field-first" htmlFor="pulsar-proto-type">
+                      Message type
+                    </label>
+                    <LongField id="pulsar-proto-type" value={active.protoType ?? ''} spellCheck={false} placeholder="shop.OrderCreated" onChange={(v) => editConsumeField('protoType', v)} />
+                  </div>
                 </div>
-                <div className="feed">
-                  {feed.map((m, i) =>
-                    isWarning(m) ? (
-                      <FeedRow
-                        key={`w|${m.at}|${i}`}
-                        channel={<span className="text-warn">warning</span>}
-                        at={m.at}
-                        text={m.warning}
-                        tone="ws-sys"
-                        pretty={false}
-                      />
-                    ) : (
-                      <FeedRow
-                        key={`${m.at}|${m.topic ?? ''}|${m.messageId}`}
-                        channel={m.topic && m.topic !== active.topic.trim() ? `${m.messageId} · ${m.topic}` : m.messageId}
-                        at={m.at}
-                        text={m.payload}
-                        pretty={m.payloadEncoding !== 'base64'}
-                        meta={msgMeta(m)}
-                        copy
-                      />
-                    ),
-                  )}
-                </div>
-              </>
+                <div className="hint">Binary payloads are shown as that message in JSON; the Schema Registry framing is taken off first. Its imports are looked for next to it.</div>
+              </div>
             )}
+            <StreamStatus state={activeState} consuming={isConsuming} connectBlock={connectBlock} secrets={secrets} />
+            <LiveFeed<PMsg>
+              system="pulsar"
+              noun="message"
+              entries={rawFeed}
+              dropped={fell}
+              filter={active.filter}
+              onFilter={(v) => setA('filter', v)}
+              match={matchesFilter}
+              record={(m) => (
+                <FeedRow
+                  key={`${m.at}|${m.topic ?? ''}|${m.messageId}`}
+                  channel={m.topic && m.topic !== active.topic.trim() ? `${m.messageId} · ${m.topic}` : m.messageId}
+                  at={m.at}
+                  text={m.payload}
+                  pretty={m.payloadEncoding !== 'base64'}
+                  meta={msgMeta(m)}
+                  copy
+                />
+              )}
+              emptyHint={
+                cs === 'live' ? (
+                  <>
+                    Connected. Messages published to this topic appear here; press <kbd>Publish</kbd> on the Publish tab to check the path end to end.
+                  </>
+                ) : (
+                  <>
+                    Set a topic such as <code>{TOPIC_PREFIX}my-topic</code> and press <kbd>Connect</kbd>.
+                  </>
+                )
+              }
+              // the filter only hides: every message was received and acked all the same
+              notes={active.filter.trim() && <div className="hint">Only what is shown changes: every message is still received and acked.</div>}
+              onClear={() => clearFeed(active.id)}
+            />
           </div>
 
-          <div hidden={rtab !== 'stats'}>
+          <div hidden={rtab !== 'stats'} role="tabpanel" id="pulsar-view-stats" aria-labelledby="pulsar-tab-stats">
             <div className="inline">
-              <button className="btn-secondary" disabled={!!adminHint || !!outcomes.stats?.busy} onClick={loadStats}>
-                Load stats
-              </button>
+              {outcomes.stats?.busy ? (
+                <button className="btn-secondary" onClick={() => cancelOp(active.id, 'stats')}>
+                  Cancel
+                </button>
+              ) : (
+                <button className="btn-secondary" disabled={!!adminHint} onClick={loadStats}>
+                  Load stats
+                </button>
+              )}
               <span className="hint m-0">{adminHint || 'Rates, backlog and subscriptions for this topic.'}</span>
               {statsText && (
                 <button className="btn-ghost btn-sm spacer" title="Discard the loaded stats" onClick={() => patchRun(active.id, () => ({ stats: undefined }))}>

@@ -178,7 +178,7 @@ fn padding(name: &str) -> Result<Pad, String> {
 }
 
 fn block_aligned(data: &[u8]) -> Result<(), String> {
-    if data.len() % 16 == 0 {
+    if data.len().is_multiple_of(16) {
         Ok(())
     } else {
         Err(format!(

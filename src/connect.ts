@@ -36,6 +36,8 @@ export async function callConnect(opts: {
   headers: Record<string, string>;
   timeoutMs: number;
   signal?: AbortSignal;
+  /** accept any TLS certificate (a self-signed dev server) */
+  insecure?: boolean;
 }): Promise<CallResult> {
   // Connect's own headers replace any the caller typed in another case (`Content-Type`)
   const own = new Set(['content-type', 'connect-protocol-version']);
@@ -55,6 +57,7 @@ export async function callConnect(opts: {
       bodyKind: 'raw',
       body: opts.body.trim() || '{}',
       timeoutMs: opts.timeoutMs,
+      insecure: opts.insecure || undefined,
     }),
   }).then(async (x) => {
     const raw = await x.text();

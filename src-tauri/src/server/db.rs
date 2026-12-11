@@ -33,7 +33,32 @@ const MONGO_SELECT_TIMEOUT: Duration = Duration::from_secs(8);
 pub fn routes() -> Router {
     Router::new()
         .route("/query", post(query))
+        .route("/cancel", post(cancel))
         .route("/schema", post(schema))
+        .route("/columns", post(columns))
+}
+
+/// Queries the window may still cancel, by the id it gave each: notified, the run is dropped,
+/// which asks the database to stop it (see [`PgCancel`], [`Kill`]).
+static RUNNING: once_cell::sync::Lazy<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>> =
+    once_cell::sync::Lazy::new(Default::default);
+
+fn running() -> std::sync::MutexGuard<'static, HashMap<String, Arc<tokio::sync::Notify>>> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Deserialize)]
+struct CancelReq {
+    id: Option<String>,
+}
+
+/// Stop the query the window started with `id`. `cancelled: false` when it had already ended.
+async fn cancel(Json(req): Json<CancelReq>) -> Json<Value> {
+    let found = req.id.as_deref().and_then(|id| running().remove(id));
+    if let Some(n) = &found {
+        n.notify_one();
+    }
+    Json(json!({ "ok": true, "cancelled": found.is_some() }))
 }
 
 #[derive(Deserialize)]
@@ -47,6 +72,8 @@ struct QueryReq {
     driver: Option<String>,
     url: Option<String>,
     query: Option<String>,
+    /// The window's own id for this run, for `/cancel`.
+    id: Option<String>,
 }
 
 /// What a query produced: rows (with their columns in SELECT order), or a count of affected rows.
@@ -59,6 +86,8 @@ struct Out {
     truncated: bool,
     total: Option<u64>,
     affected: Option<u64>,
+    /// Something to know about how it ran ("no database in the URL: using test").
+    note: Option<String>,
 }
 
 impl Out {
@@ -70,6 +99,7 @@ impl Out {
             truncated: false,
             total: None,
             affected: Some(n),
+            note: None,
         }
     }
 
@@ -84,6 +114,7 @@ impl Out {
             truncated,
             total: None,
             affected: None,
+            note: None,
         }
     }
 }
@@ -106,11 +137,27 @@ async fn within<T>(
 }
 
 fn timeout_hint(driver: &str, limit: Duration) -> String {
-    let s = limit.as_secs();
-    if driver == "postgres" {
-        format!("Stopped after {s} s, and Postgres was asked to cancel the query. Narrow it (a WHERE clause, a LIMIT) or run it closer to the data.")
-    } else {
-        format!("Stopped after {s} s and the connection was closed; the server may still finish the statement on its own. Narrow it (a WHERE clause, a LIMIT) or run it closer to the data.")
+    format!(
+        "Stopped after {} s{} Narrow it (a WHERE clause, a LIMIT) or run it closer to the data.",
+        limit.as_secs(),
+        stop_note(driver)
+    )
+}
+
+/// What Cancel did, by driver: a statement that had already written keeps what it wrote.
+fn cancel_text(driver: &str) -> &'static str {
+    match driver {
+        "mongodb" => "Cancelled: no longer waited for. MongoDB stops a find or aggregate on its own within 60 s; a command may still finish on the server.",
+        _ => "Cancelled: the database was asked to stop the statement. One that had already finished still counts.",
+    }
+}
+
+/// What a query stopped on the way (a timeout, Cancel) leaves on the server, by driver.
+fn stop_note(driver: &str) -> &'static str {
+    match driver {
+        "postgres" | "mysql" | "clickhouse" => ", and the database was asked to cancel the statement.",
+        "mongodb" => "; MongoDB stops a find or aggregate on its own within 60 s, but a command may still finish on the server.",
+        _ => "; the server may still finish it on its own.",
     }
 }
 
@@ -193,7 +240,7 @@ async fn schema(Json(req): Json<SchemaReq>) -> Json<Value> {
     } else {
         let run = async {
             match driver.as_str() {
-                "clickhouse" => ch_query(&url, what, 100_000).await.map(|r| {
+                "clickhouse" => ch_query(&url, what, 100_000, false).await.map(|r| {
                     r.data
                         .iter()
                         .filter_map(|x| x.get("name").and_then(|v| v.as_str()).map(String::from))
@@ -220,18 +267,283 @@ async fn schema(Json(req): Json<SchemaReq>) -> Json<Value> {
                 }),
                 bytes,
             });
+            let refs: Vec<String> = tables.iter().map(|t| table_ref(&driver, t)).collect();
             Json(
-                json!({ "ok": true, "tables": tables, "durationMs": attempt.elapsed_ms(), "log": log }),
+                json!({ "ok": true, "tables": tables, "refs": refs, "durationMs": attempt.elapsed_ms(), "log": log }),
             )
         }
         Err(e) => fail(&attempt, &driver, &url, e).await,
     }
 }
 
-async fn query(Json(req): Json<QueryReq>) -> Json<Value> {
+/// A listed table as SQL names it, quoted for the driver so mixed case and odd characters
+/// work: `"schema"."Table"` on Postgres (the list shows `schema.table`, or the bare name in
+/// public), `` `t-1` `` on MySQL and ClickHouse; a MongoDB collection as it is.
+fn table_ref(driver: &str, listed: &str) -> String {
+    let dq = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let bq = |s: &str| format!("`{}`", s.replace('`', "``"));
+    match driver {
+        // the schema list splits at the first dot: a schema name with a dot is rare, a table's not
+        "postgres" => match listed.split_once('.') {
+            Some((schema, table)) => format!("{}.{}", dq(schema), dq(table)),
+            None => dq(listed),
+        },
+        "mysql" | "clickhouse" => bq(listed),
+        _ => listed.to_string(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ColumnsReq {
+    driver: Option<String>,
+    url: Option<String>,
+    /// The table (or collection) as the schema list named it.
+    table: Option<String>,
+}
+
+/// One table's columns: name, type, whether it takes NULL, its default and key, in table order.
+/// MongoDB has no columns: the fields of up to 100 documents, with the types seen in each.
+async fn columns(Json(req): Json<ColumnsReq>) -> Json<Value> {
     let driver = req.driver.unwrap_or_default();
     let url = req.url.unwrap_or_default().trim().to_string();
-    let query = req.query.unwrap_or_default();
+    let table = req.table.unwrap_or_default();
+    let attempt = Attempt::start(
+        &format!("COLUMNS ({driver})"),
+        &shown_url(&url),
+        HashMap::new(),
+        Value::from(table.clone()),
+        table.len(),
+    );
+    let res = if url.is_empty() || table.is_empty() {
+        Err(DbErr::input("a connection url and a table are needed"))
+    } else {
+        within(QUERY_TIMEOUT, &driver, table_columns(&driver, &url, &table)).await
+    };
+    match res {
+        Ok(cols) => {
+            let log = attempt.succeeded(Reply {
+                status: 0,
+                headers: &HashMap::new(),
+                trailers: None,
+                body: json!({ "count": cols.len() }),
+                bytes: 0,
+            });
+            Json(
+                json!({ "ok": true, "table": table, "columns": cols, "durationMs": attempt.elapsed_ms(), "log": log }),
+            )
+        }
+        Err(e) => fail(&attempt, &driver, &url, e).await,
+    }
+}
+
+async fn table_columns(driver: &str, url: &str, table: &str) -> Result<Vec<Value>, DbErr> {
+    let col = |name: &Value, ty: &Value, nullable: Value, default: &Value, key: &Value| json!({ "name": name, "type": ty, "nullable": nullable, "default": default, "key": key });
+    let rows_of = |out: Out| out.rows;
+    match driver {
+        "postgres" => {
+            let (schema, name) = table.split_once('.').unwrap_or(("public", table));
+            let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
+            let sql = format!(
+                "select c.column_name, c.data_type, c.udt_name, c.is_nullable, c.column_default, \
+                 (select string_agg(tc.constraint_type, ', ') from information_schema.key_column_usage k \
+                  join information_schema.table_constraints tc on tc.constraint_name = k.constraint_name \
+                  and tc.table_schema = k.table_schema where k.table_schema = c.table_schema \
+                  and k.table_name = c.table_name and k.column_name = c.column_name) as key \
+                 from information_schema.columns c where c.table_schema = {} and c.table_name = {} \
+                 order by c.ordinal_position",
+                lit(schema),
+                lit(name)
+            );
+            let rows = rows_of(pg_run(url, &sql, true).await?);
+            Ok(rows
+                .iter()
+                .map(|r| {
+                    // a user-defined or array type reads better by its own name (citext, _int4)
+                    let ty = if matches!(r["data_type"].as_str(), Some("USER-DEFINED" | "ARRAY")) {
+                        &r["udt_name"]
+                    } else {
+                        &r["data_type"]
+                    };
+                    col(
+                        &r["column_name"],
+                        ty,
+                        json!(r["is_nullable"] == "YES"),
+                        &r["column_default"],
+                        &r["key"],
+                    )
+                })
+                .collect())
+        }
+        "mysql" => {
+            let lit = |s: &str| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"));
+            let sql = format!(
+                "select column_name as name, column_type as type, is_nullable as nullable, column_default as dflt, column_key as k, extra \
+                 from information_schema.columns where table_schema = database() and table_name = {} order by ordinal_position",
+                lit(table)
+            );
+            let rows = rows_of(my_run(url, &sql, true).await?);
+            Ok(rows
+                .iter()
+                .map(|r| {
+                    let key = match (r["k"].as_str(), r["extra"].as_str()) {
+                        (Some(k), Some(x)) if !k.is_empty() && !x.is_empty() => {
+                            json!(format!("{k}, {x}"))
+                        }
+                        (Some(k), _) if !k.is_empty() => json!(k),
+                        (_, Some(x)) if !x.is_empty() => json!(x),
+                        _ => Value::Null,
+                    };
+                    col(
+                        &r["name"],
+                        &r["type"],
+                        json!(r["nullable"] == "YES"),
+                        &r["dflt"],
+                        &key,
+                    )
+                })
+                .collect())
+        }
+        "clickhouse" => {
+            let rows = rows_of(
+                ch_run(
+                    url,
+                    &format!("DESCRIBE TABLE {}", table_ref("clickhouse", table)),
+                    true,
+                )
+                .await?,
+            );
+            Ok(rows
+                .iter()
+                .map(|r| {
+                    let ty = r["type"].as_str().unwrap_or_default();
+                    let dflt = match (r["default_type"].as_str(), r["default_expression"].as_str())
+                    {
+                        (Some(k), Some(e)) if !k.is_empty() => json!(format!("{k} {e}")),
+                        _ => Value::Null,
+                    };
+                    col(
+                        &r["name"],
+                        &r["type"],
+                        json!(ty.starts_with("Nullable(")),
+                        &dflt,
+                        &Value::Null,
+                    )
+                })
+                .collect())
+        }
+        "mongodb" => {
+            let (db, _) = mongo_db(url).await?;
+            let coll = db.collection::<mongodb::bson::Document>(table);
+            let mut cursor = coll
+                .find(mongodb::bson::Document::new())
+                .limit(100)
+                .max_time(QUERY_TIMEOUT)
+                .await
+                .map_err(|e| mongo_err("query", &e, url))?;
+            // field → (types seen, documents that have it), in the order first seen
+            let mut order: Vec<String> = Vec::new();
+            let mut seen: HashMap<String, (Vec<String>, usize)> = HashMap::new();
+            let mut n = 0usize;
+            while let Some(d) = cursor
+                .try_next()
+                .await
+                .map_err(|e| mongo_err("query", &e, url))?
+            {
+                n += 1;
+                for (k, v) in d.iter() {
+                    let e = seen.entry(k.clone()).or_insert_with(|| {
+                        order.push(k.clone());
+                        (Vec::new(), 0)
+                    });
+                    let t = bson_type(v);
+                    if !e.0.contains(&t) {
+                        e.0.push(t);
+                    }
+                    e.1 += 1;
+                }
+            }
+            Ok(order
+                .iter()
+                .map(|k| {
+                    let (types, count) = &seen[k];
+                    let key = if k == "_id" {
+                        json!("_id")
+                    } else {
+                        Value::Null
+                    };
+                    col(
+                        &json!(k),
+                        &json!(types.join(" | ")),
+                        json!(*count < n),
+                        &Value::Null,
+                        &key,
+                    )
+                })
+                .collect())
+        }
+        other => Err(DbErr::input(format!("unknown driver {other}"))),
+    }
+}
+
+/// A BSON value's type as MongoDB names it.
+fn bson_type(v: &mongodb::bson::Bson) -> String {
+    use mongodb::bson::Bson;
+    match v {
+        Bson::Double(_) => "double",
+        Bson::String(_) => "string",
+        Bson::Array(_) => "array",
+        Bson::Document(_) => "object",
+        Bson::Boolean(_) => "bool",
+        Bson::Null => "null",
+        Bson::RegularExpression(_) => "regex",
+        Bson::Int32(_) => "int",
+        Bson::Int64(_) => "long",
+        Bson::Timestamp(_) => "timestamp",
+        Bson::Binary(_) => "binData",
+        Bson::ObjectId(_) => "objectId",
+        Bson::DateTime(_) => "date",
+        Bson::Decimal128(_) => "decimal",
+        _ => "other",
+    }
+    .to_string()
+}
+
+async fn query(Json(req): Json<QueryReq>) -> Json<Value> {
+    let driver = req.driver.unwrap_or_default();
+    let run = run_query(
+        driver.clone(),
+        req.url.unwrap_or_default().trim().to_string(),
+        req.query.unwrap_or_default(),
+        false,
+    );
+    let Some(id) = req.id.filter(|i| !i.is_empty()) else {
+        return run.await;
+    };
+    let stop = Arc::new(tokio::sync::Notify::new());
+    running().insert(id.clone(), stop.clone());
+    let out = tokio::select! {
+        out = run => out,
+        // dropping the run asks the database to stop the statement
+        _ = stop.notified() => Json(json!({
+            "ok": false,
+            "cancelled": true,
+            "stage": "query",
+            "error": cancel_text(&driver),
+        })),
+    };
+    running().remove(&id);
+    out
+}
+
+/// Run `query` and answer as the panel's query endpoint does. With `read_only`, the query must
+/// be one that only reads (see [`read_only_refusal`]) and runs where the database itself
+/// refuses writes: a read-only transaction, or ClickHouse's `readonly` setting.
+pub(crate) async fn run_query(
+    driver: String,
+    url: String,
+    query: String,
+    read_only: bool,
+) -> Json<Value> {
     let attempt = Attempt::start(
         &format!("QUERY ({driver})"),
         &shown_url(&url),
@@ -239,17 +551,24 @@ async fn query(Json(req): Json<QueryReq>) -> Json<Value> {
         Value::from(query.clone()),
         query.len(),
     );
+    let refused = if read_only {
+        read_only_refusal(&driver, &query)
+    } else {
+        None
+    };
     let res: Result<Out, DbErr> = if url.is_empty() {
         Err(DbErr::input("missing connection url"))
     } else if query.trim().is_empty() {
         Err(DbErr::input("empty query"))
+    } else if let Some(why) = refused {
+        Err(DbErr::input(why))
     } else {
         let run = async {
             match driver.as_str() {
-                "clickhouse" => ch_run(&url, &query).await,
-                "postgres" => pg_run(&url, &query).await,
-                "mysql" => my_run(&url, &query).await,
-                "mongodb" => mongo_run(&url, &query).await,
+                "clickhouse" => ch_run(&url, &query, read_only).await,
+                "postgres" => pg_run(&url, &query, read_only).await,
+                "mysql" => my_run(&url, &query, read_only).await,
+                "mongodb" => mongo_run(&url, &query, read_only).await,
                 other => Err(DbErr::input(format!("unknown driver {other}"))),
             }
         };
@@ -280,6 +599,7 @@ async fn query(Json(req): Json<QueryReq>) -> Json<Value> {
                 "totalRows": out.total,
                 "affected": out.affected,
                 "truncated": out.truncated,
+                "note": out.note,
                 "durationMs": attempt.elapsed_ms(),
                 "log": log,
             }))
@@ -540,7 +860,12 @@ fn ch_error_text(lines: &[String]) -> String {
         .join("\n")
 }
 
-async fn ch_query(raw_url: &str, sql: &str, max_rows: usize) -> Result<ChResult, DbErr> {
+async fn ch_query(
+    raw_url: &str,
+    sql: &str,
+    max_rows: usize,
+    read_only: bool,
+) -> Result<ChResult, DbErr> {
     let mut u = Url::parse(raw_url).map_err(|e| DbErr::input(attempt::describe(&e)))?;
     let db = {
         let p = u.path().trim_start_matches('/');
@@ -562,9 +887,18 @@ async fn ch_query(raw_url: &str, sql: &str, max_rows: usize) -> Result<ChResult,
     let _ = u.set_username("");
     let _ = u.set_password(None);
     let origin = u.origin().ascii_serialization();
+    // its own id, so a query stopped on the way can be killed by it
+    let query_id = uuid::Uuid::new_v4().to_string();
+    // readonly=2: no writes and no DDL, while the settings this request sends still apply;
     let endpoint = format!(
-        "{origin}/?database={}&default_format={CH_FORMAT}",
-        urlenc(&db)
+        "{origin}/?query_id={query_id}&database={}&default_format={CH_FORMAT}{}",
+        urlenc(&db),
+        // and a time limit the server keeps: it does not stop a query when the client goes away
+        if read_only {
+            "&readonly=2&max_execution_time=60"
+        } else {
+            ""
+        }
     );
 
     let client = reqwest::Client::builder()
@@ -583,8 +917,42 @@ async fn ch_query(raw_url: &str, sql: &str, max_rows: usize) -> Result<ChResult,
         .as_millis() as u64,
         ..DbErr::of(stage, &e.without_url())
     };
+    // a query still running when this is dropped is killed by its id, as the same user
+    let kill = {
+        let (client, origin, user, pass, id) = (
+            client.clone(),
+            origin.clone(),
+            user.clone(),
+            pass.clone(),
+            query_id.clone(),
+        );
+        Kill(Some(Box::pin(async move {
+            let _ = client
+                .post(format!("{origin}/"))
+                .header("X-ClickHouse-User", user)
+                .header("X-ClickHouse-Key", pass)
+                .body(format!("KILL QUERY WHERE query_id = '{id}' ASYNC"))
+                .send()
+                .await;
+        })))
+    };
+    let res = ch_send(&client, &endpoint, &user, &pass, sql, max_rows, &net).await;
+    kill.disarm();
+    res
+}
+
+/// Sends `sql` and reads its answer (see [`ch_query`]).
+async fn ch_send(
+    client: &reqwest::Client,
+    endpoint: &str,
+    user: &str,
+    pass: &str,
+    sql: &str,
+    max_rows: usize,
+    net: &(dyn Fn(&'static str, reqwest::Error) -> DbErr + Sync),
+) -> Result<ChResult, DbErr> {
     let resp = client
-        .post(&endpoint)
+        .post(endpoint)
         .header("X-ClickHouse-User", user)
         .header("X-ClickHouse-Key", pass)
         .body(sql.to_string())
@@ -619,8 +987,8 @@ async fn ch_query(raw_url: &str, sql: &str, max_rows: usize) -> Result<ChResult,
     ch_parse(&format, &lines, more)
 }
 
-async fn ch_run(url: &str, query: &str) -> Result<Out, DbErr> {
-    let r = ch_query(url, query, ROWS_MAX).await?;
+async fn ch_run(url: &str, query: &str, read_only: bool) -> Result<Out, DbErr> {
+    let r = ch_query(url, query, ROWS_MAX, read_only).await?;
     if let Some(text) = r.text {
         return Ok(ch_text_out(&text, r.more));
     }
@@ -777,8 +1145,10 @@ fn pg_kv_pairs(raw: &str) -> Result<Vec<(&str, String, &str)>, String> {
                         break;
                     }
                     Some(b'\\') if i + 1 < b.len() => {
-                        value.push(b[i + 1] as char);
-                        i += 2;
+                        // the character escaped, whole: it may take more than one byte
+                        let c = raw[i + 1..].chars().next().unwrap_or_default();
+                        value.push(c);
+                        i += 1 + c.len_utf8();
                     }
                     Some(_) => {
                         let c = raw[i..].chars().next().unwrap_or_default();
@@ -834,6 +1204,8 @@ fn pg_tls(target: &PgTarget) -> Result<tokio_postgres_rustls::MakeRustlsConnect,
             }
         }
     }
+    // ring, as installed in `serve` (see the note there)
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls_err = |e: rustls::Error| DbErr::input(format!("TLS could not be set up: {e}"));
     let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
@@ -999,6 +1371,26 @@ impl Drop for PgCancel {
     }
 }
 
+/// Runs its stop request if dropped while armed: a MySQL or ClickHouse statement stopped by
+/// [`within`] or Cancel would otherwise keep running on the server after its connection is gone.
+struct Kill(Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>);
+
+impl Kill {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Kill {
+    fn drop(&mut self) {
+        if let Some(stop) = self.0.take() {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(stop);
+            }
+        }
+    }
+}
+
 async fn pg_connect(url: &str) -> Result<Pg, DbErr> {
     let target = pg_target(url).map_err(DbErr::input)?;
     let tls = pg_tls(&target)?;
@@ -1036,15 +1428,79 @@ async fn pg_schema(url: &str) -> Result<Vec<String>, DbErr> {
         .collect())
 }
 
-async fn pg_run(url: &str, query: &str) -> Result<Out, DbErr> {
+async fn pg_run(url: &str, query: &str, read_only: bool) -> Result<Out, DbErr> {
     let mut pg = pg_connect(url).await?;
+    if read_only {
+        // the transaction is never committed: closing the connection rolls it back
+        if let Err(e) = pg.client.batch_execute("BEGIN TRANSACTION READ ONLY").await {
+            return Err(pg.err("query", &e).await);
+        }
+    }
     let cancel = PgCancel(Some((pg.client.cancel_token(), pg.tls.clone())));
-    let res = pg_rows(&pg.client, query).await;
+    let res = match pg_rows(&pg.client, query).await {
+        // a script of several statements cannot be prepared: it runs as one simple query
+        Err(e) if !read_only && pg_is_script(&e) => pg_script(&pg.client, query).await,
+        r => r,
+    };
     cancel.disarm();
     match res {
         Ok(out) => Ok(out),
         Err(e) => Err(pg.err("query", &e).await),
     }
+}
+
+/// Whether Postgres refused to prepare `query` because it holds more than one statement.
+fn pg_is_script(e: &tokio_postgres::Error) -> bool {
+    e.as_db_error().is_some_and(|d| {
+        d.message()
+            .contains("cannot insert multiple commands into a prepared statement")
+    })
+}
+
+/// Several statements run in one go, in one implicit transaction unless the script says
+/// otherwise: the last one's result is shown, its values as the text Postgres sends (the
+/// simple protocol has no types).
+async fn pg_script(
+    client: &tokio_postgres::Client,
+    query: &str,
+) -> Result<Out, tokio_postgres::Error> {
+    use tokio_postgres::SimpleQueryMessage as M;
+    let mut statements = 0usize;
+    let mut last = Out::affected(0);
+    let mut names: Vec<String> = Vec::new();
+    let mut rows: Vec<Value> = Vec::new();
+    for m in client.simple_query(query).await? {
+        match m {
+            M::RowDescription(cols) => {
+                names = unique_names(cols.iter().map(|c| c.name().to_string()));
+                rows.clear();
+            }
+            M::Row(r) => {
+                if rows.len() <= ROWS_MAX {
+                    let obj: serde_json::Map<String, Value> = names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| (n.clone(), r.get(i).map_or(Value::Null, Value::from)))
+                        .collect();
+                    rows.push(Value::Object(obj));
+                }
+            }
+            M::CommandComplete(n) => {
+                statements += 1;
+                last = if names.is_empty() {
+                    Out::affected(n)
+                } else {
+                    Out::capped(std::mem::take(&mut names), std::mem::take(&mut rows))
+                };
+            }
+            _ => {}
+        }
+    }
+    last.note = Some(format!(
+        "Ran {statements} statements in one go; this is the last one's result{}. Each Run opens its own connection, so SET, BEGIN and temporary tables last for that Run only.",
+        if last.affected.is_none() { ", its values as text" } else { "" }
+    ));
+    Ok(last)
 }
 
 /// Runs `query` and reads at most [`ROWS_MAX`] + 1 rows; the rest are never read (the
@@ -1101,6 +1557,518 @@ fn pg_row_to_json(row: &tokio_postgres::Row, names: &[String]) -> Value {
     Value::Object(obj)
 }
 
+/// The largest integer a JavaScript number holds exactly (2^53 - 1).
+const JS_SAFE_INT: u64 = 9_007_199_254_740_991;
+
+/// `v` with every integer a JavaScript number cannot hold exactly turned into its decimal text,
+/// nested ones included (JSON columns, documents). The UI parses results as JSON, which would
+/// silently round a 64-bit id such as `1234567890123456789` to `1234567890123456800`; as text
+/// every digit survives. Integers within range stay numbers.
+pub(crate) fn js_safe(v: Value) -> Value {
+    safe_with(v, &|text| Value::String(text))
+}
+
+/// `v` with every integer beyond a JavaScript number's range passed to `wrap` as its text.
+fn safe_with(v: Value, wrap: &dyn Fn(String) -> Value) -> Value {
+    match v {
+        Value::Number(n) => {
+            let too_big = n.as_u64().is_some_and(|u| u > JS_SAFE_INT)
+                || n.as_i64().is_some_and(|i| i.unsigned_abs() > JS_SAFE_INT);
+            if too_big {
+                wrap(n.to_string())
+            } else {
+                Value::Number(n)
+            }
+        }
+        Value::Array(a) => Value::Array(a.into_iter().map(|v| safe_with(v, wrap)).collect()),
+        Value::Object(o) => Value::Object(
+            o.into_iter()
+                .map(|(k, v)| (k, safe_with(v, wrap)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// SQL statements that only read; anything else is refused before it reaches the database.
+const SQL_READ_VERBS: [&str; 8] = [
+    "select", "with", "show", "explain", "describe", "desc", "values", "table",
+];
+
+/// MongoDB commands that only read: one list with the panel's (`src/mongo-reads.json`).
+static MONGO_READ_COMMANDS: once_cell::sync::Lazy<Vec<String>> = once_cell::sync::Lazy::new(|| {
+    let file: Value = serde_json::from_str(include_str!("../../../src/mongo-reads.json"))
+        .expect("src/mongo-reads.json is valid JSON");
+    file["commands"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| c.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+});
+
+/// Why `query` may not run as a read, or `None` when it may. The database's own read-only mode
+/// is the guard that counts; this refuses early, with a reason, what it would refuse anyway, and
+/// what it would not: DDL (which MySQL commits outside any transaction), `SELECT … INTO` (a new
+/// table, or a file on the server), `EXPLAIN ANALYZE` (which runs the statement), MySQL's
+/// executable comments, and Mongo's `$out` and `$merge`.
+///
+/// Known gap: a function defined in the database that writes through a back door (its own
+/// dblink call, an extension) is not seen here. Left so because only the database knows what its
+/// functions do; a read-only database user is the complete guard.
+pub(crate) fn read_only_refusal(driver: &str, query: &str) -> Option<String> {
+    if driver == "mongodb" {
+        let q: Value = serde_json::from_str(query).ok()?; // invalid JSON fails later, with why
+        if let Some(name) = q
+            .get("command")
+            .and_then(Value::as_object)
+            .and_then(|c| c.keys().next())
+        {
+            if !MONGO_READ_COMMANDS.contains(&name.to_lowercase()) {
+                return Some(format!("the MongoDB command {name} is not a read"));
+            }
+        }
+        // what writes, and what runs JavaScript on the server (it can hold it for as long as
+        // the script likes), at any depth
+        fn refused(v: &Value) -> Option<&'static str> {
+            match v {
+                Value::Object(o) => o.iter().find_map(|(k, v)| match k.as_str() {
+                    "$out" | "$merge" => Some("$out and $merge write; a read cannot use them"),
+                    "$where" | "$function" | "$accumulator" => {
+                        Some("$where, $function and $accumulator run JavaScript on the server; a read cannot use them")
+                    }
+                    _ => refused(v),
+                }),
+                Value::Array(a) => a.iter().find_map(refused),
+                _ => None,
+            }
+        }
+        return refused(&q).map(str::to_string);
+    }
+    let lower = query.to_lowercase();
+    // MySQL runs `/*! … */` and MariaDB `/*M! … */` as code, outside what the first word shows
+    let squeezed: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    if squeezed.contains("/*!") || squeezed.contains("/*m!") {
+        return Some("executable comments (/*! … */, /*M! … */) are not allowed in a read".into());
+    }
+    // the first word after comments, spaces and opening brackets
+    let mut rest = lower.as_str();
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+        if let Some(r) = rest.strip_prefix("--").or_else(|| rest.strip_prefix('#')) {
+            rest = r.split_once('\n').map(|(_, r)| r).unwrap_or("");
+        } else if let Some(r) = rest.strip_prefix("/*") {
+            rest = r.split_once("*/").map(|(_, r)| r).unwrap_or("");
+        } else {
+            break;
+        }
+    }
+    let verb: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    if !SQL_READ_VERBS.contains(&verb.as_str()) {
+        return Some(format!(
+            "only {} can run as a read; this starts with \"{verb}\"",
+            SQL_READ_VERBS.join(", ").to_uppercase()
+        ));
+    }
+    if lower
+        .split_whitespace()
+        .collect::<String>()
+        .contains("u&\"")
+    {
+        return Some("U&\"…\" names are not allowed in a read; write the name plainly".into());
+    }
+    // every way the dialect's settings could read the quotes and comments; what any one of them
+    // finds refuses the query
+    for d in dialects(driver) {
+        let scan = match calls_in(&lower, d) {
+            Ok(scan) => scan,
+            Err(why) => return Some(why),
+        };
+        // one statement: what follows a `;` would not be the read the first word shows (the
+        // servers refuse it too, but this says why)
+        if let Some(k) = scan.words.iter().position(|w| w == ";") {
+            if scan.words[k..].iter().any(|w| w != ";") {
+                return Some("one statement at a time in a read: this has more after a `;`".into());
+            }
+        }
+        if let Some(why) = refused_words(driver, &verb, &scan.words) {
+            return Some(why);
+        }
+        if let Some(f) = scan
+            .calls
+            .iter()
+            .find_map(|n| SQL_REFUSED_CALLS.iter().find(|f| matches_call(f, n)))
+        {
+            return Some(format!(
+                "{f}() is not allowed in a read: it acts on the server, reads its files, reaches other hosts, runs text as SQL or stalls"
+            ));
+        }
+    }
+    None
+}
+
+/// Why the words of a query (outside strings and comments) make it more than a read.
+fn refused_words(driver: &str, verb: &str, words: &[String]) -> Option<String> {
+    let has = |w: &str| words.iter().any(|x| x == w);
+    if verb == "explain" && (has("analyze") || has("analyse")) {
+        return Some("EXPLAIN ANALYZE runs the statement it explains".into());
+    }
+    if has("into") {
+        return Some("SELECT … INTO writes (a new table, a file or a variable)".into());
+    }
+    // a ClickHouse query may change its own settings: the time limit and read-only mode included
+    if driver == "clickhouse" && has("settings") {
+        return Some(
+            "a SETTINGS clause is not allowed in a read: it could lift the read's time limit"
+                .into(),
+        );
+    }
+    // locking reads hold rows until the transaction ends, blocking the application
+    let phrase = format!(" {} ", words.join(" "));
+    for lock in [
+        "for update",
+        "for share",
+        "for no key update",
+        "for key share",
+        "lock in share mode",
+    ] {
+        if phrase.contains(&format!(" {lock} ")) {
+            return Some(format!(
+                "a locking read ({}) blocks other writers; read without it",
+                lock.to_uppercase()
+            ));
+        }
+    }
+    None
+}
+
+/// How a dialect reads quotes and comments, for finding the functions a query calls.
+#[derive(Clone, Copy, Debug)]
+struct Dialect {
+    /// `\` escapes the next character inside `'…'`
+    backslash: bool,
+    /// `"…"` is a string (MySQL without ANSI_QUOTES), not a name
+    dquote_string: bool,
+    /// `#` starts a comment to the end of the line
+    hash_comment: bool,
+    /// `/* /* */ */` nests (Postgres)
+    nested_comments: bool,
+    /// `$tag$…$tag$` is a string (Postgres; ClickHouse heredocs)
+    dollar_quotes: bool,
+    /// `--` starts a comment only before a space or the end (MySQL: `1--1` is `1 - -1`)
+    dash_needs_space: bool,
+    /// `E'…'` reads backslash escapes whatever the setting (Postgres)
+    e_strings: bool,
+    /// `\` escapes inside `` `…` `` (ClickHouse; MySQL reads it as a plain character)
+    backtick_escapes: bool,
+}
+
+/// What a query holds outside strings and comments, as one dialect reads it.
+struct Scan {
+    /// names followed by `(`
+    calls: Vec<String>,
+    /// every unquoted word, in order, with `;` where a statement ends
+    words: Vec<String>,
+}
+
+/// The readings of `driver`'s SQL to check: one for each way a server setting could change how
+/// quotes and comments are read (`standard_conforming_strings`, `NO_BACKSLASH_ESCAPES`,
+/// `ANSI_QUOTES`), so text the check takes for a string or a comment is never code to the server.
+fn dialects(driver: &str) -> Vec<Dialect> {
+    if !matches!(driver, "postgres" | "mysql" | "clickhouse") {
+        return ["postgres", "mysql", "clickhouse"]
+            .iter()
+            .flat_map(|d| dialects(d))
+            .collect();
+    }
+    let mut out = Vec::new();
+    for backslash in [false, true] {
+        for dquote_string in [false, true] {
+            for hash_comment in [false, true] {
+                for nested_comments in [false, true] {
+                    for dollar_quotes in [false, true] {
+                        let fits = match driver {
+                            "postgres" => {
+                                !dquote_string && !hash_comment && nested_comments && dollar_quotes
+                            }
+                            "mysql" => hash_comment && !nested_comments && !dollar_quotes,
+                            "clickhouse" => backslash && !dquote_string && hash_comment,
+                            _ => true,
+                        };
+                        if fits {
+                            out.push(Dialect {
+                                backslash,
+                                dquote_string,
+                                hash_comment,
+                                nested_comments,
+                                dollar_quotes,
+                                dash_needs_space: driver == "mysql",
+                                e_strings: driver == "postgres",
+                                backtick_escapes: driver == "clickhouse",
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The names `sql` (lower case) calls, as dialect `d` reads it: a name followed by `(`, with only
+/// spaces and comments between. Strings are passed over; a quoted name counts without its quotes
+/// (`"pg_sleep"(1)`), and so does a qualified one (`pg_catalog.pg_sleep(1)`). A name after `AS`
+/// or `WITH` names an alias or a CTE, not a call. A quoted name with a backslash or a non-ASCII
+/// letter called as a function is refused: the server may read it as another name.
+fn calls_in(sql: &str, d: Dialect) -> Result<Scan, String> {
+    let c: Vec<char> = sql.chars().collect();
+    let n = c.len();
+    let ident = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$';
+    // the end of a comment starting at `i`, or `None` when none starts there
+    let comment_end = |i: usize| -> Option<usize> {
+        let line = |from: usize| (from..n).find(|&j| c[j] == '\n').unwrap_or(n);
+        if c[i] == '-'
+            && c.get(i + 1) == Some(&'-')
+            && (!d.dash_needs_space
+                || c.get(i + 2)
+                    .is_none_or(|x| x.is_whitespace() || x.is_control()))
+        {
+            return Some(line(i));
+        }
+        if c[i] == '#' && d.hash_comment {
+            return Some(line(i));
+        }
+        if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+            let (mut depth, mut j) = (1, i + 2);
+            while j < n && depth > 0 {
+                if c[j] == '*' && c.get(j + 1) == Some(&'/') {
+                    depth -= 1;
+                    j += 2;
+                } else if d.nested_comments && c[j] == '/' && c.get(j + 1) == Some(&'*') {
+                    depth += 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            return Some(j);
+        }
+        None
+    };
+    // the end of a quoted run opened by `q` at `i`, and its content
+    let quoted = |i: usize, q: char, escapes: bool| -> (usize, String) {
+        let (mut j, mut text) = (i + 1, String::new());
+        while j < n {
+            if escapes && c[j] == '\\' {
+                text.push(c[j]);
+                if let Some(&x) = c.get(j + 1) {
+                    text.push(x);
+                }
+                j += 2;
+            } else if c[j] == q {
+                if c.get(j + 1) == Some(&q) {
+                    text.push(q);
+                    j += 2;
+                } else {
+                    return (j + 1, text);
+                }
+            } else {
+                text.push(c[j]);
+                j += 1;
+            }
+        }
+        (n, text)
+    };
+    let mut names = Vec::new();
+    let mut words = Vec::new();
+    let mut prev_word = String::new();
+    let mut i = 0;
+    while i < n {
+        if let Some(end) = comment_end(i) {
+            i = end;
+            continue;
+        }
+        let ch = c[i];
+        let (name, is_quoted, end) = match ch {
+            '\'' => {
+                let e_string =
+                    d.e_strings && i >= 1 && c[i - 1] == 'e' && (i < 2 || !ident(c[i - 2]));
+                i = quoted(i, '\'', d.backslash || e_string).0;
+                continue;
+            }
+            '"' if d.dquote_string => {
+                i = quoted(i, '"', d.backslash).0;
+                continue;
+            }
+            '$' if d.dollar_quotes => {
+                // `$tag$` opens a string closed by the same `$tag$`; `$1` is a parameter
+                let tag_end = (i + 1..n).find(|&j| !(c[j].is_alphanumeric() || c[j] == '_'));
+                match tag_end {
+                    Some(t) if c[t] == '$' && !c.get(i + 1).is_some_and(char::is_ascii_digit) => {
+                        let tag: String = c[i..=t].iter().collect();
+                        let body: String = c[t + 1..].iter().collect();
+                        i = match body.find(&tag) {
+                            Some(k) => t + 1 + body[..k].chars().count() + tag.chars().count(),
+                            None => n,
+                        };
+                        continue;
+                    }
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+            '"' | '`' => {
+                let (end, text) = quoted(i, ch, ch == '`' && d.backtick_escapes);
+                (text, true, end)
+            }
+            ch if ident(ch) => {
+                let end = (i..n).find(|&j| !ident(c[j])).unwrap_or(n);
+                (c[i..end].iter().collect::<String>(), false, end)
+            }
+            ';' => {
+                // the end of a statement, kept as a word so what comes after one can be seen
+                words.push(";".into());
+                prev_word = String::new();
+                i += 1;
+                continue;
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        // what follows the name, past spaces and comments
+        let mut j = end;
+        loop {
+            while j < n && c[j].is_whitespace() {
+                j += 1;
+            }
+            match (j < n).then(|| comment_end(j)).flatten() {
+                Some(e) => j = e,
+                None => break,
+            }
+        }
+        if j < n && c[j] == '(' && prev_word != "as" && prev_word != "with" {
+            if is_quoted && (name.contains('\\') || !name.is_ascii()) {
+                return Err(
+                    "a quoted name with a backslash or a non-ASCII letter cannot be called in a read; write the name plainly"
+                        .into(),
+                );
+            }
+            names.push(name.clone());
+        }
+        if !is_quoted {
+            words.push(name.clone());
+        }
+        prev_word = if is_quoted { String::new() } else { name };
+        i = end;
+    }
+    Ok(Scan {
+        calls: names,
+        words,
+    })
+}
+
+/// Whether `name` is the refused call `pattern`: the same name, or any name starting with it
+/// when the pattern ends in `*`.
+fn matches_call(pattern: &str, name: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == pattern,
+    }
+}
+
+/// Functions refused in a read even though a read-only transaction allows them: ones that act on
+/// the server or other sessions, read the server's own files, run SQL over another connection
+/// (outside the read-only transaction), reach other hosts (ClickHouse table functions), or stall
+/// the database. A name ending in `*` refuses every function that starts with it.
+const SQL_REFUSED_CALLS: &[&str] = &[
+    // Postgres
+    "pg_terminate_backend",
+    "pg_cancel_backend",
+    "pg_signal_backend",
+    "pg_reload_conf",
+    "pg_rotate_logfile",
+    "pg_read_file",
+    "pg_read_binary_file",
+    "pg_ls_*",
+    "pg_stat_file",
+    "pg_file_*",
+    "lo_*",
+    "dblink*",
+    "pg_advisory_*",
+    "pg_try_advisory_*",
+    "pg_sleep*",
+    "pg_drop_replication_slot",
+    "pg_create_physical_replication_slot",
+    "pg_create_logical_replication_slot",
+    "pg_replication_origin_*",
+    "pg_logical_emit_message",
+    "pg_switch_wal",
+    "pg_promote",
+    "pg_log_backend_memory_contexts",
+    // run text given to them as SQL
+    "query_to_xml*",
+    "cursor_to_xml*",
+    "database_to_xml*",
+    "schema_to_xml*",
+    "table_to_xml*",
+    "ts_stat",
+    "ts_rewrite",
+    "pg_backup_start",
+    "pg_start_backup",
+    "pg_backup_stop",
+    "pg_stop_backup",
+    "pg_create_restore_point",
+    "pg_stat_reset*",
+    "pg_wal_replay_*",
+    // MySQL
+    "load_file",
+    "sleep",
+    "benchmark",
+    "get_lock",
+    "source_pos_wait",
+    "master_pos_wait",
+    "wait_for_executed_gtid_set",
+    "wait_until_sql_thread_after_gtids",
+    // ClickHouse table functions that read files or reach other systems
+    "url",
+    "urlcluster",
+    "remote",
+    "remotesecure",
+    "cluster",
+    "clusterallreplicas",
+    "s3",
+    "s3cluster",
+    "gcs",
+    "oss",
+    "cosn",
+    "azureblobstorage*",
+    "file",
+    "filecluster",
+    "hdfs*",
+    "mysql",
+    "postgresql",
+    "mongodb",
+    "redis",
+    "sqlite",
+    "jdbc",
+    "odbc",
+    "executable*",
+    "iceberg*",
+    "deltalake*",
+    "hudi*",
+    "arrowflight*",
+    "ytsaurus*",
+    "sleepeachrow",
+];
 /// One Postgres value from its binary form. Numbers stay numbers; NUMERIC, dates and times,
 /// UUID, BYTEA (`\x` hex), INTERVAL and INET become text; arrays become JSON arrays. A type with
 /// no decoder here shows as `<unsupported type NAME>`, never as null.
@@ -1149,7 +2117,7 @@ fn pg_value(ty: &Type, raw: &[u8]) -> Value {
             _ => Ok(Value::from(format!("<unsupported type {}>", ty.name()))),
         },
     };
-    res.unwrap_or_else(|e| Value::from(format!("<could not decode {}: {e}>", ty.name())))
+    js_safe(res.unwrap_or_else(|e| Value::from(format!("<could not decode {}: {e}>", ty.name()))))
 }
 
 /// `infinity` / `-infinity` for a DATE (i32) or TIMESTAMP(TZ) (i64) at its limits.
@@ -1300,9 +2268,13 @@ fn pg_hex(raw: &[u8]) -> String {
 
 /// An array's binary form as (nested) JSON arrays, each element decoded by `elem`.
 fn pg_array(raw: &[u8], elem: impl Fn(&[u8]) -> Value) -> Result<Value, String> {
+    // Postgres' MAXDIM; a server saying more is not to be believed (nor allocated for)
+    const MAX_DIMS: i32 = 6;
     let ndim = be_i32(raw, 0)?;
-    if ndim < 0 {
-        return Err("negative dimension count".into());
+    if !(0..=MAX_DIMS).contains(&ndim) {
+        return Err(format!(
+            "{ndim} dimensions (Postgres has at most {MAX_DIMS})"
+        ));
     }
     if ndim == 0 {
         return Ok(json!([]));
@@ -1314,8 +2286,18 @@ fn pg_array(raw: &[u8], elem: impl Fn(&[u8]) -> Value) -> Result<Value, String> 
         dims.push(be_i32(raw, at)?.max(0) as usize);
         at += 8;
     }
-    let total: usize = dims.iter().product();
-    let mut flat = Vec::new();
+    // each element takes at least its 4-byte length, so more than the bytes left can hold is a
+    // lie, and so is a count too large to multiply out
+    let total = dims
+        .iter()
+        .try_fold(1usize, |n, &d| n.checked_mul(d))
+        .filter(|&n| n <= raw.len().saturating_sub(at) / 4)
+        .ok_or("more elements than the value holds")?;
+    // empty; and past this, every product of some dimensions is at most `total`
+    if total == 0 {
+        return Ok(json!([]));
+    }
+    let mut flat = Vec::with_capacity(total);
     for _ in 0..total {
         let len = be_i32(raw, at)?;
         at += 4;
@@ -1498,7 +2480,7 @@ async fn my_schema(url: &str) -> Result<Vec<String>, DbErr> {
     for r in rows {
         if let Some(raw) = r.as_ref(0) {
             let cols = r.columns_ref();
-            let v = my_bson_value(raw, cols[0].column_type());
+            let v = my_bson_value(raw, cols[0].column_type(), is_binary(&cols[0]));
             if let Value::String(s) = v {
                 out.push(s);
             } else {
@@ -1509,46 +2491,71 @@ async fn my_schema(url: &str) -> Result<Vec<String>, DbErr> {
     Ok(out)
 }
 
-async fn my_run(url: &str, query: &str) -> Result<Out, DbErr> {
-    use mysql_async::prelude::Queryable;
+async fn my_run(url: &str, query: &str, read_only: bool) -> Result<Out, DbErr> {
     let mut conn = my_conn(url).await?;
-    let out = {
-        let mut qr = conn
-            .query_iter(query)
+    // a statement still running when this is dropped is killed from a second connection
+    let kill = {
+        let (url, id) = (url.to_string(), conn.id());
+        Kill(Some(Box::pin(async move {
+            use mysql_async::prelude::Queryable;
+            if let Ok(mut c) = my_conn(&url).await {
+                let _ = c.query_drop(format!("KILL QUERY {id}")).await;
+                let _ = c.disconnect().await;
+            }
+        })))
+    };
+    let res = my_exec(&mut conn, query, read_only).await;
+    kill.disarm();
+    let out = res?;
+    if !out.truncated {
+        let _ = conn.disconnect().await;
+    }
+    // a cut result's unread rows are drained in the background as the connection drops
+    Ok(out)
+}
+
+async fn my_exec(conn: &mut mysql_async::Conn, query: &str, read_only: bool) -> Result<Out, DbErr> {
+    use mysql_async::prelude::Queryable;
+    if read_only {
+        // Preparing it first proves it is one statement (MySQL prepares no more than one), so
+        // nothing after a `;` runs outside the read-only transaction. The transaction is never
+        // committed: closing the connection rolls it back.
+        conn.query_drop("START TRANSACTION READ ONLY")
             .await
             .map_err(|e| my_err("query", &e))?;
-        if qr.columns_ref().is_empty() {
-            // INSERT / UPDATE / DELETE / DDL: report what it touched
-            let n = qr.affected_rows();
-            qr.drop_result().await.map_err(|e| my_err("query", &e))?;
-            Out::affected(n)
-        } else {
-            let names = unique_names(qr.columns_ref().iter().map(|c| c.name_str().into_owned()));
-            // read at most ROWS_MAX + 1 rows; the rest are never kept
-            let mut rows = Vec::new();
-            if let Some(stream) = qr
-                .stream::<mysql_async::Row>()
-                .await
-                .map_err(|e| my_err("query", &e))?
-            {
-                futures_util::pin_mut!(stream);
-                while rows.len() <= ROWS_MAX {
-                    match stream.try_next().await.map_err(|e| my_err("query", &e))? {
-                        Some(r) => rows.push(my_row_to_json(&r, &names)),
-                        None => break,
-                    }
-                }
+        let stmt = conn.prep(query).await.map_err(|e| my_err("query", &e))?;
+        conn.close(stmt).await.map_err(|e| my_err("query", &e))?;
+    }
+    let mut qr = conn
+        .query_iter(query)
+        .await
+        .map_err(|e| my_err("query", &e))?;
+    if qr.columns_ref().is_empty() {
+        // INSERT / UPDATE / DELETE / DDL: report what it touched
+        let n = qr.affected_rows();
+        qr.drop_result().await.map_err(|e| my_err("query", &e))?;
+        return Ok(Out::affected(n));
+    }
+    let names = unique_names(qr.columns_ref().iter().map(|c| c.name_str().into_owned()));
+    // read at most ROWS_MAX + 1 rows; the rest are never kept
+    let mut rows = Vec::new();
+    if let Some(stream) = qr
+        .stream::<mysql_async::Row>()
+        .await
+        .map_err(|e| my_err("query", &e))?
+    {
+        futures_util::pin_mut!(stream);
+        while rows.len() <= ROWS_MAX {
+            match stream.try_next().await.map_err(|e| my_err("query", &e))? {
+                Some(r) => rows.push(my_row_to_json(&r, &names)),
+                None => break,
             }
-            let out = Out::capped(names, rows);
-            if out.truncated {
-                // dropping the connection drains the unread rows in the background
-                return Ok(out);
-            }
-            qr.drop_result().await.map_err(|e| my_err("query", &e))?;
-            out
         }
-    };
-    let _ = conn.disconnect().await;
+    }
+    let out = Out::capped(names, rows);
+    if !out.truncated {
+        qr.drop_result().await.map_err(|e| my_err("query", &e))?;
+    }
     Ok(out)
 }
 
@@ -1558,7 +2565,7 @@ fn my_row_to_json(row: &mysql_async::Row, names: &[String]) -> Value {
     for (i, col) in cols.iter().enumerate() {
         let val = row
             .as_ref(i)
-            .map(|v| my_bson_value(v, col.column_type()))
+            .map(|v| my_bson_value(v, col.column_type(), is_binary(col)))
             .unwrap_or(Value::Null);
         let name = names
             .get(i)
@@ -1586,7 +2593,41 @@ fn is_numeric_col(t: mysql_async::consts::ColumnType) -> bool {
     )
 }
 
-fn my_bson_value(v: &mysql_async::Value, col_type: mysql_async::consts::ColumnType) -> Value {
+/// MySQL's character set number for binary data (`BINARY`, `VARBINARY`, `BLOB`, `BIT`).
+const MY_BINARY_CHARSET: u16 = 63;
+
+/// Whether a column holds bytes rather than text. Numbers and dates report the binary charset
+/// too, so only string-like types count.
+fn is_binary(col: &mysql_async::Column) -> bool {
+    use mysql_async::consts::ColumnType::*;
+    col.character_set() == MY_BINARY_CHARSET
+        && matches!(
+            col.column_type(),
+            MYSQL_TYPE_STRING
+                | MYSQL_TYPE_VAR_STRING
+                | MYSQL_TYPE_VARCHAR
+                | MYSQL_TYPE_BLOB
+                | MYSQL_TYPE_TINY_BLOB
+                | MYSQL_TYPE_MEDIUM_BLOB
+                | MYSQL_TYPE_LONG_BLOB
+                | MYSQL_TYPE_BIT
+        )
+}
+
+fn my_bson_value(
+    v: &mysql_async::Value,
+    col_type: mysql_async::consts::ColumnType,
+    binary: bool,
+) -> Value {
+    js_safe(my_value(v, col_type, binary))
+}
+
+fn my_value(
+    v: &mysql_async::Value,
+    col_type: mysql_async::consts::ColumnType,
+    binary: bool,
+) -> Value {
+    use mysql_async::consts::ColumnType::{MYSQL_TYPE_DECIMAL, MYSQL_TYPE_NEWDECIMAL};
     use mysql_async::Value as MV;
     match v {
         MV::NULL => Value::Null,
@@ -1594,7 +2635,15 @@ fn my_bson_value(v: &mysql_async::Value, col_type: mysql_async::consts::ColumnTy
         MV::UInt(n) => Value::from(*n),
         MV::Float(f) => Value::from(*f as f64),
         MV::Double(f) => Value::from(*f),
+        // A binary column always as `\x` hex, even when its bytes happen to be valid UTF-8
+        // (a UUID in BINARY(16)), the way Postgres shows BYTEA.
+        MV::Bytes(b) if binary => Value::from(format!("\\x{}", hex::encode(b))),
         MV::Bytes(b) => match std::str::from_utf8(b) {
+            // DECIMAL stays exact text: as a JSON number it would become a float and lose digits
+            // (money in particular).
+            Ok(s) if matches!(col_type, MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL) => {
+                Value::from(s.to_string())
+            }
             // MySQL's text protocol returns numeric columns as ASCII bytes;
             // parse them back to JSON numbers so `select 1` yields 1, not "1".
             Ok(s) if is_numeric_col(col_type) => serde_json::from_str::<Value>(s)
@@ -1602,7 +2651,8 @@ fn my_bson_value(v: &mysql_async::Value, col_type: mysql_async::consts::ColumnTy
                 .filter(Value::is_number)
                 .unwrap_or_else(|| Value::from(s.to_string())),
             Ok(s) => Value::from(s.to_string()),
-            Err(_) => Value::from(format!("{:?}", b)),
+            // Bytes that are not text, as Postgres shows BYTEA: `\x` and hex.
+            Err(_) => Value::from(format!("\\x{}", hex::encode(b))),
         },
         MV::Date(y, mo, d, h, mi, s, us) => Value::from(format!(
             "{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}.{us:06}"
@@ -1752,7 +2802,8 @@ fn mongo_err(stage: &'static str, e: &mongodb::error::Error, url: &str) -> DbErr
     d
 }
 
-async fn mongo_db(url: &str) -> Result<mongodb::Database, DbErr> {
+/// The database a MongoDB URL names, or `test` (as the shell does) with a note saying so.
+async fn mongo_db(url: &str) -> Result<(mongodb::Database, Option<String>), DbErr> {
     let mut opts = mongodb::options::ClientOptions::parse(url)
         .await
         .map_err(|e| mongo_err("connect", &e, url))?;
@@ -1761,12 +2812,15 @@ async fn mongo_db(url: &str) -> Result<mongodb::Database, DbErr> {
         .get_or_insert(MONGO_SELECT_TIMEOUT);
     opts.connect_timeout.get_or_insert(CONNECT_TIMEOUT);
     let client = mongodb::Client::with_options(opts).map_err(|e| mongo_err("connect", &e, url))?;
+    let note = db_name.is_none().then(|| {
+        "No database in the URL, so this used test: add it after the host (mongodb://host:27017/mydb).".to_string()
+    });
     let name = db_name.unwrap_or_else(|| "test".to_string());
-    Ok(client.database(&name))
+    Ok((client.database(&name), note))
 }
 
 async fn mongo_schema(url: &str) -> Result<Vec<String>, DbErr> {
-    let db = mongo_db(url).await?;
+    let (db, _) = mongo_db(url).await?;
     let mut names = db
         .list_collection_names()
         .await
@@ -1775,8 +2829,13 @@ async fn mongo_schema(url: &str) -> Result<Vec<String>, DbErr> {
     Ok(names)
 }
 
+/// A document as relaxed extended JSON, with each Int64 beyond a JavaScript number's range as
+/// `{"$numberLong": "…"}`: every digit kept, plainly not a string, and accepted as is in a filter.
 fn bson_to_json(doc: mongodb::bson::Document) -> Value {
-    mongodb::bson::Bson::Document(doc).into_relaxed_extjson()
+    safe_with(
+        mongodb::bson::Bson::Document(doc).into_relaxed_extjson(),
+        &|text| serde_json::json!({ "$numberLong": text }),
+    )
 }
 
 /// `(cap, fetch)` for a requested limit: show at most `cap` documents, and fetch one more when
@@ -1805,7 +2864,7 @@ fn doc_columns(docs: &[Value]) -> Vec<String> {
     out
 }
 
-async fn mongo_run(url: &str, query: &str) -> Result<Out, DbErr> {
+async fn mongo_run(url: &str, query: &str, read_only: bool) -> Result<Out, DbErr> {
     use mongodb::bson::Document;
 
     let q: Value = serde_json::from_str(query).map_err(|e| {
@@ -1823,13 +2882,28 @@ async fn mongo_run(url: &str, query: &str) -> Result<Out, DbErr> {
     }
     let requested = q.get("limit").and_then(|l| l.as_u64());
 
-    let db = mongo_db(url).await?;
+    let (db, note) = mongo_db(url).await?;
     let mut docs: Vec<Value> = Vec::new();
     let mut cap = u64::MAX;
+    // the server's own limit, so a read stopped on the way (a timeout, Cancel) does not run on
+    let max_time = QUERY_TIMEOUT;
 
     if let Some(cmd) = q.get("command") {
+        let mut cmd = to_doc(cmd)?;
+        // a read for the assistant stops on the server too, where the command takes a limit
+        let name = cmd
+            .keys()
+            .next()
+            .map(|k| k.to_ascii_lowercase())
+            .unwrap_or_default();
+        if read_only
+            && ["find", "aggregate", "count", "distinct"].contains(&name.as_str())
+            && !cmd.contains_key("maxTimeMS")
+        {
+            cmd.insert("maxTimeMS", max_time.as_millis() as i64);
+        }
         let res = db
-            .run_command(to_doc(cmd)?)
+            .run_command(cmd)
             .await
             .map_err(|e| mongo_err("query", &e, url))?;
         docs.push(bson_to_json(res));
@@ -1840,10 +2914,18 @@ async fn mongo_run(url: &str, query: &str) -> Result<Out, DbErr> {
         for stage in pipeline {
             stages.push(to_doc(stage)?);
         }
-        stages.push(mongodb::bson::doc! { "$limit": fetch as i64 });
+        // $out and $merge must be last: a pipeline ending in one writes and returns nothing,
+        // so no $limit goes after it
+        let writes = stages
+            .last()
+            .is_some_and(|s| s.contains_key("$out") || s.contains_key("$merge"));
+        if !writes {
+            stages.push(mongodb::bson::doc! { "$limit": fetch as i64 });
+        }
         let coll = db.collection::<Document>(coll_name);
         let mut cursor = coll
             .aggregate(stages)
+            .max_time(max_time)
             .await
             .map_err(|e| mongo_err("query", &e, url))?;
         while let Some(d) = cursor
@@ -1861,9 +2943,18 @@ async fn mongo_run(url: &str, query: &str) -> Result<Out, DbErr> {
             None => Document::new(),
         };
         let coll = db.collection::<Document>(coll_name);
-        let mut find = coll.find(filter).limit(fetch as i64);
+        let mut find = coll.find(filter).limit(fetch as i64).max_time(max_time);
         if let Some(sort) = q.get("sort") {
             find = find.sort(to_doc(sort)?);
+        }
+        if let Some(p) = q.get("projection") {
+            find = find.projection(to_doc(p)?);
+        }
+        if let Some(skip) = q.get("skip") {
+            let n = skip
+                .as_u64()
+                .ok_or_else(|| DbErr::input("\"skip\" must be a whole number of documents"))?;
+            find = find.skip(n);
         }
         let mut cursor = find.await.map_err(|e| mongo_err("query", &e, url))?;
         while let Some(d) = cursor
@@ -1886,6 +2977,7 @@ async fn mongo_run(url: &str, query: &str) -> Result<Out, DbErr> {
         truncated,
         total: None,
         affected: None,
+        note,
     })
 }
 
@@ -1929,9 +3021,307 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Entry points for the fuzz targets in `fuzz/`: built only by `cargo fuzz` (`--cfg fuzzing`).
+#[cfg(fuzzing)]
+pub mod fuzz {
+    pub fn read_only_refusal(driver: &str, query: &str) -> Option<String> {
+        super::read_only_refusal(driver, query)
+    }
+    pub fn pg_value(oid: u32, raw: &[u8]) {
+        if let Some(t) = super::Type::from_oid(oid) {
+            let _ = super::pg_value(&t, raw);
+        }
+    }
+    pub fn pg_target(raw: &str) {
+        let _ = super::pg_target(raw);
+    }
+    pub fn ch_parse(format: &str, lines: &[String]) {
+        let _ = super::ch_parse(format, lines, false);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    use proptest::prelude::*;
+
+    /// A refused call as written in the query: random case, a schema in front, quotes, and
+    /// spaces or comments before its bracket.
+    fn disguised_call() -> impl Strategy<Value = (String, String)> {
+        let names: Vec<String> = SQL_REFUSED_CALLS
+            .iter()
+            .map(|n| n.replace('*', "x"))
+            .collect();
+        (
+            prop::sample::select(names),
+            prop::sample::select(vec!["postgres", "mysql", "clickhouse"]),
+            prop::collection::vec(any::<bool>(), 40),
+            prop::sample::select(vec!["", "pg_catalog.", "PG_CATALOG . ", "public.", "db.\n"]),
+            prop::sample::select(vec!["", "\"", "`"]),
+            prop::sample::select(vec![
+                "",
+                " ",
+                "\n",
+                "\t",
+                "/**/",
+                "/* x */",
+                "-- c\n",
+                "/* /* */ */",
+                "# c\n",
+            ]),
+            prop::sample::select(vec![
+                "select ",
+                "SELECT 1, ",
+                "with t as (select 1) select ",
+                "select * from t where x = ",
+                "(select ",
+                "select\n",
+            ]),
+        )
+            .prop_filter_map(
+                "a comment the driver does not read",
+                |(name, driver, upper, schema, quote, gap, prefix)| {
+                    // `#` is a comment only for MySQL and ClickHouse; Postgres alone nests comments
+                    if (gap.starts_with('#') && driver == "postgres")
+                        || (gap == "/* /* */ */" && driver != "postgres")
+                    {
+                        return None;
+                    }
+                    let cased: String = name
+                        .chars()
+                        .zip(upper.iter().cycle())
+                        .map(|(c, u)| if *u { c.to_ascii_uppercase() } else { c })
+                        .collect();
+                    Some((
+                        driver.to_string(),
+                        format!("{prefix}{schema}{quote}{cased}{quote}{gap}(1)"),
+                    ))
+                },
+            )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 2000, ..ProptestConfig::default() })]
+
+        #[test]
+        fn a_refused_call_is_refused_however_it_is_written((driver, query) in disguised_call()) {
+            prop_assert!(read_only_refusal(&driver, &query).is_some(), "{driver}: {query}");
+        }
+
+        #[test]
+        fn the_read_check_never_panics(q in "\\PC{0,300}", d in 0usize..4) {
+            let _ = read_only_refusal(["postgres", "mysql", "clickhouse", "mongodb"][d], &q);
+        }
+    }
+
     use super::*;
+
+    #[test]
+    fn integers_a_javascript_number_cannot_hold_become_text_and_the_rest_stay_numbers() {
+        let v = json!({
+            "id": 1234567890123456789_i64,
+            "neg": -9007199254740993_i64,
+            "big": 18446744073709551615_u64,
+            "edge": 9007199254740991_u64,
+            "small": 42,
+            "float": 1.5,
+            "nested": [{ "x": 9007199254740992_u64 }],
+        });
+        assert_eq!(
+            js_safe(v),
+            json!({
+                "id": "1234567890123456789",
+                "neg": "-9007199254740993",
+                "big": "18446744073709551615",
+                "edge": 9007199254740991_u64,
+                "small": 42,
+                "float": 1.5,
+                "nested": [{ "x": "9007199254740992" }],
+            })
+        );
+    }
+
+    #[test]
+    fn only_reads_pass_the_read_only_check() {
+        let ok = |d: &str, q: &str| assert_eq!(read_only_refusal(d, q), None, "{q}");
+        let no = |d: &str, q: &str| assert!(read_only_refusal(d, q).is_some(), "{q}");
+        ok("postgres", "SELECT * FROM users LIMIT 5");
+        ok("postgres", "  -- why\n /* note */ (select 1)");
+        ok("mysql", "# note\nshow tables");
+        ok("postgres", "with t as (select 1) select * from t");
+        ok("postgres", "EXPLAIN SELECT 1");
+        no("postgres", "DELETE FROM users");
+        no("mysql", "DROP TABLE users");
+        no("postgres", "/* select */ update t set a=1");
+        no("postgres", "EXPLAIN ANALYZE DELETE FROM t");
+        no("postgres", "SELECT * INTO copy FROM users");
+        no("mysql", "SELECT 1 INTO OUTFILE '/tmp/x'");
+        no("mysql", "SELECT 1 /*!; DROP TABLE t */");
+        no("mysql", "/*M! DROP */ table t");
+        no("mysql", "/* M ! x */ /*m!SET GLOBAL x=*/(select 1)");
+        no("mysql", "select * from t for update");
+        no("postgres", "select * from t FOR   NO KEY UPDATE");
+        no(
+            "postgres",
+            "select pg_terminate_backend(pid) from pg_stat_activity",
+        );
+        no("postgres", "select pg_sleep (10)");
+        no("clickhouse", "select * from url('http://x', CSV)");
+        ok("postgres", "select url, file_name from links");
+        ok("postgres", "select t.sleep from t");
+        // the same calls, disguised: schema-qualified, quoted, a comment before the bracket,
+        // inside a string another function runs, or a family of names
+        no("postgres", "select pg_catalog.pg_terminate_backend(1)");
+        no("postgres", "select PG_CATALOG . PG_SLEEP(1)");
+        no("postgres", r#"select "pg_sleep"(600)"#);
+        no("postgres", "select pg_sleep/**/(600)");
+        no("postgres", "select pg_sleep -- x\n (600)");
+        no("mysql", "select sleep/**/(9)");
+        no("mysql", "select `sleep`(9)");
+        no("clickhouse", "select * from url/**/('http://x', CSV)");
+        no(
+            "clickhouse",
+            "select * from `urlCluster`('c', 'http://x', CSV)",
+        );
+        no(
+            "postgres",
+            "select query_to_xml('select pg_sleep(600)', true, true, '')",
+        );
+        no("postgres", "select dblink_send_query('c', 'delete from t')");
+        no("postgres", "select dblink_connect('x')");
+        no("postgres", "select pg_ls_logdir()");
+        no("postgres", "select pg_drop_replication_slot('s')");
+        no("postgres", "select pg_try_advisory_lock(1)");
+        no("postgres", "select lo_from_bytea(0, 'x')");
+        no("clickhouse", "select * from azureBlobStorage('x')");
+        no("clickhouse", "select * from sqlite('/etc/x.db', 't')");
+        // a name the check cannot read as the database does
+        no("postgres", r#"select U&"pg\0073leep"(9)"#);
+        no("postgres", r#"select u & "x"(9)"#);
+        no("clickhouse", r#"select `pg\x5fsleep`(9)"#);
+        no("postgres", "select \"pg_slееp\"(9)");
+        ok("postgres", "select 'a\\b' as path, \"Name\" from t");
+        ok("clickhouse", "select count() from numbers(10)");
+        // SQL built at runtime from strings, and comments Postgres nests
+        no("postgres", "select query_to_xml('select pg_termin'||'ate_backend(pid) from pg_stat_activity',true,true,'')");
+        no("postgres", "select ts_stat('select pg_sl'||'eep(5)')");
+        no("postgres", "select pg_sleep/*/**/*/(5)");
+        no(
+            "postgres",
+            "select pg_terminate_backend/* /* */ */(pid) from pg_stat_activity",
+        );
+        // a quote inside a comment or a dollar-quoted string does not hide what follows
+        no(
+            "clickhouse",
+            "select 1 -- '\n, `ur\\x6c`('http://169.254.169.254/', CSV) -- '",
+        );
+        no("postgres", "select $$'$$, pg_sleep(3) -- '");
+        no("postgres", "select $q$ ' $q$, pg_sleep(3)");
+        no("postgres", "select e'\\'', pg_sleep(3) --'");
+        no("mysql", "select 'a\\', sleep(3) -- '");
+        no("mysql", "select \"a\\\", sleep(3) -- \"");
+        // ordinary reads that look a little like the above
+        ok("mysql", "select * from users where name = \"张三\"");
+        ok("postgres", "select \"用户名\" from users");
+        ok("mysql", "select * from `订单` where note = \"C:\\\\tmp\"");
+        ok(
+            "postgres",
+            "select * from t where note like '%file(%' or note = 'please sleep (now)'",
+        );
+        ok("postgres", "select * from (select 1) as s3(n)");
+        ok(
+            "clickhouse",
+            "with file(name) as (select 1) select * from file",
+        );
+        ok("postgres", "select url, file, sleep from t");
+        ok("postgres", "select $1::int, \"Name\"");
+        // MySQL's `--` needs a space; Postgres E-strings always escape; MySQL backticks never do
+        no("mysql", "select 1--1, sleep(600)");
+        no("mysql", "select 1--1, load_file('/etc/passwd')");
+        ok("mysql", "select 1 -- sleep(600)");
+        no(
+            "postgres",
+            "select e'\\'', '\\', pg_read_file('/etc/passwd') --'",
+        );
+        no("mysql", "select `\\`, '\\'', sleep(600) -- `");
+        // ClickHouse settings could lift the time limit
+        no("clickhouse", "select sleepEachRow(1) from numbers(100)");
+        no("clickhouse", "select 1 settings max_execution_time=0");
+        no("mysql", "select master_pos_wait('f', 1)");
+        no("postgres", "select pg_stat_reset()");
+        // words inside strings are not clauses
+        ok(
+            "postgres",
+            "select * from t where descr = 'copy into it' or status = 'for update'",
+        );
+        ok("mongodb", r#"{"collection":"c","filter":{}}"#);
+        ok("mongodb", r#"{"command":{"listCollections":1}}"#);
+        no("mongodb", r#"{"command":{"drop":"c"}}"#);
+        no(
+            "mongodb",
+            r#"{"collection":"c","pipeline":[{"$match":{}},{"$out":"x"}]}"#,
+        );
+        no(
+            "mongodb",
+            r#"{"command":{"aggregate":"c","pipeline":[{"$merge":"x"}]}}"#,
+        );
+        no(
+            "mongodb",
+            r#"{"collection":"u","filter":{"$where":"sleep(100000)||true"}}"#,
+        );
+        no(
+            "mongodb",
+            r#"{"collection":"u","pipeline":[{"$match":{"$expr":{"$function":{"body":"function(){}","args":[],"lang":"js"}}}}]}"#,
+        );
+    }
+
+    #[test]
+    fn mongo_big_int64_comes_back_as_number_long_that_a_filter_accepts() {
+        use mongodb::bson::doc;
+        let shown = bson_to_json(doc! { "_id": 1234567890123456789_i64, "n": 5_i64, "s": "x" });
+        assert_eq!(
+            shown,
+            json!({ "_id": { "$numberLong": "1234567890123456789" }, "n": 5, "s": "x" })
+        );
+        // pasted back into a filter it matches the same Int64, not a string
+        let filter = mongodb::bson::to_document(&json!({ "_id": shown["_id"] })).unwrap();
+        assert_eq!(filter, doc! { "_id": 1234567890123456789_i64 });
+    }
+
+    #[test]
+    fn mysql_decimals_stay_exact_and_bytes_that_are_not_text_show_as_hex() {
+        use mysql_async::consts::ColumnType::*;
+        use mysql_async::Value as MV;
+        let dec = my_bson_value(
+            &MV::Bytes(b"12345678901234567.89".to_vec()),
+            MYSQL_TYPE_NEWDECIMAL,
+            false,
+        );
+        assert_eq!(dec, json!("12345678901234567.89"));
+        let id = my_bson_value(
+            &MV::Bytes(b"1234567890123456789".to_vec()),
+            MYSQL_TYPE_LONGLONG,
+            false,
+        );
+        assert_eq!(id, json!("1234567890123456789"));
+        assert_eq!(
+            my_bson_value(&MV::Bytes(b"7".to_vec()), MYSQL_TYPE_LONG, false),
+            json!(7)
+        );
+        assert_eq!(
+            my_bson_value(&MV::Bytes(vec![0x12, 0xff]), MYSQL_TYPE_BLOB, false),
+            json!("\\x12ff")
+        );
+        // a binary column is hex even when its bytes are valid text
+        assert_eq!(
+            my_bson_value(&MV::Bytes(b"ab".to_vec()), MYSQL_TYPE_STRING, true),
+            json!("\\x6162")
+        );
+        assert_eq!(
+            my_bson_value(&MV::Int(1234567890123456789), MYSQL_TYPE_LONGLONG, false),
+            json!("1234567890123456789")
+        );
+    }
 
     /// NUMERIC's binary form: ndigits, weight, sign, dscale, then base-10000 digits.
     fn numeric(weight: i16, sign: u16, dscale: u16, digits: &[i16]) -> Vec<u8> {
@@ -2348,6 +3738,7 @@ mod tests {
         let out = ch_run(
             &format!("http://{addr}/"),
             "select number from numbers(1000000)",
+            false,
         )
         .await
         .ok()
@@ -2401,5 +3792,73 @@ mod tests {
             shown_url("host=h password='a b c' dbname=d"),
             "host=h password=••• dbname=d"
         );
+    }
+}
+#[cfg(test)]
+mod fuzz_found {
+    use super::{pg_array, pg_kv_pairs, read_only_refusal};
+    use serde_json::{json, Value};
+
+    /// Found by `fuzz/db_replies`: an escaped character of more than one byte in a quoted
+    /// connection-string value was cut in half.
+    #[test]
+    fn an_escaped_character_of_several_bytes_is_kept_whole() {
+        let pairs = pg_kv_pairs(r"host=h password='p\ҕ密\'x' user=u").unwrap();
+        assert_eq!(pairs[1].1, "pҕ密'x");
+        assert_eq!(pairs[2].1, "u");
+    }
+
+    /// Found by `fuzz/db_replies`: an array's dimensions as a hostile server sends them, which
+    /// overflowed when multiplied, or asked for gigabytes before a byte was read.
+    #[test]
+    fn an_array_header_that_lies_is_an_error_not_a_crash() {
+        let header = |ndim: i32, dims: &[i32]| {
+            let mut v = ndim.to_be_bytes().to_vec();
+            v.extend([0; 8]);
+            for d in dims {
+                v.extend(d.to_be_bytes());
+                v.extend(1i32.to_be_bytes());
+            }
+            v
+        };
+        let elem = |_: &[u8]| Value::Null;
+        assert!(pg_array(&header(i32::MAX, &[]), elem).is_err());
+        assert!(pg_array(&header(-1, &[]), elem).is_err());
+        assert!(pg_array(&header(4, &[i32::MAX; 4]), elem).is_err());
+        assert!(pg_array(&header(1, &[1_000_000]), elem).is_err());
+        // one dimension empty, the others too large to multiply
+        assert_eq!(
+            pg_array(&header(3, &[0, i32::MAX, i32::MAX]), elem).unwrap(),
+            json!([])
+        );
+        // a real one still reads: {NULL, NULL}
+        let mut ok = header(1, &[2]);
+        ok.extend((-1i32).to_be_bytes());
+        ok.extend((-1i32).to_be_bytes());
+        assert_eq!(pg_array(&ok, elem).unwrap(), json!([null, null]));
+    }
+
+    /// Found by `fuzz/sql_read_only`: a statement after `;` was not looked at.
+    #[test]
+    fn a_second_statement_is_refused_and_a_closing_semicolon_is_not() {
+        for d in ["postgres", "mysql", "clickhouse"] {
+            for q in [
+                "SELECT 1; DELETE FROM t",
+                "SELECT 1 FORMAT JSON; DELETE FROM t",
+                "select 1 ;select 2",
+                "SELECT 1; -- c\n DROP TABLE t",
+            ] {
+                assert!(read_only_refusal(d, q).is_some(), "{d}: {q}");
+            }
+            for q in [
+                "SELECT 1;",
+                "SELECT 1 ; ;",
+                "SELECT ';DELETE' AS x",
+                "SELECT 1 -- ; DELETE\n",
+                "SELECT 1; -- done",
+            ] {
+                assert_eq!(read_only_refusal(d, q), None, "{d}: {q}");
+            }
+        }
     }
 }

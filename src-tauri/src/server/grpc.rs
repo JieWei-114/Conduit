@@ -5,7 +5,6 @@ use std::time::Duration;
 use axum::extract::Query;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use once_cell::sync::Lazy;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -13,22 +12,37 @@ use super::attempt::{Attempt, Reply};
 
 pub fn routes() -> Router {
     Router::new()
-        .route("/config", get(config))
         .route("/protos", get(protos))
         .route("/inspect", get(inspect))
         .route("/call", post(call))
+        .route("/json", post(to_json))
 }
 
-static DEFAULT_ROOT: Lazy<String> = Lazy::new(|| {
-    std::env::var("PROTO_ROOT")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            std::env::current_dir()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default()
-        })
-});
+#[derive(Deserialize)]
+struct JsonReq {
+    #[serde(default)]
+    root: String,
+    #[serde(default)]
+    proto: String,
+    /// The message's full name.
+    #[serde(rename = "type", default)]
+    ty: String,
+    #[serde(default)]
+    body: String,
+}
+
+/// A request body (proto text or JSON) as the message's proto3 JSON, for a Connect call made
+/// from .proto files: Connect sends JSON.
+async fn to_json(Json(req): Json<JsonReq>) -> Json<Value> {
+    let root = match resolve_root(Some(&req.root)) {
+        Ok(r) => r,
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
+    match encode_json_off_thread(&root, &req.proto, &req.ty, &req.body).await {
+        Ok(j) => Json(json!({ "ok": true, "json": j })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
 
 const SKIP_DIRS: &[&str] = &["node_modules", "output-grpc", "dist", ".git"];
 
@@ -42,7 +56,7 @@ fn resolve_root(root: Option<&str>) -> Result<PathBuf, String> {
     let r = root
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_ROOT.as_str());
+        .ok_or("choose the folder that holds your .proto files")?;
     let abs = if let Some(rest) = r.strip_prefix('~') {
         PathBuf::from(home_dir()).join(rest.trim_start_matches('/'))
     } else {
@@ -54,15 +68,38 @@ fn resolve_root(root: Option<&str>) -> Result<PathBuf, String> {
     Ok(abs)
 }
 
-fn list_protos(root: &Path) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    walk_protos(root, root, 0, &mut out);
-    out.sort();
-    out
+/// How many files and folders a proto scan looks at before it says the folder is too wide.
+const SCAN_MAX: usize = 50_000;
+
+/// The .proto files under `root`, or why not: a folder as wide as a disk (`/`, a home folder)
+/// would take minutes, so the scan stops past [`SCAN_MAX`] entries and asks for a narrower one.
+fn list_protos(root: &Path) -> Result<Vec<String>, String> {
+    list_protos_within(root, SCAN_MAX)
 }
 
-fn walk_protos(root: &Path, dir: &Path, depth: u32, out: &mut Vec<String>) {
-    if depth > 8 {
+fn list_protos_within(root: &Path, max: usize) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = 0;
+    walk_protos(root, root, 0, &mut out, &mut seen, max);
+    if seen > max {
+        return Err(format!(
+            "{} holds too many files to scan; pick the folder your .proto files are in",
+            root.display()
+        ));
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn walk_protos(
+    root: &Path,
+    dir: &Path,
+    depth: u32,
+    out: &mut Vec<String>,
+    seen: &mut usize,
+    max: usize,
+) {
+    if depth > 8 || *seen > max {
         return;
     }
     let entries = match std::fs::read_dir(dir) {
@@ -70,6 +107,10 @@ fn walk_protos(root: &Path, dir: &Path, depth: u32, out: &mut Vec<String>) {
         Err(_) => return,
     };
     for entry in entries.flatten() {
+        *seen += 1;
+        if *seen > max {
+            return;
+        }
         let name = entry.file_name().to_string_lossy().to_string();
         if SKIP_DIRS.contains(&name.as_str()) || name.starts_with('.') {
             continue;
@@ -77,7 +118,7 @@ fn walk_protos(root: &Path, dir: &Path, depth: u32, out: &mut Vec<String>) {
         let p = entry.path();
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
         if is_dir {
-            walk_protos(root, &p, depth + 1, out);
+            walk_protos(root, &p, depth + 1, out, seen, max);
         } else if name.ends_with(".proto") {
             if let Ok(rel) = p.strip_prefix(root) {
                 out.push(rel.to_string_lossy().to_string());
@@ -93,6 +134,10 @@ struct RpcDef {
     method: String,
     req: String,
     res: String,
+    #[serde(rename = "clientStream")]
+    client_stream: bool,
+    #[serde(rename = "serverStream")]
+    server_stream: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -108,6 +153,9 @@ struct FieldDef {
     ty: String,
     repeated: bool,
     comment: String,
+    /// The `oneof` the field belongs to: only one of its fields may be set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oneof: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -128,6 +176,10 @@ struct ProtoInfo {
     services: Vec<ServiceDef>,
     messages: Vec<MessageDef>,
     enums: Vec<EnumDef>,
+    /// Why the hints may be partial: the file did not compile, so a plainer reading was used, or
+    /// imports were left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
 }
 
 fn is_ident(c: char) -> bool {
@@ -191,7 +243,27 @@ fn find_keyword(src: &[char], from: usize, kw: &[char]) -> Option<usize> {
     None
 }
 
+/// What a .proto file declares, for the method list, the field hints and the template. Read from
+/// the compiled descriptor (nested messages, oneofs, options and imports all resolved) when the
+/// file compiles; otherwise from a plainer reading of the text, with the compile error named.
 fn inspect_proto(root: &Path, rel: &str) -> ProtoInfo {
+    match inspect_descriptor(root, rel) {
+        Ok(info) => info,
+        Err(e) => {
+            let mut info = inspect_text(root, rel);
+            let cut = info.warning.take();
+            info.warning = Some(match cut {
+                Some(c) => {
+                    format!("{e}; field hints are read from the text and may be partial ({c})")
+                }
+                None => format!("{e}; field hints are read from the text and may be partial"),
+            });
+            info
+        }
+    }
+}
+
+fn inspect_text(root: &Path, rel: &str) -> ProtoInfo {
     let mut services: Vec<ServiceDef> = Vec::new();
     let mut enums: Vec<EnumDef> = Vec::new();
     let mut messages: Vec<MessageDef> = Vec::new();
@@ -212,8 +284,252 @@ fn inspect_proto(root: &Path, rel: &str) -> ProtoInfo {
         services,
         messages,
         enums,
+        warning: (visited.len() >= IMPORT_MAX)
+            .then(|| format!("only the first {IMPORT_MAX} imported files were read")),
     }
 }
+
+/// The file and its imports compiled, and the entry file among them.
+fn compile(
+    root: &Path,
+    proto_rel: &str,
+) -> Result<(Vec<protobuf::reflect::FileDescriptor>, String), String> {
+    let input = root.join(proto_rel);
+    let mut parser = protobuf_parse::Parser::new();
+    parser.pure();
+    parser.include(root);
+    if let Some(parent) = input.parent() {
+        if parent != root {
+            parser.include(parent);
+        }
+    }
+    let inc = root.join("include");
+    if inc.is_dir() {
+        parser.include(&inc);
+    }
+    parser.input(&input);
+    // `{:#}` gives the whole cause chain: the outer text alone is only "using pure parser"
+    let parsed = parser.parse_and_typecheck().map_err(|e| format!("{e:#}"))?;
+    let entry = parsed
+        .relative_paths
+        .first()
+        .map(|p| p.to_str().to_string())
+        .unwrap_or_default();
+    let files = protobuf::reflect::FileDescriptor::new_dynamic_fds(parsed.file_descriptors, &[])
+        .map_err(|e| format!("{e}"))?;
+    Ok((files, entry))
+}
+
+fn inspect_descriptor(root: &Path, rel: &str) -> Result<ProtoInfo, String> {
+    use protobuf::reflect::{EnumDescriptor, MessageDescriptor};
+    let (files, entry) = compile(root, rel)?;
+    let main = files
+        .iter()
+        .find(|f| f.proto().name() == entry)
+        .or_else(|| files.last())
+        .ok_or("the file declares nothing")?;
+    let comments = field_comments(&std::fs::read_to_string(root.join(rel)).unwrap_or_default());
+
+    let services = main
+        .services()
+        .map(|s| ServiceDef {
+            service: s.proto().name().to_string(),
+            rpcs: s
+                .methods()
+                .map(|m| RpcDef {
+                    method: m.proto().name().to_string(),
+                    req: m.input_type().full_name().to_string(),
+                    res: m.output_type().full_name().to_string(),
+                    client_stream: m.proto().client_streaming(),
+                    server_stream: m.proto().server_streaming(),
+                })
+                .collect(),
+        })
+        .collect();
+
+    fn walk(
+        m: MessageDescriptor,
+        pkg: &str,
+        comments: &HashMap<(String, String), String>,
+        messages: &mut Vec<MessageDef>,
+        enums: &mut Vec<EnumDef>,
+    ) {
+        if m.is_map_entry() {
+            return;
+        }
+        // the comment table is keyed by the message's path inside its file: Outer.Inner
+        let local = m
+            .full_name()
+            .strip_prefix(&format!("{pkg}."))
+            .unwrap_or(m.full_name())
+            .to_string();
+        let fields = m
+            .fields()
+            .map(|f| FieldDef {
+                name: f.name().to_string(),
+                ty: field_type(&f),
+                repeated: f.is_repeated(),
+                comment: comments
+                    .get(&(local.clone(), f.name().to_string()))
+                    .cloned()
+                    .unwrap_or_default(),
+                oneof: f.containing_oneof().map(|o| o.name().to_string()),
+            })
+            .collect();
+        messages.push(MessageDef {
+            name: m.full_name().to_string(),
+            fields,
+        });
+        for e in m.nested_enums() {
+            enums.push(enum_def(&e));
+        }
+        for n in m.nested_messages() {
+            walk(n, pkg, comments, messages, enums);
+        }
+    }
+    fn enum_def(e: &EnumDescriptor) -> EnumDef {
+        EnumDef {
+            name: e.full_name().to_string(),
+            values: e.values().map(|v| v.name().to_string()).collect(),
+        }
+    }
+
+    let mut messages = Vec::new();
+    let mut enums = Vec::new();
+    for f in &files {
+        let none = HashMap::new();
+        // comments are read from the entry file only: an import's path may not be on disk as named
+        let c = if std::ptr::eq(f, main) {
+            &comments
+        } else {
+            &none
+        };
+        for e in f.enums() {
+            enums.push(enum_def(&e));
+        }
+        for m in f.messages() {
+            walk(m, f.package(), c, &mut messages, &mut enums);
+        }
+    }
+    Ok(ProtoInfo {
+        pkg: main.package().to_string(),
+        services,
+        messages,
+        enums,
+        warning: None,
+    })
+}
+
+/// A field's type as the hints and the template read it: a scalar's proto name, a message or
+/// enum's full name, or `map<K,V>`.
+fn field_type(f: &protobuf::reflect::FieldDescriptor) -> String {
+    use protobuf::reflect::{RuntimeFieldType, RuntimeType};
+    fn rt(t: &RuntimeType) -> String {
+        match t {
+            RuntimeType::I32 => "int32".into(),
+            RuntimeType::I64 => "int64".into(),
+            RuntimeType::U32 => "uint32".into(),
+            RuntimeType::U64 => "uint64".into(),
+            RuntimeType::F32 => "float".into(),
+            RuntimeType::F64 => "double".into(),
+            RuntimeType::Bool => "bool".into(),
+            RuntimeType::String => "string".into(),
+            RuntimeType::VecU8 => "bytes".into(),
+            RuntimeType::Enum(e) => e.full_name().to_string(),
+            RuntimeType::Message(m) => m.full_name().to_string(),
+        }
+    }
+    if let RuntimeFieldType::Map(k, v) = f.runtime_field_type() {
+        return format!("map<{},{}>", rt(&k), rt(&v));
+    }
+    use protobuf::descriptor::field_descriptor_proto::Type;
+    match f.proto().type_() {
+        Type::TYPE_MESSAGE | Type::TYPE_ENUM | Type::TYPE_GROUP => {
+            f.proto().type_name().trim_start_matches('.').to_string()
+        }
+        t => format!("{t:?}").trim_start_matches("TYPE_").to_lowercase(),
+    }
+}
+
+/// The comment written with each field, keyed by (message path in the file, field name): a
+/// comment on the field's own line, or else on the lines right above it.
+fn field_comments(src: &str) -> HashMap<(String, String), String> {
+    let mut out = HashMap::new();
+    // one entry per open brace: the message it opened, or None for any other block
+    let mut stack: Vec<Option<String>> = Vec::new();
+    let mut above: Vec<String> = Vec::new();
+    let mut in_block_comment = false;
+    for line in src.lines() {
+        let t = line.trim();
+        if in_block_comment {
+            if t.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if t.starts_with("/*") {
+            in_block_comment = !t.contains("*/");
+            continue;
+        }
+        let (code, comment) = match t.find("//") {
+            Some(i) => (t[..i].trim(), t[i + 2..].trim()),
+            None => (t, ""),
+        };
+        if code.is_empty() {
+            if comment.is_empty() {
+                above.clear();
+            } else {
+                above.push(comment.to_string());
+            }
+            continue;
+        }
+        let path = stack
+            .iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(".");
+        if code.contains('=') && code.ends_with(';') && !path.is_empty() {
+            let lhs = code[..code.find('=').unwrap_or(0)].trim();
+            let name: String = lhs
+                .chars()
+                .rev()
+                .take_while(|&c| is_ident(c))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let text = if comment.is_empty() {
+                above.join(" ")
+            } else {
+                comment.to_string()
+            };
+            if !name.is_empty() && !text.is_empty() {
+                out.insert((path, name), text);
+            }
+        }
+        above.clear();
+        for ch in code.chars() {
+            match ch {
+                '{' => {
+                    let msg = code
+                        .strip_prefix("message")
+                        .filter(|r| r.starts_with(char::is_whitespace))
+                        .map(|r| r.trim().chars().take_while(|&c| is_ident(c)).collect());
+                    stack.push(msg);
+                }
+                '}' => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// How many files a plain text reading follows through imports.
+const IMPORT_MAX: usize = 25;
 
 #[allow(clippy::too_many_arguments)]
 fn parse_file(
@@ -226,7 +542,7 @@ fn parse_file(
     messages: &mut Vec<MessageDef>,
     enums: &mut Vec<EnumDef>,
 ) {
-    if visited.iter().any(|v| v == file_rel) || visited.len() >= 25 {
+    if visited.iter().any(|v| v == file_rel) || visited.len() >= IMPORT_MAX {
         return;
     }
     visited.push(file_rel.to_string());
@@ -378,6 +694,12 @@ fn parse_rpcs(body: &[char]) -> Vec<RpcDef> {
             continue;
         }
         i += 1;
+        // `rpc X(stream Req)`: the word is a marker, not the request type
+        let (maybe_stream, ni) = read_word(body, i);
+        let client_stream = maybe_stream == "stream";
+        if client_stream {
+            i = ni;
+        }
         let (req, ni) = read_type(body, i);
         i = ni;
         // to )
@@ -400,17 +722,21 @@ fn parse_rpcs(body: &[char]) -> Vec<RpcDef> {
         }
         i += 1;
         // optional stream
-        let save = i;
         let (maybe_stream, ni) = read_word(body, i);
-        if maybe_stream == "stream" {
+        let server_stream = maybe_stream == "stream";
+        if server_stream {
             i = ni;
-        } else {
-            i = save;
         }
         let (res, ni) = read_type(body, i);
         i = ni;
         if !method.is_empty() && !req.is_empty() && !res.is_empty() {
-            out.push(RpcDef { method, req, res });
+            out.push(RpcDef {
+                method,
+                req,
+                res,
+                client_stream,
+                server_stream,
+            });
         }
         from = i;
     }
@@ -549,6 +875,13 @@ fn parse_fields(body: &str) -> Vec<FieldDef> {
             continue;
         }
         rest = rest[num.len()..].trim_start();
+        // field options, `[deprecated = true]`, come before the `;`
+        if rest.starts_with('[') {
+            match rest.find(']') {
+                Some(close) => rest = rest[close + 1..].trim_start(),
+                None => continue,
+            }
+        }
         if !rest.starts_with(';') {
             continue;
         }
@@ -564,6 +897,7 @@ fn parse_fields(body: &str) -> Vec<FieldDef> {
             ty: ty_clean,
             repeated,
             comment,
+            oneof: None,
         });
     }
     out
@@ -571,31 +905,12 @@ fn parse_fields(body: &str) -> Vec<FieldDef> {
 
 // ------------------------------------------------------------- proto reflect --
 
-fn load_descriptor(
+pub(super) fn load_descriptor(
     root: &Path,
     proto_rel: &str,
     full_name: &str,
 ) -> Result<protobuf::reflect::MessageDescriptor, String> {
-    let input = root.join(proto_rel);
-    let mut parser = protobuf_parse::Parser::new();
-    parser.pure();
-    parser.include(root);
-    if let Some(parent) = input.parent() {
-        if parent != root {
-            parser.include(parent);
-        }
-    }
-    let inc = root.join("include");
-    if inc.is_dir() {
-        parser.include(&inc);
-    }
-    parser.input(&input);
-
-    let parsed = parser.parse_and_typecheck().map_err(|e| format!("{e}"))?;
-    let fds = parsed.file_descriptors;
-    let descriptors =
-        protobuf::reflect::FileDescriptor::new_dynamic_fds(fds, &[]).map_err(|e| format!("{e}"))?;
-
+    let (descriptors, _) = compile(root, proto_rel)?;
     let bare = full_name.strip_prefix('.').unwrap_or(full_name);
     let dotted = format!(".{bare}");
     for fd in &descriptors {
@@ -606,6 +921,20 @@ fn load_descriptor(
     Err(format!("message not found: {bare}"))
 }
 
+/// The request message from its body: proto3 JSON when it starts with `{`, else protobuf text.
+fn build_message(
+    md: &protobuf::reflect::MessageDescriptor,
+    text: &str,
+) -> Result<Box<dyn protobuf::MessageDyn>, String> {
+    if text.trim_start().starts_with('{') {
+        return protobuf_json_mapping::parse_dyn_from_str(md, text)
+            .map_err(|e| format!("bad request JSON: {e}"));
+    }
+    let mut msg = md.new_instance();
+    protobuf::text_format::merge_from_str(&mut *msg, text).map_err(|e| format!("{e}"))?;
+    Ok(msg)
+}
+
 fn encode_text(
     root: &Path,
     proto_rel: &str,
@@ -613,9 +942,30 @@ fn encode_text(
     text: &str,
 ) -> Result<Vec<u8>, String> {
     let md = load_descriptor(root, proto_rel, req_type)?;
-    let mut msg = md.new_instance();
-    protobuf::text_format::merge_from_str(&mut *msg, text).map_err(|e| format!("{e}"))?;
-    msg.write_to_bytes_dyn().map_err(|e| format!("{e}"))
+    build_message(&md, text)?
+        .write_to_bytes_dyn()
+        .map_err(|e| format!("{e}"))
+}
+
+/// The body (proto text or proto3 JSON) as the request's proto3 JSON (camelCase names, the form a
+/// gRPC-Web JSON client sends).
+fn encode_text_json(
+    root: &Path,
+    proto_rel: &str,
+    req_type: &str,
+    text: &str,
+) -> Result<String, String> {
+    let md = load_descriptor(root, proto_rel, req_type)?;
+    protobuf_json_mapping::print_to_string(&*build_message(&md, text)?).map_err(|e| format!("{e}"))
+}
+
+/// A JSON response message, indented. Text that is not JSON is shown as it came, so a server
+/// that answers something else is still readable.
+fn pretty_json(bytes: &[u8]) -> String {
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
 }
 
 fn decode_bytes(
@@ -652,6 +1002,23 @@ async fn encode_off_thread(
         .map_err(|e| format!("encode task failed: {e}"))?
 }
 
+async fn encode_json_off_thread(
+    root: &Path,
+    proto_rel: &str,
+    req_type: &str,
+    text: &str,
+) -> Result<String, String> {
+    let (root, proto_rel, req_type, text) = (
+        root.to_path_buf(),
+        proto_rel.to_string(),
+        req_type.to_string(),
+        text.to_string(),
+    );
+    tokio::task::spawn_blocking(move || encode_text_json(&root, &proto_rel, &req_type, &text))
+        .await
+        .map_err(|e| format!("encode task failed: {e}"))?
+}
+
 async fn decode_off_thread(
     root: &Path,
     proto_rel: &str,
@@ -684,9 +1051,15 @@ fn frame(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn deframe(buf: &[u8]) -> (Vec<Vec<u8>>, HashMap<String, String>) {
+/// A gRPC-Web message's bytes, or why they cannot be read.
+type Frame = Result<Vec<u8>, String>;
+
+/// The messages and trailers of a gRPC-Web body. A message with the compressed flag (0x01) is
+/// inflated when `encoding` (the answer's `grpc-encoding`) is gzip or deflate, and otherwise kept
+/// as an error naming why it cannot be read.
+fn deframe(buf: &[u8], encoding: &str) -> (Vec<Frame>, HashMap<String, String>) {
     let mut off = 0usize;
-    let mut frames: Vec<Vec<u8>> = Vec::new();
+    let mut frames: Vec<Frame> = Vec::new();
     let mut trailer_text = String::new();
     while off + 5 <= buf.len() {
         let flag = buf[off];
@@ -696,8 +1069,10 @@ fn deframe(buf: &[u8]) -> (Vec<Vec<u8>>, HashMap<String, String>) {
         let chunk = &buf[off + 5..end];
         if flag & 0x80 != 0 {
             trailer_text.push_str(&String::from_utf8_lossy(chunk));
+        } else if flag & 0x01 != 0 {
+            frames.push(inflate(chunk, encoding));
         } else {
-            frames.push(chunk.to_vec());
+            frames.push(Ok(chunk.to_vec()));
         }
         off += 5 + len;
     }
@@ -713,6 +1088,58 @@ fn deframe(buf: &[u8]) -> (Vec<Vec<u8>>, HashMap<String, String>) {
         }
     }
     (frames, trailers)
+}
+
+/// A compressed message's bytes, for the encodings gRPC servers use.
+fn inflate(chunk: &[u8], encoding: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    let read = match encoding.trim().to_ascii_lowercase().as_str() {
+        "gzip" => flate2::read::GzDecoder::new(chunk).read_to_end(&mut out),
+        "deflate" => flate2::read::ZlibDecoder::new(chunk).read_to_end(&mut out),
+        "" => {
+            return Err(
+                "the message is marked compressed but the answer names no grpc-encoding".into(),
+            )
+        }
+        other => {
+            return Err(format!(
+                "the message is compressed with {other}, which Conduit cannot read"
+            ))
+        }
+    };
+    read.map(|_| out)
+        .map_err(|e| format!("the {encoding} message could not be inflated: {e}"))
+}
+
+/// A `grpc-web-text` body as bytes: base64, possibly in several padded pieces (one per flush).
+fn web_text_bytes(buf: &[u8]) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    let text: Vec<u8> = buf
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        // a piece ends after its padding; the last may have none
+        let mut end = start;
+        while end < text.len() && text[end] != b'=' {
+            end += 1;
+        }
+        while end < text.len() && text[end] == b'=' {
+            end += 1;
+        }
+        let piece = &text[start..end];
+        out.extend(
+            base64::engine::general_purpose::STANDARD
+                .decode(piece)
+                .map_err(|e| format!("the grpc-web-text answer is not valid base64: {e}"))?,
+        );
+        start = end;
+    }
+    Ok(out)
 }
 
 fn decode_grpc_message(m: &str) -> String {
@@ -800,9 +1227,12 @@ impl tonic::codec::Decoder for RawDecoder {
 }
 
 struct DirectOk {
-    resp: Vec<u8>,
+    /// One message for a unary call, every one received for a server stream.
+    messages: Vec<Vec<u8>>,
     headers: HashMap<String, String>,
     trailers: HashMap<String, String>,
+    /// Why a stream was cut short, when it was.
+    note: Option<String>,
 }
 
 /// How a direct call failed.
@@ -820,6 +1250,27 @@ enum DirectErr {
         /// `grpc-status-details-bin`, when the server attached a `google.rpc.Status`.
         status_bin: Vec<u8>,
     },
+}
+
+impl From<super::grpc_reflect::UnaryErr> for DirectErr {
+    fn from(e: super::grpc_reflect::UnaryErr) -> Self {
+        use super::grpc_reflect::UnaryErr as U;
+        match e {
+            U::NotSent(m) => Self::NotSent(m),
+            U::Failed { chain, timed_out } => Self::Failed { chain, timed_out },
+            U::Status {
+                code,
+                details,
+                trailers,
+                status_bin,
+            } => Self::Status {
+                code,
+                details,
+                trailers,
+                status_bin,
+            },
+        }
+    }
 }
 
 impl DirectErr {
@@ -913,50 +1364,206 @@ pub(super) fn apply_metadata(
     Ok(())
 }
 
+/// TLS choices for a direct call: skip the certificate check (a self-signed dev server), and the
+/// name the server is asked for (`:authority` and the TLS server name) when it differs from the
+/// address dialled, as behind a port-forward or a load balancer.
+#[derive(Deserialize, Clone, Default)]
+pub(super) struct TlsOpts {
+    #[serde(rename = "skipVerify", default)]
+    pub skip_verify: bool,
+    #[serde(default)]
+    pub authority: Option<String>,
+}
+
+/// Why a channel could not be opened.
+pub(super) enum ChannelErr {
+    /// Refused before anything was sent: a bad target or authority, the TLS setup.
+    NotSent(String),
+    /// The connection failed: the cause chain, and whether Conduit's connect timeout ran out.
+    Failed { chain: Vec<String>, timed_out: bool },
+}
+
+/// A channel to `target` (host:port, or a full http(s) URL). Plaintext unless `plaintext` is
+/// false; `call_timeout` limits each call on it.
+pub(super) async fn open_channel(
+    target: &str,
+    plaintext: bool,
+    tls: &TlsOpts,
+    connect_timeout: Duration,
+    call_timeout: Option<Duration>,
+) -> Result<tonic::transport::Channel, ChannelErr> {
+    use super::attempt::{chain, describe};
+    let t = target.trim();
+    let uri = if t.starts_with("http://") || t.starts_with("https://") {
+        t.to_string()
+    } else if plaintext {
+        format!("http://{t}")
+    } else {
+        format!("https://{t}")
+    };
+    let secure = uri.starts_with("https://");
+    let authority = tls
+        .authority
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    // with the certificate check skipped, Conduit makes the TLS connection itself, so tonic is
+    // given the plain address and told the scheme through the origin
+    let dial = if secure && tls.skip_verify {
+        uri.replacen("https://", "http://", 1)
+    } else {
+        uri.clone()
+    };
+    let mut ep = tonic::transport::Channel::from_shared(dial)
+        .map_err(|e| ChannelErr::NotSent(format!("bad target {t:?}: {}", describe(&e))))?
+        .connect_timeout(connect_timeout);
+    if let Some(d) = call_timeout {
+        ep = ep.timeout(d);
+    }
+    let scheme = if secure { "https" } else { "http" };
+    let host_of = |a: &str| -> String {
+        let a = a
+            .trim_start_matches("https://")
+            .trim_start_matches("http://");
+        let a = a.split('/').next().unwrap_or(a);
+        match a.rfind(':') {
+            Some(i) if !a.ends_with(']') && a[..i].contains(':') => a.to_string(),
+            Some(i) => a[..i].trim_matches(['[', ']']).to_string(),
+            None => a.trim_matches(['[', ']']).to_string(),
+        }
+    };
+    if authority.is_some() || (secure && tls.skip_verify) {
+        let shown = authority.map(str::to_string).unwrap_or_else(|| {
+            uri.split("://")
+                .nth(1)
+                .unwrap_or(t)
+                .split('/')
+                .next()
+                .unwrap_or(t)
+                .to_string()
+        });
+        let origin: http::Uri = format!("{scheme}://{shown}").parse().map_err(|e| {
+            ChannelErr::NotSent(format!("bad authority {shown:?}: {}", describe(&e)))
+        })?;
+        ep = ep.origin(origin);
+    }
+    let failed = |e: tonic::transport::Error| ChannelErr::Failed {
+        chain: chain(&e),
+        timed_out: conduit_timed_out(&e),
+    };
+    if secure && tls.skip_verify {
+        let name = host_of(authority.unwrap_or(&uri));
+        let server_name = rustls::pki_types::ServerName::try_from(name.clone())
+            .map_err(|e| ChannelErr::NotSent(format!("bad TLS server name {name:?}: {e}")))?;
+        let mut config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(super::diag::AcceptAll))
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = SkipVerifyConnector {
+            config: std::sync::Arc::new(config),
+            server_name,
+        };
+        return ep.connect_with_connector(connector).await.map_err(failed);
+    }
+    if secure {
+        let mut cfg = tonic::transport::ClientTlsConfig::new().with_native_roots();
+        if let Some(a) = authority {
+            cfg = cfg.domain_name(host_of(a));
+        }
+        ep = ep
+            .tls_config(cfg)
+            .map_err(|e| ChannelErr::NotSent(format!("TLS setup failed: {}", describe(&e))))?;
+    }
+    ep.connect().await.map_err(failed)
+}
+
+/// Dials the address tonic is given and speaks TLS over it with any certificate accepted.
+#[derive(Clone)]
+struct SkipVerifyConnector {
+    config: std::sync::Arc<rustls::ClientConfig>,
+    server_name: rustls::pki_types::ServerName<'static>,
+}
+
+impl tonic::codegen::Service<http::Uri> for SkipVerifyConnector {
+    type Response = hyper_util::rt::TokioIo<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
+    type Error = std::io::Error;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: http::Uri) -> Self::Future {
+        let config = self.config.clone();
+        let name = self.server_name.clone();
+        Box::pin(async move {
+            let host = uri
+                .host()
+                .unwrap_or_default()
+                .trim_matches(['[', ']'])
+                .to_string();
+            let port = uri.port_u16().unwrap_or(443);
+            let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+            let tls = tokio_rustls::TlsConnector::from(config)
+                .connect(name, tcp)
+                .await?;
+            Ok(hyper_util::rt::TokioIo::new(tls))
+        })
+    }
+}
+
+/// A direct call: unary, or every message of a server stream when the .proto says
+/// `returns (stream …)`.
 async fn call_direct(
     req: &CallReq,
     payload: Vec<u8>,
     timeout_ms: u64,
 ) -> Result<DirectOk, DirectErr> {
-    use super::attempt::{chain, describe};
+    use super::attempt::describe;
     let target = req.target.clone().unwrap_or_default();
     let target = target.trim().to_string();
     let plaintext = req.plaintext.unwrap_or(true);
-    let scheme = if plaintext { "http" } else { "https" };
-    let uri = format!("{scheme}://{target}");
 
     let grpc_path = req.grpc_path.clone().unwrap_or_default();
     let path = http::uri::PathAndQuery::from_maybe_shared(grpc_path.clone()).map_err(|e| {
         DirectErr::NotSent(format!("bad method path {grpc_path:?}: {}", describe(&e)))
     })?;
-    let mut ep = tonic::transport::Channel::from_shared(uri)
-        .map_err(|e| DirectErr::NotSent(format!("bad target {target:?}: {}", describe(&e))))?;
-    ep = ep
-        .timeout(Duration::from_millis(timeout_ms))
-        .connect_timeout(Duration::from_millis(timeout_ms));
-    if !plaintext {
-        ep = ep
-            .tls_config(tonic::transport::ClientTlsConfig::new().with_native_roots())
-            .map_err(|e| DirectErr::NotSent(format!("TLS setup failed: {}", describe(&e))))?;
-    }
+    let timeout = Duration::from_millis(timeout_ms);
+    let channel = open_channel(&target, plaintext, &req.tls, timeout, Some(timeout))
+        .await
+        .map_err(|e| match e {
+            ChannelErr::NotSent(m) => DirectErr::NotSent(m),
+            ChannelErr::Failed { chain, timed_out } => DirectErr::Failed { chain, timed_out },
+        })?;
 
-    let channel = ep.connect().await.map_err(|e| DirectErr::Failed {
-        chain: chain(&e),
-        timed_out: conduit_timed_out(&e),
-    })?;
+    let headers = req.headers.clone().unwrap_or_default();
+    if req.server_stream {
+        let ok =
+            super::grpc_reflect::server_stream(channel, &grpc_path, payload, &headers, timeout_ms)
+                .await
+                .map_err(DirectErr::from)?;
+        return Ok(DirectOk {
+            messages: ok.messages,
+            headers: ok.headers,
+            trailers: ok.trailers,
+            note: ok.note,
+        });
+    }
 
     let mut grpc = tonic::client::Grpc::new(channel);
     grpc.ready().await.map_err(|e| DirectErr::Failed {
-        chain: chain(&e),
+        chain: super::attempt::chain(&e),
         timed_out: conduit_timed_out(&e),
     })?;
 
     let mut request = tonic::Request::new(payload);
-    apply_metadata(
-        request.metadata_mut(),
-        &req.headers.clone().unwrap_or_default(),
-    )
-    .map_err(DirectErr::NotSent)?;
+    apply_metadata(request.metadata_mut(), &headers).map_err(DirectErr::NotSent)?;
 
     match grpc.unary(request, path, RawCodec).await {
         Ok(resp) => {
@@ -965,9 +1572,10 @@ async fn call_direct(
             let _ = extensions;
             let trailers = md_to_obj(&meta);
             Ok(DirectOk {
-                resp: body.to_vec(),
+                messages: vec![body.to_vec()],
                 headers,
                 trailers,
+                note: None,
             })
         }
         Err(status) => Err(DirectErr::from_status(&status)),
@@ -1002,6 +1610,16 @@ struct CallReq {
     plaintext: Option<bool>,
     #[serde(rename = "grpcPath", default)]
     grpc_path: Option<String>,
+    /// Gateway calls: how each message is written, `proto` (binary, the default) or `json`
+    /// (proto3 JSON, `application/grpc-web+json`).
+    #[serde(default)]
+    encoding: Option<String>,
+    /// Direct: the method streams its answer (`returns (stream …)` in the .proto).
+    #[serde(rename = "serverStream", default)]
+    server_stream: bool,
+    /// Direct over TLS: skip the certificate check, and the authority to ask for.
+    #[serde(flatten)]
+    tls: TlsOpts,
 }
 
 #[derive(Deserialize)]
@@ -1016,10 +1634,6 @@ struct InspectQuery {
 }
 
 // ----------------------------------------------------------------- handlers --
-
-async fn config() -> Json<Value> {
-    Json(json!({ "defaultRoot": DEFAULT_ROOT.as_str() }))
-}
 
 /* The scan is a synchronous directory walk, so it runs on a blocking thread.
 Run directly, a wide root (`/` reaches a great deal at depth 8) holds a
@@ -1036,9 +1650,10 @@ async fn protos(Query(q): Query<RootQuery>) -> Json<Value> {
     })
     .await
     {
-        Ok((root, found)) => {
+        Ok((root, Ok(found))) => {
             Json(json!({ "ok": true, "root": root.to_string_lossy(), "protos": found }))
         }
+        Ok((_, Err(e))) => Json(json!({ "error": e })),
         Err(e) => Json(json!({ "error": format!("proto scan failed: {e}") })),
     }
 }
@@ -1103,9 +1718,19 @@ async fn do_call(req: CallReq) -> Value {
         Err(e) => return not_sent("encode", &e),
     };
 
-    let payload = match encode_off_thread(&root, &req.proto, &req.req_type, &req.text_body).await {
-        Ok(p) => p,
-        Err(e) => return not_sent("encode", &e),
+    // JSON is a gRPC-Web form; a direct call is native gRPC, always binary
+    let json_web = !direct && req.encoding.as_deref() == Some("json");
+    let (payload, request_body) = if json_web {
+        match encode_json_off_thread(&root, &req.proto, &req.req_type, &req.text_body).await {
+            // the log shows the JSON as sent, not the proto text it was written as
+            Ok(j) => (j.clone().into_bytes(), Value::String(j)),
+            Err(e) => return not_sent("encode", &e),
+        }
+    } else {
+        match encode_off_thread(&root, &req.proto, &req.req_type, &req.text_body).await {
+            Ok(p) => (p, request_body),
+            Err(e) => return not_sent("encode", &e),
+        }
     };
 
     if direct {
@@ -1166,34 +1791,49 @@ async fn do_call(req: CallReq) -> Value {
                 });
             }
             Ok(ok) => {
-                let decoded = match decode_off_thread(
-                    &root,
-                    &req.proto,
-                    &req.res_type,
-                    vec![ok.resp.clone()],
-                )
-                .await
-                .pop()
-                .unwrap_or_else(|| Err("no frame".into()))
-                {
-                    Ok(s) => s,
-                    Err(e) => format!("<decode failed: {e}>"),
+                let total = ok.messages.len();
+                let raw_bytes: usize = ok.messages.iter().map(Vec::len).sum();
+                let parts = decode_off_thread(&root, &req.proto, &req.res_type, ok.messages).await;
+                let decoded = if req.server_stream {
+                    if total == 0 {
+                        "(the stream ended without a message)".to_string()
+                    } else {
+                        parts
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, d)| {
+                                let text = d.unwrap_or_else(|e| format!("<decode failed: {e}>"));
+                                format!("──── message {} of {total} ────\n{text}", i + 1)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }
+                } else {
+                    match parts
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| Err("no frame".into()))
+                    {
+                        Ok(s) => s,
+                        Err(e) => format!("<decode failed: {e}>"),
+                    }
                 };
                 let log = attempt.succeeded(Reply {
                     status: 200,
                     headers: &ok.headers,
                     trailers: Some(&ok.trailers),
                     body: Value::String(decoded.clone()),
-                    bytes: ok.resp.len(),
+                    bytes: raw_bytes,
                 });
                 return json!({
                     "ok": true,
                     "httpStatus": 200,
                     "grpcStatus": "0",
-                    "grpcMessage": "",
+                    // a stream cut short (a cap, the timeout) says so where the status message goes
+                    "grpcMessage": ok.note.unwrap_or_default(),
                     "decoded": decoded,
-                    "frames": 1,
-                    "rawBytes": ok.resp.len(),
+                    "frames": total,
+                    "rawBytes": raw_bytes,
                     "durationMs": duration_ms,
                     "reqHeaders": req.headers,
                     "headers": ok.headers,
@@ -1206,7 +1846,12 @@ async fn do_call(req: CallReq) -> Value {
 
     // gateway (gRPC-Web)
     let mut headers: HashMap<String, String> = HashMap::new();
-    headers.insert("content-type".into(), "application/grpc-web+proto".into());
+    let content_type = if json_web {
+        "application/grpc-web+json"
+    } else {
+        "application/grpc-web+proto"
+    };
+    headers.insert("content-type".into(), content_type.into());
     headers.insert("x-grpc-web".into(), "1".into());
     for (k, v) in req.headers.clone().unwrap_or_default() {
         if !v.is_empty() {
@@ -1318,7 +1963,29 @@ async fn do_call(req: CallReq) -> Value {
         return json!({ "ok": false, "stage": "gateway", "httpStatus": status, "error": text, "durationMs": duration_ms, "log": log });
     }
 
-    let (frames, trailers) = deframe(&buf);
+    // grpc-web-text answers are base64 of the same frames
+    let buf = if ct.contains("grpc-web-text") {
+        match web_text_bytes(&buf) {
+            Ok(b) => b,
+            Err(e) => {
+                let log = attempt.succeeded(Reply {
+                    status,
+                    headers: &resp_headers,
+                    trailers: None,
+                    body: Value::String(e.clone()),
+                    bytes: buf.len(),
+                });
+                return json!({ "ok": false, "stage": "decode", "httpStatus": status, "error": e, "durationMs": duration_ms, "log": log });
+            }
+        }
+    } else {
+        buf
+    };
+    let encoding = resp_headers
+        .get("grpc-encoding")
+        .cloned()
+        .unwrap_or_default();
+    let (frames, trailers) = deframe(&buf, &encoding);
     let grpc_status = trailers
         .get("grpc-status")
         .cloned()
@@ -1332,16 +1999,28 @@ async fn do_call(req: CallReq) -> Value {
             .unwrap_or_default(),
     );
 
-    let non_empty: Vec<&Vec<u8>> = frames.iter().filter(|f| !f.is_empty()).collect();
+    let non_empty: Vec<Result<Vec<u8>, String>> = frames
+        .into_iter()
+        .filter(|f| f.as_ref().map(|b| !b.is_empty()).unwrap_or(true))
+        .collect();
     let total = non_empty.len();
     let mut parts: Vec<String> = Vec::new();
-    let decoded = decode_off_thread(
-        &root,
-        &req.proto,
-        &req.res_type,
-        non_empty.iter().map(|f| f.to_vec()).collect(),
-    )
-    .await;
+    // the answer's own content type decides: a server may answer JSON with binary, or the reverse
+    let readable: Vec<Vec<u8>> = non_empty.iter().filter_map(|f| f.clone().ok()).collect();
+    let mut read = if ct.contains("json") {
+        readable.iter().map(|f| Ok(pretty_json(f))).collect()
+    } else {
+        decode_off_thread(&root, &req.proto, &req.res_type, readable).await
+    }
+    .into_iter();
+    // a message that could not be inflated keeps its place, with why
+    let decoded: Vec<Result<String, String>> = non_empty
+        .into_iter()
+        .map(|f| match f {
+            Ok(_) => read.next().unwrap_or_else(|| Err("no frame".into())),
+            Err(e) => Err(e),
+        })
+        .collect();
     for (i, d) in decoded.into_iter().enumerate() {
         let text = match d {
             Ok(s) => s,
@@ -1410,7 +2089,88 @@ fn cut_at_char_boundary(text: &mut String, max: usize) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_proto_scan_of_a_folder_too_wide_stops_and_says_so() {
+        let dir = crate::server::scratch::Scratch::new("conduit-protos", "");
+        std::fs::create_dir_all(dir.join("api")).unwrap();
+        for f in ["api/a.proto", "api/b.proto", "c.txt", "d.txt"] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        assert_eq!(
+            super::list_protos_within(&dir, 10).unwrap(),
+            ["api/a.proto", "api/b.proto"]
+        );
+        let e = super::list_protos_within(&dir, 3).unwrap_err();
+        assert!(e.contains("too many files"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     use super::*;
+
+    /// A scratch proto root holding `test.proto`, removed when dropped.
+    struct ProtoRoot(PathBuf);
+    impl ProtoRoot {
+        fn new(proto: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("conduit-grpc-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("test.proto"), proto).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for ProtoRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_json_body_is_the_messages_proto3_json_with_camel_case_names() {
+        // Arrange
+        let root = ProtoRoot::new(
+            "syntax = \"proto3\";\npackage t.v1;\nmessage Req { string platform_id = 1; int32 page_size = 2; repeated string tags = 3; }\n",
+        );
+        // Act
+        let json = encode_text_json(
+            &root.0,
+            "test.proto",
+            "t.v1.Req",
+            "platform_id: \"50\" page_size: 3 tags: \"a\" tags: \"b\"",
+        )
+        .unwrap();
+        // Assert
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            v,
+            json!({ "platformId": "50", "pageSize": 3, "tags": ["a", "b"] })
+        );
+    }
+
+    #[test]
+    fn a_json_body_that_is_not_the_message_is_refused_before_sending() {
+        // Arrange
+        let root = ProtoRoot::new(
+            "syntax = \"proto3\";\npackage t.v1;\nmessage Req { string platform_id = 1; }\n",
+        );
+        // Act
+        let err =
+            encode_text_json(&root.0, "test.proto", "t.v1.Req", "no_such_field: 1").unwrap_err();
+        // Assert
+        assert!(err.contains("no_such_field"), "{err}");
+    }
+
+    #[test]
+    fn a_json_answer_is_indented_and_anything_else_is_shown_as_it_came() {
+        // Act
+        let pretty = pretty_json(br#"{"status":200,"data":{"slots":[]}}"#);
+        let other = pretty_json(b"not json");
+        // Assert
+        assert_eq!(
+            pretty,
+            "{\n  \"status\": 200,\n  \"data\": {\n    \"slots\": []\n  }\n}"
+        );
+        assert_eq!(other, "not json");
+    }
 
     #[test]
     fn conduits_own_timeout_is_a_timeout_not_a_server_status() {
@@ -1527,5 +2287,126 @@ mod tests {
         let mut short = "ok".to_string();
         cut_at_char_boundary(&mut short, 2000);
         assert_eq!(short, "ok");
+    }
+
+    #[test]
+    fn a_proto_with_oneofs_nested_messages_and_options_gets_every_field() {
+        // Arrange: what the old text reading skipped (a oneof, a nested message and enum, field
+        // options) and a client-streaming method whose request type it read as "stream"
+        let root = ProtoRoot::new(
+            "syntax = \"proto3\";\npackage t.v1;\n\
+             service S {\n  rpc Get(Req) returns (Res);\n  rpc Watch(Req) returns (stream Res);\n  rpc Up(stream Req) returns (Res);\n}\n\
+             message Req {\n  // who asks\n  string user_id = 1;\n  int32 old = 2 [deprecated = true]; // do not use\n\
+               oneof by { string name = 3; int64 id = 4; }\n  Inner inner = 5;\n  map<string, int32> counts = 6;\n\
+               message Inner { Kind kind = 1; enum Kind { A = 0; B = 1; } }\n}\nmessage Res { optional string v = 1; }\n",
+        );
+        // Act
+        let info = inspect_proto(&root.0, "test.proto");
+        // Assert
+        assert!(info.warning.is_none(), "{:?}", info.warning);
+        assert_eq!(info.pkg, "t.v1");
+        let rpcs = &info.services[0].rpcs;
+        assert_eq!(rpcs[0].req, "t.v1.Req");
+        assert!(rpcs[1].server_stream && !rpcs[1].client_stream);
+        assert_eq!(rpcs[2].req, "t.v1.Req");
+        assert!(rpcs[2].client_stream);
+        let req = info.messages.iter().find(|m| m.name == "t.v1.Req").unwrap();
+        let f = |n: &str| req.fields.iter().find(|x| x.name == n).unwrap();
+        assert_eq!(f("user_id").comment, "who asks");
+        assert_eq!(f("old").comment, "do not use");
+        assert_eq!(f("name").oneof.as_deref(), Some("by"));
+        assert_eq!(f("id").oneof.as_deref(), Some("by"));
+        assert_eq!(f("inner").ty, "t.v1.Req.Inner");
+        assert_eq!(f("counts").ty, "map<string,int32>");
+        assert!(info.messages.iter().any(|m| m.name == "t.v1.Req.Inner"));
+        assert!(info
+            .enums
+            .iter()
+            .any(|e| e.name == "t.v1.Req.Inner.Kind" && e.values == ["A", "B"]));
+        // proto3 `optional` is not a choice between fields
+        let res = info.messages.iter().find(|m| m.name == "t.v1.Res").unwrap();
+        assert_eq!(res.fields[0].oneof, None);
+    }
+
+    #[test]
+    fn a_proto_that_does_not_compile_still_lists_its_methods_and_says_why() {
+        // Arrange: an import that is not there
+        let root = ProtoRoot::new(
+            "syntax = \"proto3\";\npackage t;\nimport \"missing.proto\";\n\
+             service S { rpc Up(stream Req) returns (Res); }\n\
+             message Req { string a = 1 [json_name = \"x\"]; }\nmessage Res {}\n",
+        );
+        // Act
+        let info = inspect_proto(&root.0, "test.proto");
+        // Assert
+        assert!(
+            info.warning
+                .as_deref()
+                .unwrap_or("")
+                .contains("missing.proto"),
+            "{:?}",
+            info.warning
+        );
+        let up = &info.services[0].rpcs[0];
+        assert_eq!((up.req.as_str(), up.client_stream), ("Req", true));
+        let req = info.messages.iter().find(|m| m.name == "Req").unwrap();
+        assert_eq!(req.fields[0].name, "a", "a field with options is kept");
+    }
+
+    #[test]
+    fn a_proto_mode_body_may_be_proto3_json_or_text() {
+        let root = ProtoRoot::new(
+            "syntax = \"proto3\";\npackage t;\nmessage Req { string platform_id = 1; int32 n = 2; }\n",
+        );
+        let from_json = encode_text(
+            &root.0,
+            "test.proto",
+            "t.Req",
+            "{\"platformId\": \"7\", \"n\": 2}",
+        )
+        .unwrap();
+        let from_text =
+            encode_text(&root.0, "test.proto", "t.Req", "platform_id: \"7\" n: 2").unwrap();
+        assert_eq!(from_json, from_text);
+        let e = encode_text(&root.0, "test.proto", "t.Req", "{\"nope\": 1}").unwrap_err();
+        assert!(e.starts_with("bad request JSON"), "{e}");
+    }
+
+    #[test]
+    fn a_compressed_or_text_grpc_web_answer_is_read() {
+        use std::io::Write;
+        // Arrange: one gzip message and the trailers
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(b"hello").unwrap();
+        let packed = gz.finish().unwrap();
+        let mut body = vec![0x01];
+        body.extend_from_slice(&(packed.len() as u32).to_be_bytes());
+        body.extend_from_slice(&packed);
+        let trailer = b"grpc-status:0\r\n";
+        body.push(0x80);
+        body.extend_from_slice(&(trailer.len() as u32).to_be_bytes());
+        body.extend_from_slice(trailer);
+        // Act
+        let (frames, trailers) = deframe(&body, "gzip");
+        let (unknown, _) = deframe(&body, "snappy");
+        // Assert
+        assert_eq!(frames[0].as_deref().unwrap(), b"hello");
+        assert_eq!(trailers["grpc-status"], "0");
+        assert!(unknown[0].as_ref().unwrap_err().contains("snappy"));
+        // grpc-web-text: base64, in pieces as a server flushes them
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let text = format!("{}{}", b64.encode(&body[..3]), b64.encode(&body[3..]));
+        assert_eq!(web_text_bytes(text.as_bytes()).unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn a_bad_authority_is_refused_before_sending() {
+        let tls = TlsOpts {
+            skip_verify: false,
+            authority: Some("bad host".into()),
+        };
+        let e = open_channel("127.0.0.1:1", false, &tls, Duration::from_millis(500), None).await;
+        assert!(matches!(e, Err(ChannelErr::NotSent(m)) if m.contains("bad authority")));
     }
 }
