@@ -538,7 +538,7 @@ struct Spot {
 fn parts(s: &str) -> Vec<(String, String, bool)> {
     let mut out = Vec::new();
     for word in s.split_whitespace() {
-        if let Some(pw) = super::ai::userinfo_password(word, true) {
+        if let Some(pw) = super::ai::mask::userinfo_password(word, true) {
             out.push((format!(":{pw}@"), pw, false));
         }
         // a URL's query, or a form body that is one whole (`user=u&password=p`)
@@ -550,7 +550,7 @@ fn parts(s: &str) -> Vec<(String, String, bool)> {
         if let Some(query) = query {
             for pair in query.split(['&', '#']) {
                 if let Some((k, v)) = pair.split_once('=') {
-                    if super::ai::credential_field(k) && !v.is_empty() {
+                    if super::ai::mask::credential_field(k) && !v.is_empty() {
                         out.push((format!("{k}={v}"), v.to_owned(), false));
                     }
                 }
@@ -567,7 +567,7 @@ fn parts(s: &str) -> Vec<(String, String, bool)> {
                 && name
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-                && super::ai::credential_field(name)
+                && super::ai::mask::credential_field(name)
                 && !value.is_empty()
             {
                 out.push((value.to_owned(), value.to_owned(), false));
@@ -609,7 +609,7 @@ fn find_spots(v: &Value, path: &mut Vec<Seg>, out: &mut Vec<Spot>) {
                 .or_else(|| o.get("key"))
                 .and_then(Value::as_str);
             let row_secret = label.is_some_and(|n| {
-                o.get("secret") == Some(&Value::Bool(true)) || super::ai::credential_field(n)
+                o.get("secret") == Some(&Value::Bool(true)) || super::ai::mask::credential_field(n)
             });
             // the Auth box: its raw Authorization header is a credential whatever it is called
             let auth_box = o.contains_key("basicPass") && o.contains_key("bearer");
@@ -618,7 +618,7 @@ fn find_spots(v: &Value, path: &mut Vec<Seg>, out: &mut Vec<Spot>) {
                 match child {
                     Value::String(s)
                         if (row_secret && k == "value")
-                            || super::ai::credential_field(k)
+                            || super::ai::mask::credential_field(k)
                             || (auth_box && k == "raw") =>
                     {
                         whole(path, s, out)

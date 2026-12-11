@@ -407,10 +407,10 @@ fn main() {
     app.run(|app, event| {
         // commands run in their own process groups, which nothing else would end
         if let RunEvent::Exit = event {
-            conduit_tauri::server::commands::stop_all();
+            conduit_tauri::server::operate::commands::stop_all();
             // the assistants' sessions outlive Conduit for a while: their assistants carry on
             // with them once it is back (they end when none comes back, see `end_idle`)
-            conduit_tauri::server::aipanel::sessions::leave_for_restart();
+            conduit_tauri::server::ai::panel::sessions::leave_for_restart();
         }
         if let RunEvent::ExitRequested { api, code, .. } = event {
             // A restart goes straight through: the page saved before asking for it, and a flush

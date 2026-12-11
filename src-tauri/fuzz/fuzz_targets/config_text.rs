@@ -1,7 +1,7 @@
 //! A settings file in every format Conduit reads, then masked for showing: no panic, no hang
 //! (aliases, nesting), and a value kept as a secret never left in the masked text.
 #![no_main]
-use conduit_tauri::server::config;
+use conduit_tauri::server::observe::config;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

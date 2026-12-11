@@ -1,37 +1,17 @@
 pub mod ai;
-pub mod aipanel;
 pub mod attempt;
-pub mod ci;
-pub mod commands;
-pub mod config;
-pub mod db;
-pub mod diag;
-pub mod grpc;
-pub mod grpc_reflect;
-pub mod grpc_status;
-pub mod http;
-pub mod kafka;
+pub mod data;
 pub mod keychain;
-pub mod kube;
-pub mod logs;
-pub mod mcp;
-pub mod metrics;
 pub mod notify;
-pub mod ops;
-pub mod payload;
-pub mod pulsar;
-pub mod redis;
-pub mod redis_conn;
+pub mod observe;
+pub mod operate;
+pub mod protocols;
 #[cfg(test)]
 pub mod scratch;
 pub mod settings;
-pub mod sls;
-pub mod sse;
 pub mod static_files;
 pub mod store;
-pub mod ticket;
-pub mod webhook;
-pub mod ws;
+pub mod stream_ticket;
 
 use std::future::IntoFuture;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -82,7 +62,7 @@ pub fn receiver_port() -> Result<u16, String> {
 /// part of Conduit meant for callers elsewhere (through a tunnel pointed at this port), so it
 /// takes any request; everything else, on the main port, answers only this machine.
 pub fn receiver_app() -> Router {
-    Router::new().nest("/api/webhook", webhook::receiver_routes())
+    Router::new().nest("/api/webhook", protocols::webhook::receiver_routes())
 }
 
 /// The name and port of a `Host` value or an origin's authority, read strictly: a loopback
@@ -375,35 +355,38 @@ async fn locked_secret(request: Request) -> Result<Request, Response> {
 
 pub fn app() -> Router {
     Router::new()
-        .nest("/api/db", db::routes())
-        .nest("/api/diag", diag::routes())
-        .nest("/api/grpc", grpc::routes().merge(grpc_reflect::routes()))
+        .nest("/api/db", data::db::routes())
+        .nest("/api/diag", observe::diag::routes())
+        .nest(
+            "/api/grpc",
+            protocols::grpc::routes().merge(protocols::grpc::reflect::routes()),
+        )
         // files go base64 in the JSON body, and the UI allows 25 MB of them
         .nest(
             "/api/http",
-            http::routes().layer(axum::extract::DefaultBodyLimit::max(48 * 1024 * 1024)),
+            protocols::http::routes().layer(axum::extract::DefaultBodyLimit::max(48 * 1024 * 1024)),
         )
-        .nest("/api/kafka", kafka::routes())
-        .nest("/api/logs", logs::routes())
-        .nest("/api/metrics", metrics::routes())
-        .nest("/api/deploy/k8s", kube::routes())
+        .nest("/api/kafka", data::kafka::routes())
+        .nest("/api/logs", observe::logs::routes())
+        .nest("/api/metrics", observe::metrics::routes())
+        .nest("/api/deploy/k8s", operate::kube::routes())
         .nest("/api/notify", notify::routes())
         .nest("/api/open", notify::open_routes())
-        .nest("/api/deploy/ci", ci::routes())
-        .nest("/api/ops", ops::routes())
-        .nest("/api/pulsar", pulsar::routes())
-        .nest("/api/redis", redis::routes())
-        .nest("/api/sse", sse::routes())
-        .nest("/api/mcp", mcp::info_routes())
-        .nest("/api/ai", ai::routes())
-        .nest("/api/commands", commands::routes())
-        .nest("/api/config", config::routes())
+        .nest("/api/deploy/ci", operate::ci::routes())
+        .nest("/api/ops", operate::recipes::routes())
+        .nest("/api/pulsar", data::pulsar::routes())
+        .nest("/api/redis", data::redis::routes())
+        .nest("/api/sse", protocols::sse::routes())
+        .nest("/api/mcp", ai::mcp::info_routes())
+        .nest("/api/ai", ai::assistant::routes())
+        .nest("/api/commands", operate::commands::routes())
+        .nest("/api/config", observe::config::routes())
         .nest("/api/settings", settings::routes())
         .nest("/api/store", store::routes())
-        .nest("/api/ai-panel", aipanel::routes())
-        .nest("/api/webhook", webhook::routes())
-        .nest("/api/ws", ws::routes())
-        .merge(mcp::routes())
+        .nest("/api/ai-panel", ai::panel::routes())
+        .nest("/api/webhook", protocols::webhook::routes())
+        .nest("/api/ws", protocols::ws::routes())
+        .merge(ai::mcp::routes())
         // An MCP client told 401 may look for OAuth metadata here; the UI's fallback would answer
         // with its page, which reads as a broken server rather than "no OAuth".
         .route(
@@ -472,30 +455,30 @@ pub async fn serve(port: u16) -> std::io::Result<()> {
     // secrets an older Conduit left in the data file go to the keychain before anything reads it
     store::move_secrets_out();
     // the old to-do list becomes the AI panel's tasks, once
-    if let Err(e) = aipanel::tasks::import_old_list() {
+    if let Err(e) = ai::panel::tasks::import_old_list() {
         eprintln!("ai panel: the to-do list was not imported ({e})");
         store::notice_at_start(format!(
             "The to-do list could not be moved into the AI panel's tasks: {e}"
         ));
     }
     // sessions a Conduit that stopped left open have ended; old history goes as the rules say
-    if let Err(e) = aipanel::sessions::end_left_open() {
+    if let Err(e) = ai::panel::sessions::end_left_open() {
         eprintln!("ai panel: sessions left open were not ended ({e})");
     }
     tokio::spawn(async {
         let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
         loop {
             every.tick().await;
-            tokio::task::spawn_blocking(aipanel::trim_to_rules);
+            tokio::task::spawn_blocking(ai::panel::trim_to_rules);
         }
     });
     tokio::spawn(async {
-        let mut every = tokio::time::interval(aipanel::sessions::HEARTBEAT);
+        let mut every = tokio::time::interval(ai::panel::sessions::HEARTBEAT);
         loop {
             every.tick().await;
             tokio::task::spawn_blocking(|| {
-                aipanel::sessions::heartbeat();
-                aipanel::sessions::end_idle(&mcp::held_sessions());
+                ai::panel::sessions::heartbeat();
+                ai::panel::sessions::end_idle(&ai::mcp::held_sessions());
             });
         }
     });
@@ -696,7 +679,7 @@ mod tests {
         let _ = status("POST", &format!("/api/webhook/in{path}"), &[HOST]).await;
         let _ = bare_status("POST", &format!("/api/webhook/in{path}"), &[HOST]).await;
         assert!(
-            !webhook::captured_path(&path),
+            !protocols::webhook::captured_path(&path),
             "captures arrive on the receiver port only"
         );
     }

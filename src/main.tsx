@@ -1,8 +1,8 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
-import { RESET_FLAG, reportNotice, reportSaved, reportSaveFailed } from './storeStatus';
-import { flushPending, isDiscarded, onDiscard } from './ui';
+import { RESET_FLAG, reportNotice, reportSaved, reportSaveFailed } from './lib/storeStatus';
+import { flushPending, isDiscarded, onDiscard } from './components/ui';
 import './style.css';
 
 /** What stays in the webview's own storage on disk: the theme (index.html applies it before

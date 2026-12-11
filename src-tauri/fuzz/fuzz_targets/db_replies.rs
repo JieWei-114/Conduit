@@ -1,7 +1,7 @@
 //! What a hostile database server could send back: Postgres binary values of every type, a
 //! ClickHouse body, a connection string. None may panic.
 #![no_main]
-use conduit_tauri::server::{db::fuzz, redis};
+use conduit_tauri::server::data::{db::fuzz, redis};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

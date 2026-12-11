@@ -1,7 +1,7 @@
 //! The read-only check of a DB query. Besides not panicking: text with no quotes, comments or
 //! brackets followed by `; DELETE FROM t` is always refused (nothing in front of it can hide it).
 #![no_main]
-use conduit_tauri::server::db::fuzz;
+use conduit_tauri::server::data::db::fuzz;
 use libfuzzer_sys::fuzz_target;
 
 const DRIVERS: [&str; 5] = ["postgres", "mysql", "clickhouse", "mongodb", "redis"];

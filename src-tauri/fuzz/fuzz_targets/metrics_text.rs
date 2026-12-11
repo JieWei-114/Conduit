@@ -1,6 +1,6 @@
 //! A /metrics body or a command's table, as a hostile service could send it.
 #![no_main]
-use conduit_tauri::server::metrics;
+use conduit_tauri::server::observe::metrics;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

@@ -1,0 +1,563 @@
+//! Databases and brokers: topics, messages to produce, queries and Redis commands prepared, and
+//! reads through connections the user marked.
+
+use axum::Json;
+use rmcp::{
+    handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
+    ErrorData as McpError,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use std::collections::BTreeMap;
+
+use crate::server::ai::assistant;
+
+use crate::server::ai::mcp::answer::{counted, for_ai, refused, result};
+use crate::server::ai::mcp::Conduit;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct TopicsReadArgs {
+    /// kafka or pulsar.
+    system: String,
+    /// A saved connection's name (connections lists them); it must allow you to read.
+    connection: String,
+    /// Pulsar: the tenant (default public).
+    tenant: Option<String>,
+    /// Pulsar: the namespace (default default).
+    namespace: Option<String>,
+    /// Only topics whose name contains this (any case).
+    contains: Option<String>,
+    /// Also the cluster's own topics (`__consumer_offsets`, `_schemas`), hidden by default.
+    internal: Option<bool>,
+}
+
+/// A field that may be given as null, told apart from one left out: `Some(None)` is null.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ProducePrepareArgs {
+    /// kafka or pulsar.
+    system: String,
+    /// A saved connection's name (connections lists them): the tab opens on it.
+    connection: String,
+    /// The topic (Pulsar: in full, e.g. persistent://public/default/orders).
+    topic: String,
+    /// The message: Kafka's value, Pulsar's payload (JSON or text). Kafka: null for a tombstone.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "Option<String>")]
+    value: Option<Option<String>>,
+    /// Binary data as base64, instead of `value`.
+    value_base64: Option<String>,
+    /// Kafka: the record key (picks the partition); Pulsar: the routing key.
+    key: Option<String>,
+    /// Kafka headers, or Pulsar properties.
+    headers: Option<BTreeMap<String, String>>,
+    /// Pulsar only: deliver after this many milliseconds.
+    deliver_after_ms: Option<u64>,
+    /// One short line for the user: what this message is for.
+    note: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DbPrepareArgs {
+    /// A saved database connection's name (connections lists them).
+    connection: String,
+    /// The query to run: SQL, or for MongoDB its JSON ({collection, filter} and so on). One
+    /// that changes data asks the user twice before it runs.
+    query: String,
+    /// One short line for the user: what this query is for.
+    note: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct RedisPrepareArgs {
+    /// A saved Redis connection's name (connections lists them).
+    connection: String,
+    /// Commands, one per line (e.g. SET order:1 paid), quoted as in redis-cli. One that deletes, takes out, blocks, runs a script or reconfigures asks the user twice; SET and the like run on one click.
+    commands: String,
+    /// One short line for the user: what these commands are for.
+    note: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DbReadArgs {
+    /// A saved database connection's name, from `connections`; it must allow you to read.
+    connection: String,
+    /// One reading statement (SELECT, WITH, SHOW, EXPLAIN, DESCRIBE, VALUES, TABLE); MongoDB: {"collection","filter","projection","sort","skip","limit"}, {"collection","pipeline"} or {"command"} that reads. Ask for few rows.
+    query: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct RedisReadArgs {
+    /// A saved Redis connection's name, from `connections`; it must allow you to read.
+    connection: String,
+    /// The command and its arguments, one per item: ["GET","user:1"], ["SCAN","0","MATCH","u:*"]. Reading commands only.
+    command: Vec<String>,
+}
+
+/// The value a prepared message carries, and whether it is base64: text, bytes as base64, or
+/// (Kafka) null for a tombstone. What only one system has is refused on the other.
+fn prepared_value(
+    system: &str,
+    value: Option<Option<String>>,
+    value_base64: Option<String>,
+    deliver_after_ms: Option<u64>,
+) -> Result<(Option<String>, bool), String> {
+    if system == "kafka" && deliver_after_ms.is_some() {
+        return Err("deliver_after_ms is for Pulsar: Kafka has no delayed delivery".into());
+    }
+    match (value, value_base64) {
+        (Some(_), Some(_)) => Err("give value or value_base64, not both".into()),
+        (None, Some(b)) => {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(b.trim())
+                .map_err(|e| format!("value_base64 is not base64 ({e})"))?;
+            Ok((Some(b.trim().to_string()), true))
+        }
+        (Some(Some(v)), None) => Ok((Some(v), false)),
+        (Some(None), None) if system == "kafka" => Ok((None, false)),
+        (Some(None), None) => Err("Pulsar has no tombstone: give a value".into()),
+        (None, None) => {
+            Err("value is needed (Kafka: null for a tombstone), or value_base64".into())
+        }
+    }
+}
+
+/// The most topic names `broker_topics` gives at once.
+const BROKER_TOPICS_MAX: usize = 500;
+
+/// The topic names the assistant asked for: those containing `contains` (any case), the
+/// cluster's own (`_`…) only when asked, at most [`BROKER_TOPICS_MAX`].
+fn pick_topics(all: Vec<String>, contains: Option<&str>, internal: bool) -> Vec<String> {
+    let want = contains.map(str::to_lowercase).filter(|c| !c.is_empty());
+    all.into_iter()
+        .filter(|t| {
+            internal
+                || !crate::server::data::kafka::is_internal_topic(t.rsplit('/').next().unwrap_or(t))
+        })
+        .filter(|t| want.as_deref().is_none_or(|c| t.to_lowercase().contains(c)))
+        .take(BROKER_TOPICS_MAX)
+        .collect()
+}
+
+/// A query's answer as the assistant gets it: rows as arrays under `columns`, so each column's
+/// name is sent once, not once a row; on a failure, the database's hints (TLS, credentials,
+/// directConnection) kept from the detail that is otherwise left out.
+fn db_for_ai(mut out: Value) -> Value {
+    if out["ok"] != true {
+        let hints = out["detail"]["hints"].clone();
+        if hints.as_array().is_some_and(|h| !h.is_empty()) {
+            out["hints"] = hints;
+        }
+        return out;
+    }
+    let cols: Vec<String> = out["columns"]
+        .as_array()
+        .map(|c| {
+            c.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(rows) = out.get_mut("rows").and_then(Value::as_array_mut) {
+        for r in rows.iter_mut() {
+            if let Value::Object(o) = r {
+                *r = Value::Array(
+                    cols.iter()
+                        .map(|c| o.remove(c).unwrap_or(Value::Null))
+                        .collect(),
+                );
+            }
+        }
+    }
+    out
+}
+
+#[tool_router(router = data_router, vis = "pub(crate)")]
+impl Conduit {
+    #[tool(
+        description = "The topics of a saved Kafka connection, or of a Pulsar namespace (through the connection's admin URL), that you may read."
+    )]
+    async fn broker_topics(
+        &self,
+        Parameters(a): Parameters<TopicsReadArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let detail = json!({ "system": a.system, "connection": a.connection });
+        let (key, what) = match a.system.as_str() {
+            "kafka" => (assistant::KAFKA_CONNS, "Kafka"),
+            "pulsar" => (assistant::PULSAR_CONNS, "Pulsar"),
+            other => {
+                return refused(
+                    "broker_topics",
+                    format!("system {other:?}: kafka or pulsar"),
+                    detail,
+                )
+            }
+        };
+        let conn = match assistant::readable(key, what, &a.connection) {
+            Ok(c) => c,
+            Err(e) => return refused("broker_topics", e, detail),
+        };
+        let topics = if a.system == "kafka" {
+            crate::server::data::kafka::topics_of(conn).await
+        } else if conn["adminUrl"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default()
+            .is_empty()
+        {
+            Err(format!("{} has no Admin URL saved with it: ask the user to fill in Admin URL in the Pulsar panel and save the connection again", a.connection))
+        } else {
+            // the connection's own admin API and sign-in only: its credentials go nowhere it was
+            // not saved for
+            crate::server::data::pulsar::topics_of(
+                conn,
+                a.tenant.as_deref().unwrap_or("public"),
+                a.namespace.as_deref().unwrap_or("default"),
+            )
+            .await
+        };
+        match topics {
+            Ok(t) => {
+                let total = t.len();
+                let shown = pick_topics(t, a.contains.as_deref(), a.internal == Some(true));
+                assistant::record(
+                    "broker_topics",
+                    &format!(
+                        "Listed {} of {}",
+                        counted(shown.len(), "topic"),
+                        a.connection
+                    ),
+                    true,
+                    detail,
+                );
+                let mut out = json!({ "topics": shown, "total": total });
+                if shown.len() == BROKER_TOPICS_MAX {
+                    out["note"] = json!(format!(
+                        "only the first {BROKER_TOPICS_MAX}: narrow with contains"
+                    ));
+                }
+                result(Ok(for_ai(out)))
+            }
+            Err(e) => refused("broker_topics", e, detail),
+        }
+    }
+
+    #[tool(
+        description = "Open a Kafka record or Pulsar message in a new tab on a saved connection, for the user to publish: topic, key, headers (Pulsar: properties), value. read_result gives the partition and offset, or the message id."
+    )]
+    async fn produce_prepare(
+        &self,
+        Parameters(a): Parameters<ProducePrepareArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let detail = json!({ "system": a.system, "connection": a.connection, "topic": a.topic });
+        let key = match a.system.as_str() {
+            "kafka" => assistant::KAFKA_CONNS,
+            "pulsar" => assistant::PULSAR_CONNS,
+            other => {
+                return refused(
+                    "produce_prepare",
+                    format!("system {other:?}: kafka or pulsar"),
+                    detail,
+                )
+            }
+        };
+        let Some((connection, _)) = assistant::saved_entry(key, &a.connection) else {
+            return refused(
+                "produce_prepare",
+                format!(
+                    "there is no saved {} connection named {} (connections lists them)",
+                    a.system, a.connection
+                ),
+                detail,
+            );
+        };
+        let (value, base64) =
+            match prepared_value(&a.system, a.value, a.value_base64, a.deliver_after_ms) {
+                Ok(v) => v,
+                Err(e) => return refused("produce_prepare", e, detail),
+            };
+        let data = json!({
+            "connection": connection,
+            "topic": a.topic,
+            "value": value,
+            "valueBase64": base64,
+            "key": a.key,
+            "headers": a.headers.unwrap_or_default(),
+            "deliverAfterMs": a.deliver_after_ms,
+            "note": a.note,
+        });
+        match assistant::prepare(&a.system, data.clone()) {
+            Ok(id) => {
+                assistant::record(
+                    "produce_prepare",
+                    &format!("Prepared a message to {}", a.topic),
+                    true,
+                    data,
+                );
+                result(Ok(
+                    json!({ "id": id, "status": format!("opened in the {} panel; the user checks it and presses Publish", if a.system == "kafka" { "Kafka" } else { "Pulsar" }) }),
+                ))
+            }
+            Err(e) => refused("produce_prepare", e, data),
+        }
+    }
+
+    #[tool(
+        description = "Open a query in a new DB tab on a saved connection, for the user to run: one that writes, or any on a connection you may not read. read_result gives the rows (at most 100) only when it runs on that connection marked AI can read; else whether it worked."
+    )]
+    async fn db_prepare(
+        &self,
+        Parameters(a): Parameters<DbPrepareArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let detail = json!({ "connection": a.connection });
+        let Some((name, read)) = assistant::saved_entry(assistant::DB_CONNS, &a.connection) else {
+            return refused(
+                "db_prepare",
+                format!(
+                    "there is no saved database connection named {} (connections lists them)",
+                    a.connection
+                ),
+                detail,
+            );
+        };
+        if a.query.trim().is_empty() {
+            return refused("db_prepare", "give the query".into(), detail);
+        }
+        let data = json!({ "connection": name, "query": a.query, "aiRead": read, "note": a.note });
+        match assistant::prepare("db", data.clone()) {
+            Ok(id) => {
+                assistant::record(
+                    "db_prepare",
+                    &format!("Prepared a query on {name}"),
+                    true,
+                    detail,
+                );
+                result(Ok(
+                    json!({ "id": id, "status": "opened in the DB panel; the user checks it and presses Run" }),
+                ))
+            }
+            Err(e) => refused("db_prepare", e, data),
+        }
+    }
+
+    #[tool(
+        description = "Open Redis commands in Redis → Commands on a saved connection, for the user to run: ones that write, or any on a connection you may not read. read_result gives the replies only when they run on that connection marked AI can read."
+    )]
+    async fn redis_prepare(
+        &self,
+        Parameters(a): Parameters<RedisPrepareArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let detail = json!({ "connection": a.connection });
+        let Some((name, read)) = assistant::saved_entry(assistant::REDIS_CONNS, &a.connection)
+        else {
+            return refused(
+                "redis_prepare",
+                format!(
+                    "there is no saved Redis connection named {} (connections lists them)",
+                    a.connection
+                ),
+                detail,
+            );
+        };
+        if a.commands.trim().is_empty() {
+            return refused("redis_prepare", "give at least one command".into(), detail);
+        }
+        let data =
+            json!({ "connection": name, "commands": a.commands, "aiRead": read, "note": a.note });
+        match assistant::prepare("redis", data.clone()) {
+            Ok(id) => {
+                assistant::record(
+                    "redis_prepare",
+                    &format!(
+                        "Prepared {} on {name}",
+                        counted(
+                            a.commands.lines().filter(|l| !l.trim().is_empty()).count(),
+                            "Redis command"
+                        )
+                    ),
+                    true,
+                    detail,
+                );
+                result(Ok(
+                    json!({ "id": id, "status": "opened in the Redis panel, Commands; the user checks them and presses Run" }),
+                ))
+            }
+            Err(e) => refused("redis_prepare", e, data),
+        }
+    }
+
+    #[tool(
+        description = "One read-only query on a saved connection you may read, in a read-only transaction (ClickHouse readonly; MongoDB: reads only, stopped at 60 s); anything else is refused; at most 100 rows, as `columns` and row arrays. To change data, db_prepare."
+    )]
+    async fn db_read(
+        &self,
+        Parameters(a): Parameters<DbReadArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let conn = match assistant::readable(assistant::DB_CONNS, "database", &a.connection) {
+            Ok(c) => c,
+            Err(e) => {
+                return refused(
+                    "db_read",
+                    e,
+                    json!({ "connection": a.connection, "query": a.query }),
+                )
+            }
+        };
+        let driver = conn["driver"].as_str().unwrap_or_default().to_string();
+        let url = conn["url"].as_str().unwrap_or_default().trim().to_string();
+        let Json(out) =
+            crate::server::data::db::run_query(driver.clone(), url, a.query.clone(), true).await;
+        let ok = out["ok"] == true;
+        let summary = if ok {
+            format!(
+                "Read {} from {} ({driver})",
+                counted(out["rowCount"].as_u64().unwrap_or(0) as usize, "row"),
+                a.connection
+            )
+        } else {
+            format!(
+                "Read from {} refused or failed: {}",
+                a.connection,
+                out["error"].as_str().unwrap_or("error")
+            )
+        };
+        assistant::record(
+            "db_read",
+            &summary,
+            ok,
+            json!({ "connection": a.connection, "query": a.query }),
+        );
+        let out = for_ai(db_for_ai(out));
+        if ok {
+            result(Ok(out))
+        } else {
+            result(Err(out.to_string()))
+        }
+    }
+
+    #[tool(
+        description = "One Redis command that only reads (GET, HGETALL, SCAN, TTL, TYPE, LRANGE…) on a connection you may read; writes, blocking, subscribing and scripts are refused."
+    )]
+    async fn redis_read(
+        &self,
+        Parameters(a): Parameters<RedisReadArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let detail = json!({ "connection": a.connection, "command": a.command });
+        let conn = match assistant::readable(assistant::REDIS_CONNS, "Redis", &a.connection) {
+            Ok(c) => c,
+            Err(e) => return refused("redis_read", e, detail),
+        };
+        let Some(url) = conn["url"].as_str().map(str::to_string) else {
+            return refused(
+                "redis_read",
+                format!(
+                    "the Redis connection \"{}\" was saved by an older Conduit; ask the user to open it and save it again",
+                    a.connection
+                ),
+                detail,
+            );
+        };
+        let Json(out) = crate::server::data::redis::read_command(url, a.command.clone()).await;
+        let ok = out["ok"] == true;
+        let shown = a
+            .command
+            .first()
+            .cloned()
+            .unwrap_or_default()
+            .to_uppercase();
+        let summary = if ok {
+            format!("Ran {shown} on {}", a.connection)
+        } else {
+            format!(
+                "{shown} on {} refused or failed: {}",
+                a.connection,
+                out["error"].as_str().unwrap_or("error")
+            )
+        };
+        assistant::record(
+            "redis_read",
+            &summary,
+            ok,
+            json!({ "connection": a.connection, "command": a.command }),
+        );
+        let out = for_ai(out);
+        if ok {
+            result(Ok(out))
+        } else {
+            result(Err(out.to_string()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn a_prepared_message_is_text_bytes_or_a_kafka_tombstone() {
+        use super::prepared_value;
+        assert_eq!(
+            prepared_value("kafka", Some(Some("v".into())), None, None),
+            Ok((Some("v".into()), false))
+        );
+        assert_eq!(
+            prepared_value("kafka", Some(None), None, None),
+            Ok((None, false)),
+            "null: a tombstone"
+        );
+        assert!(
+            prepared_value("pulsar", Some(None), None, None).is_err(),
+            "Pulsar has no tombstone"
+        );
+        assert_eq!(
+            prepared_value("pulsar", None, Some("/wAQ".into()), None),
+            Ok((Some("/wAQ".into()), true))
+        );
+        assert!(prepared_value("kafka", None, Some("no!".into()), None).is_err());
+        assert!(
+            prepared_value("kafka", None, None, None).is_err(),
+            "a value left out is not a tombstone"
+        );
+        assert!(
+            prepared_value("kafka", Some(Some("v".into())), None, Some(5))
+                .unwrap_err()
+                .contains("Pulsar")
+        );
+        assert!(prepared_value("pulsar", Some(Some("v".into())), None, Some(5)).is_ok());
+        // `value: null` and `value` left out read apart
+        let a: super::ProducePrepareArgs = serde_json::from_value(serde_json::json!({ "system": "kafka", "connection": "k", "topic": "t", "value": null })).unwrap();
+        assert_eq!(a.value, Some(None));
+        let a: super::ProducePrepareArgs = serde_json::from_value(
+            serde_json::json!({ "system": "kafka", "connection": "k", "topic": "t" }),
+        )
+        .unwrap();
+        assert_eq!(a.value, None);
+    }
+
+    #[test]
+    fn broker_topics_hide_the_clusters_own_and_filter_by_name() {
+        use super::pick_topics;
+        let all = vec![
+            "__consumer_offsets".to_string(),
+            "_schemas".into(),
+            "Orders".into(),
+            "payments".into(),
+            "persistent://public/default/__change_events".into(),
+        ];
+        assert_eq!(
+            pick_topics(all.clone(), None, false),
+            vec!["Orders", "payments"]
+        );
+        assert_eq!(pick_topics(all.clone(), Some("ORD"), false), vec!["Orders"]);
+        assert_eq!(pick_topics(all.clone(), None, true).len(), 5);
+        let many: Vec<String> = (0..2000).map(|i| format!("t{i}")).collect();
+        assert_eq!(
+            pick_topics(many, None, false).len(),
+            super::BROKER_TOPICS_MAX
+        );
+    }
+}
