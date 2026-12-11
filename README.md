@@ -25,6 +25,12 @@ Postman for the things Postman is awkward at.
 | **Commands** | Shell commands you save with `{{parameters}}` and run here, once (exit code and output) or streamed line by line (`tail -f`, `kubectl logs -f`) until you stop it. Runs in your login shell; a value is always one quoted argument; a command that changes things asks before it runs. |
 | **AI** | Work with an AI assistant (Claude Code, Codex, Cursor or any MCP client) over Conduit's MCP endpoint, and steer it from one place: tasks by topic with priority and due dates, the assistant's memory, an inbox for its questions and the changes it may not make alone, specialist agents and skills, rules (pause, tools on and off, tokens), every session and call it made, and summaries of where work stands. The assistant prepares what changes anything (requests, queries, Redis commands, messages, the webhook's response, checks, recipes, deploys) in its panel for you to run, reads the results, and runs read-only queries and waits through what you mark **AI can read**. |
 
+## Download
+
+A ready-made app for macOS 13 or later (Apple Silicon and Intel) is on the
+[Releases page](https://github.com/JieWei-114/Conduit/releases/latest): see
+[Desktop app → Install](#desktop-app) for the first launch. To build it yourself, read on.
+
 ## Quick start
 
 Conduit is a Tauri app: a Rust backend (all protocol clients built in) behind a
@@ -623,7 +629,7 @@ Quitting saves first, however it is asked for: the menu, ⌘Q, closing the windo
 of this version clears what older versions left in the window's own storage on disk.
 
 ```bash
-pnpm bundle      # tauri build → src-tauri/target/release/bundle/{macos,dmg}; a flaky DMG step is retried once
+pnpm bundle      # universal tauri build → src-tauri/target/universal-apple-darwin/release/bundle/{macos,dmg}; a flaky DMG step is retried once
 ```
 
 Conduit keeps all its secrets, the MCP token too, in one Keychain item (`secrets`). macOS knows
@@ -638,11 +644,21 @@ Rust). Bump `version` in `package.json`, `src-tauri/tauri.conf.json` and
 `src-tauri/Cargo.toml` first; the
 app icon comes from `src-tauri/icons/` (regenerate with `pnpm tauri icon <png>`).
 
-**Install:** open the `.dmg`, drag `conduit` to Applications. It is unsigned, so
-the first launch needs **right-click → Open** once. Builds target the host arch
-(Apple Silicon by default). Each user points the gRPC proto folder at their own
-checkout (or uses reflection). Ship the `.dmg` via a GitHub Release for
-non-developers.
+The `.dmg` is universal: one app for Apple Silicon and Intel Macs, macOS 13 (Ventura) or later.
+Releases ship it on the [Releases page](https://github.com/JieWei-114/Conduit/releases).
+
+**Install:**
+
+1. Download the `.dmg` from the [latest release](https://github.com/JieWei-114/Conduit/releases/latest),
+   open it and drag `conduit` to Applications.
+2. The app is not signed with an Apple Developer ID, so macOS stops the first launch ("cannot
+   verify the developer"). Open **System Settings → Privacy & Security**, scroll to the message
+   about conduit and choose **Open Anyway** (right-click → Open no longer does this since
+   macOS 15). Or, in a terminal: `xattr -dr com.apple.quarantine /Applications/conduit.app`.
+3. The first time Conduit keeps a secret, macOS asks whether it may use its Keychain item: enter
+   your password and choose **Always Allow** (asked again after each new version, see above).
+
+Each user points the gRPC proto folder at their own checkout (or uses reflection).
 
 ### Platforms
 

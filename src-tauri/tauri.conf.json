@@ -18,6 +18,9 @@
   "bundle": {
     "active": true,
     "targets": ["dmg"],
-    "icon": ["icons/icon.icns"]
+    "icon": ["icons/icon.icns"],
+    "macOS": {
+      "minimumSystemVersion": "13.0"
+    }
   }
 }
