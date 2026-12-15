@@ -12,9 +12,10 @@
 //! scope, and a change that another, more precedent file would undo is refused with where that
 //! file is, rather than written to no effect.
 //!
-//! Switches are made one at a time, and `~/.claude.json` is changed under Claude Code's own lock
-//! (`~/.claude.json.lock`, a folder, as `proper-lockfile` makes it), read again just before it is
-//! written: neither a second switch nor Claude Code saving the file meanwhile is lost.
+//! Switches of one file are made one at a time, and `~/.claude.json` is changed under Claude
+//! Code's own lock (`~/.claude.json.lock`, a folder, as `proper-lockfile` makes it), read again
+//! just before it is written: neither a second switch nor Claude Code saving the file meanwhile is
+//! lost.
 
 use std::path::{Path, PathBuf};
 
@@ -288,11 +289,6 @@ pub fn toggle(
     scope: Scope,
     backups: &Path,
 ) -> Result<Vec<Written>, String> {
-    let writes_global =
-        |plan: &[(PathBuf, Vec<Op>)]| plan.iter().any(|(path, _)| *path == places.global);
-    // Claude Code saves its own file under this lock (its settings files it writes without one).
-    // Taken first, before a switch's turn below: a switch waiting for Claude Code keeps no other
-    // switch waiting
     let first = plan(
         places,
         &inventory::read(places, project),
@@ -302,21 +298,43 @@ pub fn toggle(
         on,
         scope,
     )?;
-    let claude_codes = if writes_global(&first) {
-        Some(ConfigLock::take(&places.global)?)
-    } else {
-        None
+    let mut files: Vec<&PathBuf> = first.iter().map(|(path, _)| path).collect();
+    files.sort();
+    files.dedup();
+    // Conduit's own switches of `~/.claude.json` take their turn here first, and only the one
+    // whose turn it is waits for Claude Code's lock (Claude Code saves that file under it; its
+    // settings files it writes without one). Two of Conduit's switches so never race each other
+    // for the lock, nor run out the wait while the other holds it; and a switch waiting for
+    // Claude Code holds only that file's turn, so switches of other files go on
+    let global_turn = files
+        .iter()
+        .any(|f| **f == places.global)
+        .then(|| turn(&places.global));
+    let _global_turn = global_turn
+        .as_ref()
+        .map(|t| t.lock().unwrap_or_else(|e| e.into_inner()));
+    let _claude_codes = match global_turn {
+        Some(_) => Some(ConfigLock::take(&places.global)?),
+        None => None,
     };
-    // one switch at a time, from reading the files to writing them: two quick clicks on two
-    // servers both land
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // the other files' turns, always after `~/.claude.json`'s and in one order, so two switches
+    // never wait for each other's turn; held from reading the files to writing them: two quick
+    // clicks on two servers both land
+    let other_turns: Vec<_> = files
+        .iter()
+        .filter(|f| ***f != places.global)
+        .map(|f| turn(f))
+        .collect();
+    let _other_turns: Vec<_> = other_turns
+        .iter()
+        .map(|t| t.lock().unwrap_or_else(|e| e.into_inner()))
+        .collect();
     let inv = inventory::read(places, project);
     let plan = plan(places, &inv, project, kind, key, on, scope)?;
-    if writes_global(&plan) && claude_codes.is_none() {
+    if let Some((path, _)) = plan.iter().find(|(path, _)| !files.contains(&path)) {
         return Err(format!(
             "{} changed while this switch waited: nothing was written, try again",
-            places.global.display()
+            path.display()
         ));
     }
     // a file that cannot be read is never written over
@@ -340,6 +358,19 @@ pub fn toggle(
         }
     }
     Ok(written)
+}
+
+/// Conduit's turn at `file`: its switches of one file are made one at a time.
+fn turn(file: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static TURNS: std::sync::Mutex<
+        std::collections::BTreeMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>,
+    > = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    TURNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(file.to_path_buf())
+        .or_default()
+        .clone()
 }
 
 /// Claude Code's lock on a file it saves (`<file>.lock`, a folder, as `proper-lockfile` makes
@@ -592,6 +623,82 @@ mod tests {
     }
 
     #[test]
+    fn switches_of_overlapping_files_made_at_once_neither_deadlock_nor_get_lost() {
+        // Arrange: project servers (the local file and ~/.claude.json), user servers
+        // (~/.claude.json only) and a plugin (the local file only), all switched together
+        let h = Home::new();
+        let project: Vec<String> = (0..4).map(|i| format!("g{i}")).collect();
+        let user: Vec<String> = (0..4).map(|i| format!("u{i}")).collect();
+        let defs = |names: &[String]| -> serde_json::Map<String, Value> {
+            names
+                .iter()
+                .map(|n| (n.clone(), json!({ "command": "true" })))
+                .collect()
+        };
+        h.write("proj/.mcp.json", &json!({ "mcpServers": defs(&project) }));
+        h.write(
+            ".claude.json",
+            &json!({ "mcpServers": defs(&user), "projects": { h.p(): { "disabledMcpServers": project, "hasTrustDialogAccepted": true } } }),
+        );
+        h.write(".claude/plugins/installed_plugins.json", &json!({ "version": 2, "plugins": { "fig@m": [{ "scope": "project", "installPath": "/nowhere" }] } }));
+        let mut switches: Vec<(Kind, String, bool)> = Vec::new();
+        for n in &project {
+            switches.push((Kind::Server, format!("project:{}:{n}", h.p()), true));
+        }
+        for n in &user {
+            switches.push((Kind::Server, format!("user:{n}"), false));
+        }
+        for _ in 0..4 {
+            switches.push((Kind::Plugin, "fig@m".into(), false));
+        }
+        // Act: on a thread of its own, so a deadlock fails the test rather than hanging it
+        let (done, finished) = std::sync::mpsc::channel();
+        let home = std::sync::Arc::new(h);
+        {
+            let h = home.clone();
+            std::thread::spawn(move || {
+                let results: Vec<Result<Vec<Written>, String>> = std::thread::scope(|t| {
+                    let running: Vec<_> = switches
+                        .iter()
+                        .map(|(kind, key, on)| {
+                            let h = &h;
+                            t.spawn(move || {
+                                toggle(
+                                    &h.places,
+                                    Some(&h.project),
+                                    *kind,
+                                    key,
+                                    *on,
+                                    Scope::Local,
+                                    &backups(h),
+                                )
+                            })
+                        })
+                        .collect();
+                    running.into_iter().map(|r| r.join().unwrap()).collect()
+                });
+                let _ = done.send(results);
+            });
+        }
+        let results = finished
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("switches of overlapping files deadlocked");
+        // Assert: every one landed
+        let h = &*home;
+        for r in results {
+            r.unwrap();
+        }
+        assert_eq!(off_here(h, &h.p()), user);
+        let local: Value =
+            serde_json::from_str(&text(h, "proj/.claude/settings.local.json")).unwrap();
+        let mut on: Vec<String> =
+            serde_json::from_value(local["enabledMcpjsonServers"].clone()).unwrap();
+        on.sort();
+        assert_eq!(on, project);
+        assert_eq!(local["enabledPlugins"]["fig@m"], false);
+    }
+
+    #[test]
     fn claude_codes_lock_on_its_file_is_waited_for_and_its_save_kept() {
         // Arrange: Claude Code holds ~/.claude.json's lock and saves the file meanwhile
         let h = Home::new();
@@ -708,7 +815,6 @@ mod tests {
                 (switch_a(false), began.elapsed())
             });
             std::thread::sleep(std::time::Duration::from_millis(300));
-            let began = std::time::Instant::now();
             toggle(
                 &h.places,
                 Some(&h.project),
@@ -719,8 +825,10 @@ mod tests {
                 &backups(&h),
             )
             .unwrap();
+            // done while the other still waits (the lock is held until it gives up): a time limit
+            // here would measure the disk's flush under load, not waiting
             assert!(
-                began.elapsed() < std::time::Duration::from_secs(1),
+                !waiting.is_finished(),
                 "it waited behind a switch waiting for Claude Code"
             );
             let (r, took) = waiting.join().unwrap();
