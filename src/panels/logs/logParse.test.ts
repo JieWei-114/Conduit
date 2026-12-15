@@ -4,6 +4,15 @@ import { filterOf, parseLine } from './logParse';
 const utc = (s: string) => Date.parse(s);
 
 describe('parseLine', () => {
+  it("reads a Deployment pod's JSON line, which comes apart from its pod's name", () => {
+    // the server once sent `pod | {json}` as the text: the JSON level and time were missed, error
+    // lines landed in "no level" and the merged view sorted by arrival. It now sends the pod
+    // apart; this is the line as the page reads it.
+    const p = parseLine('{"time":"2026-12-07T13:37:04Z","level":"error","msg":"boom"}');
+    expect(p).toMatchObject({ ts: utc('2026-12-07T13:37:04Z'), level: 'error', message: 'boom' });
+    expect(parseLine('web-7d9f-abc | {"level":"error","msg":"boom"}').level).toBeNull();
+  });
+
   it('reads a JSON line: its time, level, message and fields', () => {
     const p = parseLine('{"@timestamp":"2026-12-07T13:37:04.120Z","level":"warn","msg":"slow query","ms":812}');
     expect(p.ts).toBe(utc('2026-12-07T13:37:04.120Z'));

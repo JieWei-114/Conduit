@@ -592,7 +592,9 @@ fn kube_secret_data(
 }
 
 /// `text` with every secret value in it masked: as parsed, line by line for one over several
-/// lines (a PEM in a YAML block), and as JSON or a .env writes it with escapes.
+/// lines (a PEM in a YAML block), and as JSON or a .env writes it with escapes. Its lines stay the
+/// text's lines (a value over several lines is masked on each), so the window can show line n of
+/// the masked text for line n of a diff worked out on the text as read.
 fn masked_text(text: &str, entries: &[Entry]) -> String {
     let mut forms: Vec<String> = Vec::new();
     for e in entries.iter().filter(|e| e.secret) {
@@ -607,7 +609,12 @@ fn masked_text(text: &str, entries: &[Entry]) -> String {
     forms.dedup();
     let mut out = text.to_owned();
     for f in forms {
-        out = out.replace(&f, crate::server::ai::mask::MASK);
+        let mask = f
+            .split('\n')
+            .map(|_| crate::server::ai::mask::MASK)
+            .collect::<Vec<_>>()
+            .join("\n");
+        out = out.replace(&f, &mask);
     }
     out
 }
@@ -969,6 +976,14 @@ mod tests {
             ],
         );
         assert!(!shown.contains("MIIBsecretline"), "{shown}");
+        // the masked text keeps the text's lines: the window shows its line n for line n of a
+        // diff worked out on the text as read
+        assert_eq!(
+            shown.split('\n').count(),
+            text.split('\n').count(),
+            "{shown}"
+        );
+        assert!(!shown.contains("-----BEGIN-----\nMIIB"), "{shown}");
     }
 
     #[test]

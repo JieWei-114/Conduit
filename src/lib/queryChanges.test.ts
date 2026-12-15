@@ -25,33 +25,47 @@ describe('sqlChange', () => {
   });
 
   it('still finds a write where a statement goes', () => {
-    expect(sqlChange('WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x')).toBe('WITH … (writes)');
-    expect(sqlChange('WITH u AS (UPDATE t SET a = 1 RETURNING *) SELECT * FROM u')).toBe('WITH … (writes)');
-    expect(sqlChange('SELECT * FROM t LOCK IN SHARE MODE')).toBe('SELECT … (locks or changes state)');
+    expect(sqlChange('WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x')?.what).toBe('WITH … (writes)');
+    expect(sqlChange('WITH u AS (UPDATE t SET a = 1 RETURNING *) SELECT * FROM u')?.what).toBe('WITH … (writes)');
+    expect(sqlChange('SELECT * FROM t LOCK IN SHARE MODE')?.what).toBe('SELECT … (locks or changes state)');
   });
   it('names what changes data', () => {
-    expect(sqlChange('DELETE FROM t')).toBe('DELETE');
-    expect(sqlChange('drop table t')).toBe('DROP');
-    expect(sqlChange('/* x */ update t set a=1')).toBe('UPDATE');
-    expect(sqlChange('SELECT 1; DROP TABLE t')).toBe('2 statements');
-    expect(sqlChange('with d as (delete from t returning *) select * from d')).toBe('WITH … (writes)');
+    expect(sqlChange('DELETE FROM t')?.what).toBe('DELETE');
+    expect(sqlChange('drop table t')?.what).toBe('DROP');
+    expect(sqlChange('/* x */ update t set a=1')?.what).toBe('UPDATE');
+    expect(sqlChange('SELECT 1; DROP TABLE t')?.what).toBe('2 statements');
+    expect(sqlChange('with d as (delete from t returning *) select * from d')?.what).toBe('WITH … (writes)');
   });
   it('is not fooled by comment markers inside strings or MySQL operators', () => {
-    expect(sqlChange("SELECT '--'; DELETE FROM t")).toBe('2 statements');
-    expect(sqlChange("SELECT '/*'; DELETE FROM t; SELECT '*/'")).toBe('3 statements');
-    expect(sqlChange('SELECT 1--1; DELETE FROM t')).toBe('2 statements');
-    expect(sqlChange('SELECT 1 # ; DELETE FROM t')).toBe('2 statements');
-    expect(sqlChange('SELECT 1 /*! INTO OUTFILE "/tmp/x" */')).toBe('an executable comment');
+    expect(sqlChange("SELECT '--'; DELETE FROM t")?.what).toBe('2 statements');
+    expect(sqlChange("SELECT '/*'; DELETE FROM t; SELECT '*/'")?.what).toBe('3 statements');
+    expect(sqlChange('SELECT 1--1; DELETE FROM t')?.what).toBe('2 statements');
+    expect(sqlChange('SELECT 1 # ; DELETE FROM t')?.what).toBe('2 statements');
+    expect(sqlChange('SELECT 1 /*! INTO OUTFILE "/tmp/x" */')?.what).toBe('an executable comment');
   });
   it('catches reads that write, lock or run', () => {
-    expect(sqlChange('SELECT * INTO backup FROM t')).toBe('SELECT … (writes)');
-    expect(sqlChange("SELECT * FROM t INTO OUTFILE '/tmp/x'")).toBe('SELECT … (writes)');
-    expect(sqlChange('SELECT * FROM t FOR UPDATE')).toBe('SELECT … (locks or changes state)');
-    expect(sqlChange("SELECT nextval('s')")).toBe('SELECT … (locks or changes state)');
-    expect(sqlChange('SELECT pg_terminate_backend(42)')).toBe('SELECT … (locks or changes state)');
-    expect(sqlChange('EXPLAIN ANALYZE DELETE FROM t')).toBe('EXPLAIN ANALYZE (runs it)');
-    expect(sqlChange('EXPLAIN ANALYSE DELETE FROM t')).toBe('EXPLAIN ANALYZE (runs it)');
-    expect(sqlChange('EXPLAIN ANALYZE SELECT 1')).toBe('EXPLAIN ANALYZE (runs it)');
+    expect(sqlChange('SELECT * INTO backup FROM t')?.what).toBe('SELECT … (writes)');
+    expect(sqlChange("SELECT * FROM t INTO OUTFILE '/tmp/x'")?.what).toBe('SELECT … (writes)');
+    expect(sqlChange('SELECT * FROM t FOR UPDATE')?.what).toBe('SELECT … (locks or changes state)');
+    expect(sqlChange("SELECT nextval('s')")?.what).toBe('SELECT … (locks or changes state)');
+    expect(sqlChange('SELECT pg_terminate_backend(42)')?.what).toBe('SELECT … (locks or changes state)');
+    expect(sqlChange('EXPLAIN ANALYZE DELETE FROM t')?.what).toBe('EXPLAIN ANALYZE (runs it)');
+    expect(sqlChange('EXPLAIN ANALYSE DELETE FROM t')?.what).toBe('EXPLAIN ANALYZE (runs it)');
+    expect(sqlChange('EXPLAIN ANALYZE SELECT 1')?.what).toBe('EXPLAIN ANALYZE (runs it)');
+  });
+  // a typo or a stalling call was called a change of data; it is only not known to be a read
+  it('says when it cannot tell, apart from what it knows writes', () => {
+    expect(sqlChange('SELEC * FROM t')).toEqual({ what: '"SELEC"', sure: false });
+    expect(sqlChange('SELECT pg_sleep(5)')).toEqual({ what: 'SELECT … pg_sleep()', sure: false });
+    expect(sqlChange('SELECT 1 /*! INTO OUTFILE "/tmp/x" */')?.sure).toBe(false);
+    expect(sqlChange('DELETE FROM t')?.sure).toBe(true);
+    expect(sqlChange('BEGIN')?.sure).toBe(true);
+    expect(sqlChange('SELECT 1; DELETE FROM t')).toEqual({ what: '2 statements', sure: true });
+    expect(sqlChange('SELECT 1; SELEC 2')).toEqual({ what: '2 statements', sure: false });
+    // a script of reads only reads
+    expect(sqlChange('SELECT 1; SELECT 2')).toBeNull();
+    expect(mongoChange('{"command":{"dropDatabase":1}}')?.sure).toBe(true);
+    expect(mongoChange('{"command":{"fooBar":1}}')).toEqual({ what: 'command fooBar', sure: false });
   });
 });
 
@@ -62,9 +76,9 @@ describe('mongoChange', () => {
     expect(mongoChange('{"command":{"listCollections":1}}')).toBeNull();
   });
   it('names commands and pipelines that write', () => {
-    expect(mongoChange('{"command":{"dropDatabase":1}}')).toBe('command dropDatabase');
-    expect(mongoChange('{"collection":"u","pipeline":[{"$out":"x"}]}')).toBe('aggregate with $out/$merge');
-    expect(mongoChange('{"command":{"aggregate":"u","pipeline":[{"$merge":{"into":"x"}}],"cursor":{}}}')).toBe('command aggregate with $out/$merge');
+    expect(mongoChange('{"command":{"dropDatabase":1}}')?.what).toBe('command dropDatabase');
+    expect(mongoChange('{"collection":"u","pipeline":[{"$out":"x"}]}')?.what).toBe('aggregate with $out/$merge');
+    expect(mongoChange('{"command":{"aggregate":"u","pipeline":[{"$merge":{"into":"x"}}],"cursor":{}}}')?.what).toBe('command aggregate with $out/$merge');
   });
 
   it('reads an aggregate command and listDatabases at once, as the server does', () => {

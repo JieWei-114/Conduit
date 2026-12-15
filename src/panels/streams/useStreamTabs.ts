@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useAiHeld, type AiTag } from '../../ai/assistant';
 import { persistLater } from '../../components/ui';
 import { pushFeed, type StreamState } from '../../lib/feed';
+import { StreamSource } from '../../lib/streams';
 
 /** A broker panel's tab: what is saved of it, plus what the assistant prepared there. */
 interface StreamTab {
@@ -41,7 +42,7 @@ interface Options<T extends StreamTab> {
 
 /**
  * The tabs of a broker panel (Kafka, Pulsar), each its own consumer: the saved tabs and the active
- * one, and per tab a live stream (an EventSource) feeding a capped list. Every tab's stream keeps
+ * one, and per tab a live stream (a StreamSource on the shared socket) feeding a capped list. Every tab's stream keeps
  * running in the background while another tab is shown.
  */
 export function useStreamTabs<T extends StreamTab, F extends object>(o: Options<T>) {
@@ -69,7 +70,7 @@ export function useStreamTabs<T extends StreamTab, F extends object>(o: Options<
   const [dropped, setDropped] = useState<Record<number, number>>({});
   const [consuming, setConsuming] = useState<Record<number, boolean>>({});
   const [states, setStates] = useState<Record<number, StreamState>>({});
-  const esRefs = useRef<Map<number, EventSource>>(new Map());
+  const esRefs = useRef<Map<number, StreamSource>>(new Map());
   // a stream whose settings are on their way to the server: Cancel before it opens drops it
   const opening = useRef<Map<number, number>>(new Map());
   const openSeq = useRef(0);
@@ -125,6 +126,9 @@ export function useStreamTabs<T extends StreamTab, F extends object>(o: Options<
     if (!t || (o.canOpen && !o.canOpen(t))) return;
     const ticket = ++openSeq.current;
     opening.current.set(id, ticket);
+    // each connection is a session of its own: what an earlier one read (perhaps from another
+    // offset or position) is not mixed into this one's list, as a Logs restart clears its lines
+    clearFeed(id);
     setStates((m) => ({ ...m, [id]: { s: 'connecting' } }));
     setConsuming((m) => ({ ...m, [id]: true }));
     const r = await o.open(t, id);
@@ -132,7 +136,7 @@ export function useStreamTabs<T extends StreamTab, F extends object>(o: Options<
     if (opening.current.get(id) !== ticket) return;
     opening.current.delete(id);
     if (!r.ok) return stopStream(id, { s: 'error', msg: r.error || "Conduit's server did not answer." });
-    const es = new EventSource(`/api/${o.system}/consume?id=${encodeURIComponent(r.id!)}`);
+    const es = new StreamSource(`/api/${o.system}/consume?id=${encodeURIComponent(r.id!)}`);
     // native open = HTTP stream established (not yet subscribed on the broker)
     es.onopen = () => setStates((m) => ({ ...m, [id]: m[id]?.s === 'live' ? m[id] : { s: 'connecting' } }));
     // server 'ready' = the broker subscription actually succeeded → truly listening
@@ -162,7 +166,7 @@ export function useStreamTabs<T extends StreamTab, F extends object>(o: Options<
     // the broker ended the consumer (topic or subscription removed, unloaded): not an error of ours
     if (closed) es.addEventListener('close', (e) => stopStream(id, { s: 'idle', msg: closed((e as MessageEvent).data) }));
     // both server-sent 'error' events AND native connection failures land here. Native failures
-    // (blocked by an IP whitelist, auth, broker down) carry no data → EventSource would silently
+    // (blocked by an IP whitelist, auth, broker down) carry no data → the stream would silently
     // retry forever, so we stop & flag it.
     es.addEventListener('error', (e) => stopStream(id, o.failed((e as MessageEvent).data)));
     esRefs.current.set(id, es);

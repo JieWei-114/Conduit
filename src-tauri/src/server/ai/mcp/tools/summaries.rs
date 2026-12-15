@@ -7,7 +7,7 @@ use rmcp::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::server::ai::{assistant, mask, panel};
+use crate::server::ai::{assistant, panel};
 
 use crate::server::ai::mcp::answer::result;
 use crate::server::ai::mcp::Conduit;
@@ -19,6 +19,34 @@ struct SummaryReadArgs {
     scope: Option<String>,
     /// The topic's or agent's name.
     name: Option<String>,
+    /// A topic's summaries: the same as scope topic with this name.
+    topic: Option<String>,
+    /// An agent's summaries: the same as scope agent with this name.
+    agent: Option<String>,
+}
+
+/// The scope and name a summary_read asks for: `topic: X` or `agent: X` say both at once, as the
+/// other tools take a topic; given beside a scope or name that says otherwise, it is refused.
+fn summary_scope(a: &SummaryReadArgs) -> Result<(Option<String>, String), String> {
+    let by = match (&a.topic, &a.agent) {
+        (Some(_), Some(_)) => return Err("give topic or agent, not both".into()),
+        (Some(t), None) => Some(("topic", t)),
+        (None, Some(g)) => Some(("agent", g)),
+        (None, None) => None,
+    };
+    match by {
+        None => Ok((a.scope.clone(), a.name.clone().unwrap_or_default())),
+        Some((scope, name)) => {
+            let clash = a.scope.as_deref().is_some_and(|s| s != scope)
+                || a.name.as_deref().is_some_and(|n| n != name);
+            if clash {
+                return Err(format!(
+                    "{scope} {name:?} names the scope and the name already: leave scope and name out"
+                ));
+            }
+            Ok((Some(scope.to_string()), name.clone()))
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -64,10 +92,16 @@ impl Conduit {
         &self,
         Parameters(a): Parameters<SummaryReadArgs>,
     ) -> Result<CallToolResult, McpError> {
-        result(
-            panel::overview::versions(a.scope.as_deref(), a.name.as_deref().unwrap_or(""))
-                .map(|v| json!({ "summaries": v })),
-        )
+        result(summary_scope(&a).and_then(|(scope, name)| {
+            // its date stays: how old a summary is says how far to trust it
+            panel::overview::versions(scope.as_deref(), &name).map(|v| {
+                let v: Vec<Value> = v
+                    .iter()
+                    .map(|s| super::agents::lean(json!(s), &["id"]))
+                    .collect();
+                json!({ "summaries": v })
+            })
+        }))
     }
 
     #[tool(
@@ -84,15 +118,10 @@ impl Conduit {
             &panel::current(),
         );
         if r.is_ok() {
-            assistant::record(
-                "summary_write",
-                &format!(
-                    "Wrote the {} summary",
-                    a.name.as_deref().unwrap_or(&a.scope)
-                ),
-                true,
-                json!({ "scope": a.scope, "name": a.name }),
-            );
+            assistant::record(&format!(
+                "Wrote the {} summary",
+                a.name.as_deref().unwrap_or(&a.scope)
+            ));
         }
         result(r.map(|s| json!({ "version": s.version })))
     }
@@ -130,10 +159,10 @@ impl Conduit {
             .flat_map(|i| [i["title"].as_str(), i["body"].as_str()])
             .flatten()
             .collect();
-        if let Some(part) = said.iter().find_map(|t| mask::secret_in_note(t)) {
-            return result(Err(format!("this part looks like it holds a secret (a password, a token, a key): {part:?}. Notes never keep those: leave the value out, and say where the user keeps it instead")));
-        }
         let me = panel::current();
+        if let Err(e) = panel::refuse_secret(said, &me) {
+            return result(Err(e));
+        }
         // the agent it worked as: the token's, or the one it names (when there is such an agent)
         let agent = match &me {
             panel::Actor::Assistant { agent: Some(g), .. } => Some(g.clone()),
@@ -148,18 +177,45 @@ impl Conduit {
             &me,
         );
         if r.is_ok() {
-            assistant::record(
-                "session_review",
-                &format!(
-                    "Proposed a review: {} learned, {}, {}",
-                    learned.len(),
-                    counted(mistakes.len(), "mistake"),
-                    counted(improvements.len(), "improvement")
-                ),
-                true,
-                json!({}),
-            );
+            assistant::record(&format!(
+                "Proposed a review: {} learned, {}, {}",
+                learned.len(),
+                counted(mistakes.len(), "mistake"),
+                counted(improvements.len(), "improvement")
+            ));
         }
         result(r.map(|id| json!({ "proposed": id, "status": "in the user's inbox; what they keep becomes knowledge, lessons or rules" })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{summary_scope, SummaryReadArgs};
+
+    fn ask(scope: Option<&str>, name: Option<&str>, topic: Option<&str>) -> SummaryReadArgs {
+        SummaryReadArgs {
+            scope: scope.map(Into::into),
+            name: name.map(Into::into),
+            topic: topic.map(Into::into),
+            agent: None,
+        }
+    }
+
+    // summary_read {topic: "payments"} once read every scope's latest, the topic left unread
+    #[test]
+    fn a_topic_given_reads_that_topics_summaries() {
+        assert_eq!(
+            summary_scope(&ask(None, None, Some("payments"))).unwrap(),
+            (Some("topic".into()), "payments".into())
+        );
+        assert_eq!(
+            summary_scope(&ask(Some("topic"), Some("payments"), Some("payments"))).unwrap(),
+            (Some("topic".into()), "payments".into())
+        );
+        assert!(summary_scope(&ask(Some("agent"), None, Some("payments"))).is_err());
+        assert_eq!(
+            summary_scope(&ask(None, None, None)).unwrap(),
+            (None, String::new())
+        );
     }
 }

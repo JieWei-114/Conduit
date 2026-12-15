@@ -54,7 +54,10 @@ struct Captured {
     id: u64,
     at: String,
     method: String,
+    /// The path after the capture URL as people read it (see [`readable_path`]): `/订单`.
     path: String,
+    /// The path as received, still percent-encoded: what rules match and a replay sends.
+    raw_path: String,
     /// The query string as received, still percent-encoded.
     raw_query: String,
     /// Decoded query; a key sent more than once keeps every value, in order.
@@ -78,6 +81,13 @@ struct Captured {
     body_base64: Option<String>,
     /// Reading the body failed part way: what is kept is only what arrived before that.
     body_error: Option<String>,
+    /// The `Content-Encoding` undone to show the body (`gzip`); the cURL commands still send the
+    /// bytes as they came, with that header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_encoding: Option<String>,
+    /// Why a body with a `Content-Encoding` is shown as it came, or only in part.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_decode_error: Option<String>,
     /// The peer address, when the server records it, or what a proxy header claims.
     source: Option<String>,
     response: SentResponse,
@@ -187,11 +197,15 @@ struct Rule {
 }
 
 impl Rule {
-    fn matches(&self, method: &str, path: &str) -> bool {
+    /// Whether a call of `method` to `raw_path` (as received, still encoded) is this rule's. Both
+    /// are compared in one spelling ([`canonical_path`]), so `/订单` matches the call to
+    /// `/%E8%AE%A2%E5%8D%95`, and an escaped `/` stays apart from a real one.
+    fn matches(&self, method: &str, raw_path: &str) -> bool {
+        let path = canonical_path(raw_path);
         (self.method.is_empty() || self.method == method)
             && match self.path.strip_suffix('*') {
-                Some(prefix) => path.starts_with(prefix),
-                None => self.path == path,
+                Some(prefix) => path.starts_with(&canonical_path(prefix)),
+                None => canonical_path(&self.path) == path,
             }
     }
 
@@ -215,8 +229,9 @@ struct RespConfig {
 }
 
 impl RespConfig {
-    fn pick(&self, method: &str, path: &str) -> (&Resp, Option<String>) {
-        match self.rules.iter().find(|r| r.matches(method, path)) {
+    /// The response for a call of `method` to `raw_path` (as received, still encoded).
+    fn pick(&self, method: &str, raw_path: &str) -> (&Resp, Option<String>) {
+        match self.rules.iter().find(|r| r.matches(method, raw_path)) {
             Some(r) => (&r.resp, Some(r.label())),
             None => (&self.default, None),
         }
@@ -244,6 +259,114 @@ static TX: Lazy<broadcast::Sender<Arc<Captured>>> = Lazy::new(|| broadcast::chan
 /// still usable, and a capture endpoint that panics on every later call helps no one.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A path as people read it, from the path as received (still percent-encoded): the escapes of
+/// text decoded (`/%E8%AE%A2%E5%8D%95` reads `/订单`), while an escaped `/`, `?`, `#`, `%` or `*`,
+/// a control character and bytes that are not UTF-8 stay escaped, so what is shown is never
+/// ambiguous: `/a%2Fb` does not read as `/a/b`, nor `%3F` as the start of a query, nor `%2A` as a
+/// rule's wildcard. What it decodes, [`canonical_path`] decodes too, so a rule copied from what is
+/// shown matches the call it was shown for.
+fn readable_path(raw: &str) -> String {
+    let b = raw.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < b.len() {
+        // a run of `%XX` escapes, read together: one character can take several
+        let mut run: Vec<(u8, &str)> = Vec::new();
+        while i + 2 < b.len() && b[i] == b'%' {
+            let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2])) else {
+                break;
+            };
+            run.push((hi << 4 | lo, &raw[i..i + 3]));
+            i += 3;
+        }
+        if run.is_empty() {
+            let c = raw[i..].chars().next().unwrap_or('\u{fffd}');
+            out.push(c);
+            i += c.len_utf8().max(1);
+            continue;
+        }
+        let bytes: Vec<u8> = run.iter().map(|r| r.0).collect();
+        let mut k = 0;
+        while k < bytes.len() {
+            let (good, bad) = match std::str::from_utf8(&bytes[k..]) {
+                Ok(_) => (bytes.len() - k, 0),
+                Err(e) => (
+                    e.valid_up_to(),
+                    e.error_len().unwrap_or(bytes.len() - k - e.valid_up_to()),
+                ),
+            };
+            let text = std::str::from_utf8(&bytes[k..k + good]).unwrap_or_default();
+            let mut at = k;
+            for c in text.chars() {
+                let n = c.len_utf8();
+                if KEPT_ESCAPED.contains(&(c as u32)) || c.is_control() {
+                    run[at..at + n].iter().for_each(|r| out.push_str(r.1));
+                } else {
+                    out.push(c);
+                }
+                at += n;
+            }
+            k += good;
+            run[k..k + bad].iter().for_each(|r| out.push_str(r.1));
+            k += bad;
+        }
+    }
+    out
+}
+
+/// The characters a path keeps escaped when it is shown, and compares escaped: decoded, each would
+/// read as something else (a separator, the start of a query or fragment, an escape, a wildcard).
+const KEPT_ESCAPED: [u32; 5] = ['/' as u32, '?' as u32, '#' as u32, '%' as u32, '*' as u32];
+
+/// A path in one spelling, for comparing a rule with a call: the escape of every printable ASCII
+/// character but those [`readable_path`] keeps escaped undone, as it is undone when the path is
+/// shown (`%3B` is `;`, `%40` is `@`, `%65` is `e`); what a URL cannot carry as it is (non-ASCII
+/// text, a space, a quote) escaped, each `%XX` in upper case; a `%` that starts no escape is
+/// `%25`, as a rule written for the decoded path (`/100%`) meant. So `/订单`,
+/// `/%e8%ae%a2%e5%8d%95` and `/%E8%AE%A2%E5%8D%95` are one path, as are `/u/a@b` and
+/// `/u/a%40b`, while `/a%2Fb` stays apart from `/a/b`.
+fn canonical_path(p: &str) -> String {
+    let b = p.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let as_written = |c: u8, out: &mut String| {
+        if c.is_ascii_graphic() && !b"\"<>\\^`{|}".contains(&c) {
+            out.push(c as char);
+        } else {
+            out.push_str(&format!("%{c:02X}"));
+        }
+    };
+    let mut out = String::with_capacity(p.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'%' {
+            let escape = (i + 2 < b.len())
+                .then(|| hex(b[i + 1]).zip(hex(b[i + 2])))
+                .flatten();
+            match escape {
+                Some((hi, lo)) => {
+                    let byte = hi << 4 | lo;
+                    if byte.is_ascii_graphic() && !KEPT_ESCAPED.contains(&(byte as u32)) {
+                        as_written(byte, &mut out);
+                    } else {
+                        out.push_str(&format!("%{byte:02X}"));
+                    }
+                    i += 3;
+                }
+                None => {
+                    out.push_str("%25");
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        as_written(c, &mut out);
+        i += 1;
+    }
+    out
 }
 
 fn is_sensitive(name: &str) -> bool {
@@ -300,6 +423,8 @@ pub fn routes() -> Router {
 pub fn receiver_routes() -> Router {
     Router::new()
         .route("/in", any(capture))
+        // the capture URL the panel shows ends in `/`, which `/in/*rest` does not match
+        .route("/in/", any(capture))
         .route("/in/*rest", any(capture))
 }
 
@@ -325,10 +450,13 @@ async fn capture(req: Request) -> Response {
         .get::<OriginalUri>()
         .map(|o| o.0.clone())
         .unwrap_or_else(|| parts.uri.clone());
-    let path = match uri.path().strip_prefix("/api/webhook/in") {
+    // kept as it came, for rules to match and a replay to send; shown readable (`/订单` rather
+    // than `/%E8%AE%A2%E5%8D%95`) where that is not ambiguous
+    let raw_path = match uri.path().strip_prefix("/api/webhook/in") {
         Some(rest) if !rest.is_empty() => rest.to_string(),
         _ => "/".to_string(),
     };
+    let path = readable_path(&raw_path);
     let raw_query = uri.query().unwrap_or("").to_string();
     let (headers, lossy_headers) = header_list(&parts.headers);
     let peer = parts
@@ -371,21 +499,32 @@ async fn capture(req: Request) -> Response {
             )),
         ),
     };
-    let body_lossy =
-        std::str::from_utf8(&kept).is_err() && !(body_bytes > BODY_KEEP && utf8_prefix_ok(&kept));
+    // a compressed body is shown decoded; the kept bytes stay as they came for the cURL replay
+    let wire_cut = body_bytes > BODY_KEEP;
+    // a header sent more than once is one list (RFC 9110 §5.3): `gzip` twice is two layers
+    let coding = parts
+        .headers
+        .get_all("content-encoding")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (shown, shown_cut, body_encoding, body_decode_error) = shown_body(&coding, &kept, wire_cut);
+    let body_lossy = std::str::from_utf8(&shown).is_err() && !(shown_cut && utf8_prefix_ok(&shown));
     let (body, body_base64) = if body_lossy {
-        let preview = String::from_utf8_lossy(&kept[..kept.len().min(LOSSY_PREVIEW)]).into_owned();
+        let preview =
+            String::from_utf8_lossy(&shown[..shown.len().min(LOSSY_PREVIEW)]).into_owned();
         (
             preview,
-            Some(base64::engine::general_purpose::STANDARD.encode(&kept)),
+            Some(base64::engine::general_purpose::STANDARD.encode(&shown)),
         )
     } else {
-        (String::from_utf8_lossy(&kept).into_owned(), None)
+        (String::from_utf8_lossy(&shown).into_owned(), None)
     };
 
     let cfg = lock(&CONFIG).clone();
     let method = parts.method.as_str().to_string();
-    let (picked, rule) = cfg.pick(&method, &path);
+    let (picked, rule) = cfg.pick(&method, &raw_path);
     let picked = match refused {
         // the receiver's own answer, not the saved one: the caller should know its call was cut
         Some((code, why)) => Resp {
@@ -398,15 +537,18 @@ async fn capture(req: Request) -> Response {
         None => picked.clone(),
     };
     let rule = if refused.is_some() { None } else { rule };
-    let host = parts
-        .headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost")
-        .to_string();
+    // sent again to the receiver itself, never to the Host the caller named (anyone reaching the
+    // receiver chooses that, `localhost@evil.example` included)
+    // (a call arrives only through the receiver, so its port is known; the port it is set to
+    // listen on otherwise, never a bare host that means port 80)
+    let receiver = format!(
+        "localhost:{}",
+        crate::server::receiver_port()
+            .unwrap_or_else(|_| crate::server::settings::running().webhook_port)
+    );
     let replay_url = |q: &str| {
         format!(
-            "http://{host}{}{}",
+            "http://{receiver}{}{}",
             uri.path(),
             if q.is_empty() {
                 String::new()
@@ -427,6 +569,7 @@ async fn capture(req: Request) -> Response {
         at: chrono::Utc::now().to_rfc3339(),
         method,
         path,
+        raw_path,
         query: parse_query(&raw_query),
         raw_query,
         headers,
@@ -438,6 +581,8 @@ async fn capture(req: Request) -> Response {
         body_lossy,
         body_base64,
         body_error,
+        body_encoding,
+        body_decode_error,
         source,
         response: SentResponse {
             status: picked.status,
@@ -576,6 +721,40 @@ fn utf8_prefix_ok(bytes: &[u8]) -> bool {
     }
 }
 
+/// The body as the panel shows it: `kept` with its `Content-Encoding` undone (capped at what a hit
+/// keeps), whether that is cut short, the coding undone, and why it is shown as it came or only in
+/// part. A body cut at [`BODY_KEEP`] on the wire decodes as far as it goes.
+fn shown_body(
+    coding: &str,
+    kept: &[u8],
+    wire_cut: bool,
+) -> (Vec<u8>, bool, Option<String>, Option<String>) {
+    if super::encoding::codings(coding).is_none() {
+        return (kept.to_vec(), wire_cut, None, None);
+    }
+    match super::encoding::decode(coding, kept, BODY_KEEP) {
+        Ok(d) => {
+            let why = if d.cut {
+                Some(format!(
+                    "decoded, it is longer than {} MB: the first part is shown",
+                    BODY_KEEP / (1024 * 1024)
+                ))
+            } else if wire_cut {
+                Some("only the first part arrived in full: what it decodes to is shown".into())
+            } else {
+                d.error
+            };
+            (
+                d.bytes,
+                wire_cut || d.cut,
+                Some(coding.trim().to_string()),
+                why,
+            )
+        }
+        Err(e) => (kept.to_vec(), wire_cut, None, Some(e)),
+    }
+}
+
 /// A query string decoded (`+` as space, `%XX` escapes), every pair kept in order.
 fn parse_query(raw: &str) -> Vec<(String, String)> {
     url::form_urlencoded::parse(raw.as_bytes())
@@ -680,6 +859,7 @@ impl Captured {
     fn has(&self, needle: &str) -> bool {
         self.method.to_lowercase().contains(needle)
             || self.path.to_lowercase().contains(needle)
+            || self.raw_path.to_lowercase().contains(needle)
             || self.raw_query.to_lowercase().contains(needle)
             || self.body.to_lowercase().contains(needle)
             || self
@@ -998,6 +1178,7 @@ fn for_ai_cut(h: &Captured, max: usize) -> Value {
         "at": h.at,
         "method": h.method,
         "path": h.path,
+        "rawPath": h.raw_path,
         "query": mask_query(&h.raw_query),
         "headers": mask_headers(&h.headers),
         "body": body,
@@ -1272,6 +1453,7 @@ mod tests {
             at: String::new(),
             method: "POST".into(),
             path: "/".into(),
+            raw_path: "/".into(),
             raw_query: String::new(),
             query: vec![],
             headers: vec![],
@@ -1283,6 +1465,8 @@ mod tests {
             body_lossy: false,
             body_base64: None,
             body_error: None,
+            body_encoding: None,
+            body_decode_error: None,
             source: None,
             response: SentResponse {
                 status: 200,
@@ -1575,5 +1759,204 @@ mod tests {
         .join();
         assert!(m.is_poisoned());
         assert_eq!(*lock(&m), 1);
+    }
+    #[tokio::test]
+    async fn the_capture_url_as_shown_a_decoded_path_and_a_gzip_body() {
+        use std::io::Write;
+        let app = Router::new().nest("/api/webhook", routes().merge(receiver_routes()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let tag = format!("shown-{}", std::process::id());
+        // the URL the panel shows and copies ends in `/`: it must answer and be captured
+        let res = client
+            .post(format!("http://{addr}/api/webhook/in/?tag={tag}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        // a path in Chinese is shown decoded, like the query
+        client
+            .get(format!(
+                "http://{addr}/api/webhook/in/%E8%AE%A2%E5%8D%95/7?tag={tag}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        // a gzip body is shown decoded; its cURL still sends the bytes that came
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(br#"{"order":7}"#).unwrap();
+        client
+            .post(format!("http://{addr}/api/webhook/in/gz?tag={tag}"))
+            .header("content-encoding", "gzip")
+            .body(e.finish().unwrap())
+            .send()
+            .await
+            .unwrap();
+        let list: Value = client
+            .get(format!("http://{addr}/api/webhook/list?q={tag}"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .map(|b| serde_json::from_slice(&b).unwrap())
+            .unwrap();
+        let hits = list["captured"].as_array().unwrap();
+        assert!(hits.iter().any(|h| h["path"] == "/"), "{list}");
+        assert!(hits.iter().any(|h| h["path"] == "/订单/7"), "{list}");
+        let gz = hits.iter().find(|h| h["path"] == "/gz").unwrap();
+        assert_eq!(gz["body"], r#"{"order":7}"#);
+        assert_eq!(gz["bodyEncoding"], "gzip");
+        assert_eq!(gz["bodyLossy"], false);
+        let id = gz["id"].as_u64().unwrap();
+        let curl: Value = client
+            .get(format!("http://{addr}/api/webhook/curl?id={id}&masked=0"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .map(|b| serde_json::from_slice(&b).unwrap())
+            .unwrap();
+        let c = curl["curl"].as_str().unwrap();
+        assert!(
+            c.starts_with("printf %s ") && c.contains("content-encoding: gzip"),
+            "{c}"
+        );
+    }
+
+    #[test]
+    fn a_path_reads_decoded_only_where_that_is_not_ambiguous() {
+        assert_eq!(readable_path("/%E8%AE%A2%E5%8D%95/7"), "/订单/7");
+        // an escaped separator, `%` itself, a control character and bytes that are not UTF-8 stay
+        // escaped; plain text escapes are decoded
+        assert_eq!(
+            readable_path("/a%3Fb/c%2Fd/%2e%2e/%FF/%25/%0A/%23x%20y"),
+            "/a%3Fb/c%2Fd/../%FF/%25/%0A/%23x y"
+        );
+        // a character cut in the middle keeps its escapes; one whole after it is decoded
+        assert_eq!(readable_path("/%E8%AE%E8%AE%A2"), "/%E8%AE订");
+        assert_eq!(readable_path("/100%/%zz"), "/100%/%zz");
+    }
+
+    #[test]
+    fn a_rule_matches_the_path_as_received_in_one_spelling() {
+        let rule = |path: &str| Rule {
+            method: String::new(),
+            path: path.into(),
+            resp: Resp::default(),
+        };
+        // a rule typed in Chinese, or escaped in either case, matches the call as it came
+        for typed in ["/订单", "/%e8%ae%a2%e5%8d%95", "/%E8%AE%A2%E5%8D%95"] {
+            assert!(rule(typed).matches("GET", "/%E8%AE%A2%E5%8D%95"), "{typed}");
+        }
+        // an escaped `/` is not a real one: not under `/a/*`, and matched by a rule written so
+        assert!(!rule("/a/*").matches("GET", "/a%2Fb"));
+        assert!(rule("/a/*").matches("GET", "/a/b"));
+        assert!(rule("/a%2Fb").matches("GET", "/a%2fb"));
+        assert!(!rule("/a/b").matches("GET", "/a%2Fb"));
+        // the escape of a plain letter is that letter
+        assert!(rule("/retry").matches("POST", "/r%65try"));
+        // a rule written as the path is shown, or as an older Conduit saved it decoded, matches
+        // the call that escaped what it shows decoded
+        for (raw, shown) in [
+            ("/a%3Bb", "/a;b"),
+            ("/u/a%40b.com", "/u/a@b.com"),
+            ("/x%3Ay%2Cz%24%21%28%29%27%3D%26%2B", "/x:y,z$!()'=&+"),
+        ] {
+            assert_eq!(readable_path(raw), shown);
+            assert!(rule(shown).matches("GET", raw), "{shown}");
+            assert!(rule(raw).matches("GET", shown), "{raw}");
+        }
+        // an escaped `*` is shown and compared escaped: copied into a rule it is no wildcard
+        assert_eq!(readable_path("/a%2A"), "/a%2A");
+        assert!(rule("/a%2A").matches("GET", "/a%2a"));
+        assert!(!rule("/a%2A").matches("GET", "/ab"));
+        // a `%` that starts no escape, as an older Conduit saved a rule for `/100%25`
+        assert!(rule("/100%").matches("GET", "/100%25"));
+        assert!(!rule("/100%").matches("GET", "/100"));
+    }
+
+    #[tokio::test]
+    async fn a_call_keeps_its_raw_path_and_is_replayed_to_the_receiver_not_its_host() {
+        use std::io::Write;
+        let app = Router::new().nest("/api/webhook", routes().merge(receiver_routes()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let tag = format!("raw-{}", std::process::id());
+        client
+            .post(format!(
+                "http://{addr}/api/webhook/in/a%3Fb/c%2Fd?tag={tag}"
+            ))
+            .header("host", "localhost@evil.example")
+            .send()
+            .await
+            .unwrap();
+        // empty, though it says gzip (a HEAD or an empty POST from a server that compresses all)
+        client
+            .post(format!("http://{addr}/api/webhook/in/empty?tag={tag}"))
+            .header("content-encoding", "gzip")
+            .send()
+            .await
+            .unwrap();
+        // gzip applied twice, in two headers
+        let gz = |b: &[u8]| {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(b).unwrap();
+            e.finish().unwrap()
+        };
+        client
+            .post(format!("http://{addr}/api/webhook/in/twice?tag={tag}"))
+            .header("content-encoding", "gzip")
+            .header("content-encoding", "gzip")
+            .body(gz(&gz(b"unwrapped twice")))
+            .send()
+            .await
+            .unwrap();
+        let get = |url: String| {
+            let client = client.clone();
+            async move {
+                let b = client.get(url).send().await.unwrap().bytes().await.unwrap();
+                serde_json::from_slice::<Value>(&b).unwrap()
+            }
+        };
+        let list = get(format!("http://{addr}/api/webhook/list?q={tag}")).await;
+        let hits = list["captured"].as_array().unwrap();
+        let odd = hits
+            .iter()
+            .find(|h| h["rawPath"] == "/a%3Fb/c%2Fd")
+            .expect("raw path kept");
+        assert_eq!(
+            odd["path"], "/a%3Fb/c%2Fd",
+            "nothing in it reads as a separator"
+        );
+        let empty = hits.iter().find(|h| h["path"] == "/empty").unwrap();
+        assert!(empty.get("bodyDecodeError").is_none(), "{empty}");
+        let twice = hits.iter().find(|h| h["path"] == "/twice").unwrap();
+        assert_eq!(twice["body"], "unwrapped twice", "{twice}");
+        let id = odd["id"].as_u64().unwrap();
+        let curl = get(format!("http://{addr}/api/webhook/curl?id={id}&masked=0")).await;
+        let c = curl["curl"].as_str().unwrap();
+        assert!(
+            c.contains("'http://localhost") && c.contains("/api/webhook/in/a%3Fb/c%2Fd?tag="),
+            "{c}"
+        );
+        assert!(!c.contains("evil.example"), "{c}");
+    }
+
+    #[test]
+    fn a_body_that_is_not_in_its_coding_is_shown_as_it_came() {
+        let (shown, _, coding, why) = shown_body("gzip", b"plain", false);
+        assert_eq!((shown.as_slice(), coding), (&b"plain"[..], None));
+        assert!(why.unwrap().contains("could not decode gzip"));
+        let (shown, cut, coding, why) = shown_body("", b"plain", false);
+        assert_eq!(
+            (shown.as_slice(), cut, coding, why),
+            (&b"plain"[..], false, None, None)
+        );
     }
 }

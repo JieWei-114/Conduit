@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 
 /** Where a Deployment is: the kubeconfig file (empty: `~/.kube/config`), its context, the
  *  namespace and the Deployment's name. */
@@ -17,6 +17,37 @@ interface DeploymentRow {
   ready: number;
   state: string;
   why: string;
+  /** what its pods show that its counts hide (pods crash-looping, failing to pull), or null */
+  trouble?: string | null;
+}
+
+/** How often the chosen Deployment's listed state is read again while the form shows it. */
+const RELIST_MS = 10_000;
+
+/** Calls `read` every `every` ms while `shown()` says so, never a second time while one is still
+ *  out: a cluster slower than the interval would otherwise get a pile of the same request. Returns
+ *  what stops it. */
+export function relist(every: number, shown: () => boolean, read: () => Promise<unknown>): () => void {
+  let busy = false;
+  const id = setInterval(() => {
+    if (busy || !shown()) return;
+    busy = true;
+    // a read that fails is tried again on the next tick; `post` already turns it into ok: false
+    void read()
+      .catch(() => undefined)
+      .finally(() => {
+        busy = false;
+      });
+  }, every);
+  return () => clearInterval(id);
+}
+
+/** Whether `el` is on screen: the window shown and the panel it is in the one chosen (every panel
+ *  stays mounted, the others `hidden`). `checkVisibility` where the WebView has it; `offsetParent`
+ *  is null under a hidden ancestor too. */
+function onScreen(el: HTMLElement | null): boolean {
+  if (!el || document.hidden) return false;
+  return el.checkVisibility ? el.checkVisibility() : el.offsetParent !== null;
 }
 
 export const post = (path: string, body: unknown) =>
@@ -41,7 +72,7 @@ export function targetProd(t: KubeTarget): boolean {
 
 /** The contexts of a kubeconfig, and the namespaces and Deployments of the one chosen, loaded as
  *  each is filled in. A list the account may not read leaves the field free to type in. */
-function useKubeLists(t: KubeTarget) {
+function useKubeLists(t: KubeTarget, el: RefObject<HTMLElement | null>, live: boolean) {
   const [contexts, setContexts] = useState<{ name: string; namespace?: string | null }[]>([]);
   const [current, setCurrent] = useState<string | null>(null);
   const [namespaces, setNamespaces] = useState<string[]>([]);
@@ -112,6 +143,34 @@ function useKubeLists(t: KubeTarget) {
     };
   }, [t.kubeconfig, t.context, t.namespace, again]);
 
+  // the chosen Deployment's state is read again while it is shown, quietly (the list stays put):
+  // read once, it said "2/2 ready · complete" long after its pods began to crash. Only while its
+  // panel is the one on screen, one read at a time, and only that Deployment (and the pods it
+  // selects); not at all while it is followed live, whose watch already says more.
+  const chosenName = t.deployment.trim();
+  useEffect(() => {
+    if (live || !t.context || !t.namespace.trim() || !chosenName) return;
+    let on = true;
+    const stop = relist(
+      RELIST_MS,
+      () => onScreen(el.current),
+      () =>
+        post('/api/deploy/k8s/deployments', { kubeconfig: t.kubeconfig, context: t.context, namespace: t.namespace.trim(), deployment: chosenName }).then((r) => {
+          if (!on || !r.ok) return;
+          const row: DeploymentRow | undefined = r.deployments[0];
+          // gone from the cluster: its row goes too, rather than stay "2/2 ready"
+          if (!row) return setDeployments((ds) => ds.filter((d) => d.name !== chosenName));
+          setDeployments((ds) =>
+            ds.some((d) => d.name === row.name) ? ds.map((d) => (d.name === row.name ? row : d)) : [...ds, row].sort((a, b) => a.name.localeCompare(b.name)),
+          );
+        }),
+    );
+    return () => {
+      on = false;
+      stop();
+    };
+  }, [t.kubeconfig, t.context, t.namespace, chosenName, live, el]);
+
   return { contexts, current, namespaces, deployments, error, loading, reload: () => setAgain((n) => n + 1) };
 }
 
@@ -136,7 +195,8 @@ export function KubeFields({
   /** the Deployment is followed live elsewhere: its listed state here would only be older */
   live?: boolean;
 }) {
-  const lists = useKubeLists(value);
+  const field = useRef<HTMLInputElement>(null);
+  const lists = useKubeLists(value, field, live);
   const set = (k: keyof KubeTarget, v: string) => onChange({ ...value, [k]: v });
   // a new context brings its own namespace, when the kubeconfig names one
   const pickContext = (name: string) => {
@@ -156,6 +216,7 @@ export function KubeFields({
       <label htmlFor={`${id}-kubeconfig`}>Kubeconfig</label>
       <input
         id={`${id}-kubeconfig`}
+        ref={field}
         className="mono"
         value={value.kubeconfig}
         spellCheck={false}
@@ -227,13 +288,14 @@ export function KubeFields({
           <datalist id={`${id}-deployments`}>
             {lists.deployments.map((d) => (
               <option key={d.name} value={d.name}>
-                {`${d.ready}/${d.replicas} ready · ${d.state}`}
+                {`${d.ready}/${d.replicas} ready · ${d.state}${d.trouble ? ` · ${d.trouble}` : ''}`}
               </option>
             ))}
           </datalist>
           {chosen && !live && (
             <div className="hint">
               {chosen.ready}/{chosen.replicas} ready · <StateText state={chosen.state} /> {chosen.why}
+              {chosen.trouble && <span className="text-bad"> · {chosen.trouble}</span>}
             </div>
           )}
           {lists.error.deployments && value.namespace.trim() && <div className="hint">The Deployments could not be listed ({lists.error.deployments}); type its name.</div>}

@@ -19,18 +19,33 @@ tools.
 | Skills | Procedures for a kind of work, followed by every session |
 | Agents | Specialist roles |
 | Rules | Pause, tools, what the assistant may read, instructions, tokens, defaults, usage |
+| MCP & plugins | Claude Code's MCP servers and plugins in a project: source, on or off and where, reachable, a switch |
 | Sessions | One per assistant connection, with its timeline and its review |
 | Activity | Every call of every session, filterable |
 | Connect | How to connect an assistant, and whether one is connected |
 
-Start here gets a card "Use it with an AI assistant" leading to Connect.
+Start here gets a card "Use it with an AI assistant" leading to Connect. On a phone (680 px and
+narrower) the pages are one menu, grouped and counted as the list is, like the panels above.
+Markdown the assistant or the user writes keeps a single line break as typed (a handoff's
+"Done: …" and "Next: …" lines), everywhere in the panel.
 
 ## Storage
 
 One SQLite database, `conduit-ai.db`, in the data folder (owner-only), with FTS5 full-text search
-over tasks, notes and skills. No embeddings: a person's notes are hundreds to thousands of items;
-what bears on a task is found by its words (Latin words, and Chinese two characters at a time),
-and the assistant searches for more itself. The old `conduit-todo.json` is imported once on first
+over tasks, notes and skills. A search word in Chinese, Japanese or Korean (rare characters,
+half-width kana and Hangul jamo included) is found anywhere in the text instead, since FTS5 reads a
+CJK run as one word: its punctuation parts it as a space would (`“支付”` is `支付`, `支付，回调` is
+both words), and letters in it match in any case, in every script (`École`, full-width `ＡＰＩ`).
+The index is SQLite's own, kept by plain triggers, and the case folding is a function Conduit uses
+only in its own queries, so `sqlite3`, DB Browser or an older Conduit on the same folder can still
+write to the store. An older Conduit refuses to start on a newer store, and one already running
+then finds no Chinese in its searches: quit it before starting a newer build (there is no way
+back to an older store version but a daily backup). The daily backups (`backups/`, a week kept)
+have their search index built again from their own rows, so a copy put back finds what it holds.
+No embeddings: a person's notes are hundreds to thousands of items. The few notes that bear on a
+task as it starts are picked by the words they share with it (Latin words of three letters or
+more, Chinese two characters side by side), not by search, and the assistant searches for more
+itself. The old `conduit-todo.json` is imported once on first
 start and renamed `conduit-todo.json.imported`.
 
 ## Tasks
@@ -39,6 +54,13 @@ start and renamed `conduit-todo.json.imported`.
   as the work goes (on any task, even a locked one), so a session can end at any time; `continue`
   picks it up in a new one, with what the last sessions did on the task. The briefing names each
   task in progress with its next step.
+- Handoff log, under it: dated lines, newest first (the latest five, **Show all** for the rest; the
+  latest 100 kept). Each session adds its own (`handoffAdd`), so two on one task never overwrite
+  each other; Conduit adds one itself, marked **Cut off**, **Compacted**, **Cleared** or **Ended**,
+  when a session stops without wrapping up: when, why (the connection closed, its client went
+  away, Conduit restarted and it did not come back, idle, its Claude Code process had exited,
+  you ended it) and what it was doing. The next step on a task's row is the newest "Next:" among
+  the lines added since the handoff was written, else the handoff's.
 - Closed tasks are deleted after the days set in Rules (30 by default): what outlives them goes to
   Notes first. The store is copied once a day (the last 7 kept), and Conduit can open at login so
   an assistant can always reach it.
@@ -46,27 +68,31 @@ start and renamed `conduit-todo.json.imported`.
   where it stands not written for 7 days. Shown in Overview and on the task (Still on it, Done,
   Won't do); the assistant asks about it once a session; once a day (from 9:00) a notification
   names them (Rules → Reminders). "Still on it" puts it off for 3 days.
-- Status: open, in progress, blocked (with a reason), done, won't do.
+- Status: open, in progress, blocked (with a reason: the assistant's is refused without one), done,
+  won't do.
 - Fields: title, details (several lines), topic, tags, priority (none, low, medium, high, urgent),
   due date, checklist of steps, resolution ("how it was solved"), links to Conduit items (a saved
   request, a Logs source, a Deployment…), who created it.
 - The assistant must write a resolution when it closes a task; the user may leave it empty.
-- Per task "AI may edit" (default set in Rules). An edit the assistant makes to a task it may not
-  edit becomes a proposal in the Inbox; the same for reopening a closed task or changing a
+- Per task "AI may edit" (default set in Rules, for the assistant's own new tasks too). An edit the
+  assistant makes to a task it may not edit becomes a proposal in the Inbox; the same for reopening a closed task or changing a
   resolution the user wrote.
 - History of changes (who, when, what), shown to the user only, never sent to the assistant. The
   user can delete entries or a task's whole history; history older than N days can be trimmed
   automatically.
 - Sub-tasks: topic → task → sub-task, no deeper (steps stay the checklist inside any task). A
   sub-task is in its task's topic; closing a task with open ones asks first (the assistant closes
-  them first); deleting one asks whether its sub-tasks go too.
+  them first); deleting one asks whether its sub-tasks go too (the question stays until it is
+  answered, cancelled or left: Esc, or the focus going elsewhere).
 - Order: topics A to Z (no topic last); open work by priority, then due date, then as added, so an
   edit does not move a task; closed after, the latest closed first. Due soon in amber, overdue in red.
 
 ## Notes
 
 - Two kinds: a note (kept on record) and a question (open until it is answered; its answer is
-  written in, and it can be opened again with the answer kept as a draft). By topic; `N12`.
+  written in, and it can be opened again with the answer kept as a draft). By topic; `N12`. A
+  question the assistant takes back (`inbox_withdraw`) reads Withdrawn: closed, not counted open,
+  and it may be opened again like an answered one.
 - One place for questions: every question the assistant asks (`ask`) is kept here. One asked of
   the user also waits in the Inbox until answered, on either page; one nobody can answer yet
   (`open`) stays here to be found out.
@@ -74,8 +100,19 @@ start and renamed `conduit-todo.json.imported`.
   question it cannot answer yet, and the answer when it finds it.
 - Never given to the assistant every session: see below. The nav shows the number of open
   questions.
-- The assistant changes the note there rather than adding one like it; it writes no secret; only
-  the user deletes.
+- The assistant changes the note there rather than adding one like it (a question like one there,
+  by its title or what it asks, is refused with its number, and one answered already with its
+  answer); it writes no secret; only the user deletes.
+- Notes of a kind that may say the same (titles sharing two in three words, or long texts alike)
+  are shown in groups where each is like every other: never chained, so A like B and B like C put
+  C with A only when C is like A too (C is then shown with B as a pair). The user ticks which go
+  into the note kept (the newest unless another is picked); only those merge. A merge keeps the
+  merged notes whole (`note_merges`, the latest 300) with what the kept note held before and
+  after; **Merged recently** takes one back: the notes return with their numbers and dates, and
+  what the merge added to the kept note (its text, a lesson's count, a topic or hiding that came
+  with it) comes out again, keeping what was changed in it since. When the merged text can no
+  longer be found there (rewritten, or the note itself merged on or deleted), the notes come back
+  and the user is told the text stays.
 
 ## Notes, and what was memory
 
@@ -89,7 +126,10 @@ start and renamed `conduit-todo.json.imported`.
   write directly; it says so in the chat. A lesson learned again counts up.
 - A note can be hidden from the assistant: it is not there for it at all (lists, reads, counts).
 - Knowledge naming a file or path is checked before use; one whose target is gone is marked
-  "may be stale".
+  "may be stale". Only knowledge the user wrote is checked: checking a path the assistant wrote
+  would tell it whether any file on the machine exists.
+- Reopening a question keeps its answer as a draft, whoever reopens it; the assistant making a
+  note knowledge or a lesson waits for the user's yes like knowledge it adds.
 
 ## Session review
 
@@ -109,8 +149,11 @@ many times.
   the user waits here too until it is answered (here, or in Notes). It waits for the answer, or
   reads it later, with `read_result` (up to 15 minutes).
 - The top tab shows the count waiting; a blocking question sends a macOS notification.
-- A proposal shows its change as a before/after diff; approve, reject, or edit then approve.
-- Each item links to its task, topic, agent and session. Handled items move to "handled" and are
+- A proposal shows its change as a before/after diff, both sides as the panel shows them (a
+  priority's name, Yes or No, "none"), each field by its label; approve, reject, or edit then
+  approve. Several options picked are kept in the question's order.
+- Each item links to its task, topic, agent and session. Its topic is its task's, else its own (the
+  topic a proposed note, change or review names), else its question's in Notes, else the session's. Handled items move to "handled" and are
   kept 30 days.
 
 ## Agents and skills
@@ -121,10 +164,12 @@ many times.
 - The user says "use agent A"; the assistant reads it with `agent_get` and works by it; Conduit
   records which agent a call was made as.
 - Tool limits are enforced only for a connection made with that agent's own token; otherwise an
-  agent's tool list is guidance.
+  agent's tool list is guidance. Such a connection is given only its tools (`connections` with
+  them, none for an agent with no tool), and its instructions and rules name only those.
 - Export an agent as a Claude Code agent file (`.claude/agents/<name>.md`).
 - A skill: a reusable procedure (steps, checks) the assistant lists and reads; also offered as an
-  MCP prompt, which Claude Code shows as a slash command.
+  MCP prompt, which Claude Code shows as a slash command. One the assistant proposes is named in
+  lowercase words joined by `-`, and refused at once when one like it is there or waits already.
 
 ## Rules
 
@@ -134,28 +179,64 @@ many times.
 - What the assistant may read: every "AI can read" across the panels in one list; take back one
   or all.
 - Instructions: the user's own, given at every connect; also per topic and per agent.
-- Usage: calls per minute and data read, charted; above a line the user sets it turns amber. It
-  only warns: it never blocks.
-- Tokens: name, agent, last use; add, revoke, regenerate. The existing MCP token is the default
-  token (no agent, every tool).
+- Usage: calls per minute and data read, charted over the last hour (a minute with no call is 0,
+  the axis never below 0, the user's line dashed and named in the legend); above it it turns amber.
+  It only warns: it never blocks.
+- Tokens: name, agent, last use; add, revoke, replace. Replacing gives the same token a new secret
+  (one row, no revoked ones piling up); replace and revoke each ask a second click, and the
+  sessions using the old secret end. The existing MCP token is the default token (no agent, every
+  tool); making a new one ends its sessions too.
 - Defaults: whether the assistant may edit tasks, and keep the knowledge and lessons it learns
-  without asking; otherwise its change is a proposal.
+  without asking; otherwise its change is a proposal. New tasks locked holds for the tasks the
+  assistant adds too (decided 12-14: the setting is the user's say over every new task); it is told
+  so when it adds one, and still writes the handoff and "still on it".
 
 ## Sessions and activity
 
-- A session is one MCP connection: client name, token, agent, start and end.
-- The list shows the ones running, calls, data read, tasks and topics touched, proposals rejected.
+- A session is on one task: the one it picked up (`briefing` with `task`, `continue`) or last
+  started or handed off. Its calls default to it, a line goes on it when the session is cut off,
+  and what needs a look is told once a session, of its topic. Sessions shows it under each
+  session's name (**On T12 …**) and in its detail, opening the task. A client that goes away without
+  closing its connection (killed, cut off) ends its session about a minute later: its stream to
+  Conduit dropped and nothing came back. A new Claude Code session in a project (with the hooks
+  and the headers helper set up, docs/AI.md) ends at once that project's sessions whose Claude
+  Code process has exited; one merely not connected yet (Conduit restarted, it has not called
+  since) stays. A session Conduit ended on its own whose client calls again is taken back, its
+  connection still kept so it outlives the next restart of Conduit; one you ended (or whose token
+  you replaced) refuses.
+
+- A session is one MCP connection: client name, token, agent, start and end. It is named by what it
+  worked on: the tasks it wrote and their topic ("T39 · claim"), else the topic of its first call
+  (or the one it took up), else its project, else its client without the version; numbered (2,
+  3…) only when several share a name, counted over every session kept so a name does not change as
+  others come and go. Its project and client are said beside the name.
+- A connection that made no call (a client's probe beside the one it works in) is not a session to
+  show: the list shows those with calls (or working now, or every session, which still folds a
+  no-call one opened within seconds of one of the same client that called), and one ends without a
+  call is not kept.
+- The list shows the ones running, calls, data read, tasks and topics touched, proposals rejected;
+  how long each was at work (its start to its last call), with when it ended apart when that was
+  much later (closed when Conduit next started).
 - A session's timeline: each call, its arguments, a summary of its result (masked), how long it
   took; errors in red.
 - A session ends when its connection closes, or by the user; then the review is asked for.
-- Activity: every call of every session on one timeline, filtered by session, tool, agent, topic,
-  outcome; what was sent to the assistant and how much.
-- Kept 30 days by default (configurable); delete a call or a session; export a session as Markdown.
+- Activity: every call of every session on one timeline, filtered by session (newest first, by
+  name), tool, agent, topic, outcome; what was sent to the assistant and how much. A call's topic is
+  the one it names, else that of the task or note it names, else the session's.
+- Kept 30 days by default (configurable); delete a call or a session; export a session as Markdown
+  (titled by its name, times in the user's local time with the offset, each call with its outcome
+  and what came back). Deleting a session says first how many calls go from Activity and how many of
+  its questions and proposals still wait: those stay in the inbox for the user, but belong to no
+  session, so no assistant can read their answers (decided 12-14: the user asked for the delete;
+  the confirmation says what it costs rather than keeping a session they deleted).
 
 ## Overview
 
-- Live status, computed: tasks in progress, blocked (and why), waiting in the Inbox, due soon,
-  sessions connected, whether the assistant is paused, usage above its line.
+- Live status, computed: tasks in progress, blocked (and why), overdue, waiting in the Inbox, due
+  soon, done this week, sessions connected, whether the assistant is paused, usage above its line.
+  Each number opens its page on what it counts (Tasks filtered on in progress, blocked, overdue or
+  done this week). A task the user is still on ("Still on it") is not counted overdue until that
+  day. Working now names who, in a few words ("Claude Code ×2, conduit, 3 more").
 - Summaries, written by the assistant (at a session's end or when the user asks) and editable by
   the user, versioned with a diff between versions: one overall, one per topic, one per agent.
 - The assistant gets the overall summary and its topic's at connect.
@@ -163,11 +244,58 @@ many times.
 ## Connect
 
 - Pick the assistant (Claude Code, Codex, Cursor, Claude Desktop, other): its setup, command or
-  JSON, with the token filled in and hidden until shown; one click to copy.
-- Whether an assistant is connected now, and which.
+  JSON, with the token filled in and hidden until shown; one click to copy. Claude Desktop runs
+  `npx -y mcp-remote` with Conduit's address, the token in that server's `env`.
+- Whether an assistant is connected now, and which (one that made no call yet is counted, not
+  listed).
 - Test the connection: Conduit calls its own MCP endpoint with the token.
 - In plain words: what the assistant reads goes to its provider; secrets are always masked; every
   change waits for the user.
+
+## MCP & plugins
+
+Claude Code's own configuration, read where Claude Code reads it (`src-tauri/src/server/ai/claude/`,
+`/api/claude`), for the project folders the user adds (kept with the window's data, with the
+descriptions the user writes, under `conduit.claude.v1`; no store table).
+
+- **Read** (`inventory.rs`): `~/.claude.json` (user servers, and per folder: local servers,
+  `disabledMcpServers`, approvals), `.mcp.json`, `.claude/settings.json`,
+  `.claude/settings.local.json`, `~/.claude/settings.json`, managed settings and managed MCP
+  servers when present, `~/.claude/plugins/installed_plugins.json` and each plugin's
+  `.claude-plugin/plugin.json` and `.mcp.json`. `$CLAUDE_CONFIG_DIR` moves the folder and
+  `.claude.json` as it does for Claude Code. A file that cannot be read is named and left out.
+- **The rules** were checked against Claude Code itself (`claude mcp list`, `claude plugin list` on
+  files made for it), not only its documentation: for a plugin the most precedent file that names
+  it decides (the settings reference says a user `false` wins; the CLI does not do that), named
+  nowhere it is off; `disabledMcpServers` in `~/.claude.json` turns off a `.mcp.json` server too;
+  any `disabledMcpjsonServers` wins over every enable. A folder is taken as its real path (links
+  and `..` resolved), its choices are kept under the root of the git repository it is in (else the
+  folder), as Claude Code keys them, and it is trusted when that entry, or the entry of a folder
+  between it and that root, has `hasTrustDialogAccepted`; until then its `.mcp.json` servers show
+  as **Folder not trusted**, whatever its settings files say.
+- **Write** (`write.rs`, `jsonedit.rs`): one key in one file, the text edited in place (order,
+  indentation, line endings kept) and checked against the same change made on the parsed value
+  before it is written; one switch at a time, `~/.claude.json` under Claude Code's own lock
+  (`~/.claude.json.lock`, waited for at most 5 seconds, a little longer each try, before the
+  switches' own turn is taken, so a switch waiting for it keeps no other waiting; one left by a
+  process that ended is taken over once, and one that cannot be removed is named in the error),
+  and each file read again just before it is written, so neither a second switch nor a save by
+  Claude Code is lost; a copy first, owner-only; a symlinked file
+  written where it lives. The team's `.claude/settings.json` only when the user
+  picks the project scope. No MCP tool: switching is the user's.
+- **Check** (`check.rs`): `initialize`, then `tools/list` (paged), within 25 seconds, over stdio
+  (its own process group, ended with what it started; in the project folder only when Claude Code
+  trusts it, else from the home folder or the temporary one, never inside or under the project,
+  whoever defined the server: `run_in`), streamable HTTP, SSE (requests only to the server's own
+  origin, as the MCP SDK does) or WebSocket; over HTTP a redirect is followed only within the
+  origin, one elsewhere is reported (the definition's headers go with every request). `gate` decides: what Claude Code would
+  start or reach itself runs at once; anything else (off, waiting for approval, turned on only by
+  an untrusted folder's own settings) answers with `ask`, the command line or URL exactly as
+  written (`${VAR}` left as written), the variables it would fill from the login shell and the
+  env and header names, and runs only when `confirm` carries that answer's fingerprint; a
+  project's own `.mcp.json` server asks the first time even when on (the yes is kept by
+  fingerprint in `claude-code-checks.json`, owner-only, and a changed definition asks again), and
+  in a folder Claude Code does not trust it is refused outright.
 
 ## Order of work
 

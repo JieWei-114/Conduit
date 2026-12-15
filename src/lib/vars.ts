@@ -252,6 +252,34 @@ export async function resolve(
   return { rendered: r.rendered, secrets };
 }
 
+/**
+ * `text` with each `{{name}}` of a plain variable (the environment's, then the request's own)
+ * filled in, to show what a request will send without sending it: a secret one shows as `•••`,
+ * and a computed one (a recipe runs it at send time) or an unknown one stays as written. Nothing
+ * is run, so it is cheap enough for every keystroke.
+ */
+export function previewVars(text: string, env: Env | undefined, req: RequestVars): string {
+  if (!text.includes('{{')) return text;
+  // the one that provides a name last wins, as baseVars has it; so does its secrecy
+  const values = new Map<string, { value: string; secret: boolean }>();
+  for (const v of [...(env?.vars ?? []), ...req.vars]) if (provides(v)) values.set(v.name.trim(), { value: v.value, secret: v.secret });
+  // a computed value replaces a plain one of its name when sent (see resolve): never previewed as it
+  for (const c of req.computed) values.delete(c.name.trim());
+  return text.replace(/(\\?)\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (whole, escaped: string, name: string) => {
+    const v = values.get(name);
+    if (escaped || !v) return whole;
+    return v.secret ? '•••' : v.value;
+  });
+}
+
+/** `text` as a send put it on the wire when it references no variable: each `\{{` (a literal
+ *  `{{`, see the server's template rules) without its backslash. `null` when it references one, so
+ *  what was sent depended on the values then. */
+export function sentWithoutVars(text: string): string | null {
+  if (/(^|[^\\])\{\{/.test(text)) return null;
+  return text.replace(/\\\{\{/g, '{{');
+}
+
 /** Whether any of `texts` references a variable, so the render round trip can be skipped. */
 export function usesVars(texts: string[], req: RequestVars): boolean {
   return req.computed.length > 0 || texts.some((t) => t.includes('{{'));

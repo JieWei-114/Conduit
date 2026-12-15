@@ -1,8 +1,8 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { redisChange, redisSwitchesDb, targetOf } from '../../lib/queryChanges';
+import { redisChange, targetOf } from '../../lib/queryChanges';
 import { useFlash } from '../../hooks/useFlash';
 import { SaveAs } from '../../components/SaveAs';
-import { useArmedConfirm } from '../../hooks/useArmedConfirm';
+import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import type { RedisKeyView, RedisType } from '../../lib/types';
 import { AiReadToggle, ConnPill, Empty, FeedRow, LongField, PanelHead, SavedStart, Section, tryJson, useStableCallback } from '../../components/ui';
 import { EXAMPLES } from '../../lib/examples';
@@ -13,7 +13,9 @@ import { plural } from '../../lib/text';
 import { PUT_BACK, REPLACED, reportAiResult, useAiHeld, useAiPrepare, type AiTag } from '../../ai/assistant';
 import { AiNote } from '../../ai/AiNote';
 import { rowKeyDown, rowTabIndex } from '../../lib/rowNav';
-import { tokenize } from './redisArgs';
+import { dangerHint, scopeOf, splitArgs, targetDeleted } from './redisArgs';
+import { StreamSource } from '../../lib/streams';
+import { LongValue } from '../../components/LongValue';
 
 const LS_CONNS = 'conduit.redis.conns.v3';
 const LS_LAST = 'conduit.redis.last.v2';
@@ -169,7 +171,8 @@ function buildUrl(c: ConnParts): string {
 }
 
 function shownUrl(url: string): string {
-  return url.replace(/^(rediss?:\/\/[^:@/]*):[^@]*@/, '$1:***@');
+  // masked as the DB panel masks a connection URL
+  return url.replace(/^(rediss?:\/\/[^:@/]*):[^@]*@/, '$1:••••@');
 }
 
 function loadConns(): Conn[] {
@@ -228,7 +231,8 @@ const TYPE_COLORS: Record<string, string> = {
   zset: 'var(--purple)',
   list: 'var(--orange)',
   set: 'var(--cyan)',
-  stream: 'var(--pink)',
+  // not pink: next to the error red it read as a failure
+  stream: 'color-mix(in srgb, var(--cyan) 45%, var(--purple))',
 };
 
 // command templates for the "insert" chips — <…> are placeholders to fill,
@@ -321,7 +325,14 @@ export default function RedisPanel() {
     }
   }, [url]);
   const [conns, setConns] = useState(loadConns);
-  const [pickedConn, setPickedConn] = useState('');
+  // the saved connection in use, as the DB panel has it: the one picked (kept across a reload)
+  // while the fields still make its URL, else one saved with this URL; editing the fields away
+  // from every saved one leaves none picked, so AI can read never shows for a connection it is not
+  const [pickedName, setPickedConn] = useState<string>(typeof last.picked === 'string' ? last.picked : '');
+  const pickedConn =
+    (pickedName && conns.some((c) => c.name === pickedName && buildUrl(c) === url) && pickedName) ||
+    conns.find((c) => buildUrl(c) === url)?.name ||
+    '';
   const [view, setView] = useState<RedisKeyView | null>(null);
   // reading the open key (open, Refresh, Load more): busy, time taken, the record, or why it failed
   const [viewRead, setViewRead] = useState<Outcome | null>(null);
@@ -365,7 +376,12 @@ export default function RedisPanel() {
   const [path, setPath] = useState(''); // the single key/prefix box
   const [children, setChildren] = useState<Child[]>([]);
   const [levelFilter, setLevelFilter] = useState('');
-  const [commandsKey, setCommandsKey] = useState(''); // target key for Commands tab
+  // target key for the Commands tab; `n` counts picks, so opening the same key again (after
+  // Target key let go of it) fills it in again
+  const [commandsKey, setCommandsKey] = useState<{ key: string; n: number }>({ key: '', n: 0 });
+  const pickTarget = (key: string) => setCommandsKey((c) => ({ key, n: c.n + 1 }));
+  // the key Delete key just removed, numbered so deleting the same name twice is seen twice
+  const [goneKey, setGoneKey] = useState<{ key: string; n: number } | null>(null);
 
   // pub/sub
   const [channel, setChannel] = useState('');
@@ -374,14 +390,14 @@ export default function RedisPanel() {
   const [feed, setFeed] = useState<{ id: number; channel: string; message: string; at: string; note?: string }[]>([]);
   const [feedFilter, setFeedFilter] = useState('');
   const feedIdRef = useRef(0);
-  const esRef = useRef<EventSource | null>(null);
+  const esRef = useRef<StreamSource | null>(null);
   const [subState, setSubState] = useState<'idle' | 'connecting' | 'live' | 'error'>('idle');
   const [pubStatus, setPubStatus] = useState<Outcome | null>(null);
   const [subStatus, setSubStatus] = useState<Outcome | null>(null);
 
   useEffect(() => {
-    localStorage.setItem(LS_LAST, JSON.stringify({ host, port, username, password, db, tls, insecure }));
-  }, [host, port, username, password, db, tls, insecure]);
+    localStorage.setItem(LS_LAST, JSON.stringify({ host, port, username, password, db, tls, insecure, picked: pickedName }));
+  }, [host, port, username, password, db, tls, insecure, pickedName]);
 
   const keysBusy = !!keysStatus?.busy;
 
@@ -404,20 +420,21 @@ export default function RedisPanel() {
   };
   const drill = (full: string) => {
     if (keysBusy) return;
-    setCommandsKey(full);
+    pickTarget(full);
     loadChildren(full + ':');
   };
   const crumbTo = (prefix: string) => !keysBusy && loadChildren(prefix);
 
   // `url` here is the connection the read was sent to (this function belongs to the render that
   // sent it), so a reply from a connection the user has since left is not shown.
-  const showView = (r: any, quiet = false) => {
+  const showView = (r: any, quiet = false, opened = false) => {
     if (url !== urlNow.current) return;
     if (r.view.key !== view?.key) setEdit(null);
     setView(r.view);
     viewedOn.current = url;
     if (!quiet) setRead(succeeded(r, 'Read'));
-    setCommandsKey(r.view.key);
+    // a key opened is the Commands tab's target; reading it again leaves a target the user typed
+    if (opened) pickTarget(r.view.key);
   };
 
   // one box: Enter → open if it's an exact key, else browse it as a prefix. Only a key that
@@ -431,7 +448,7 @@ export default function RedisPanel() {
     if (url !== urlNow.current) return;
     if (r.ok) {
       setKeysStatus(null);
-      showView(r);
+      showView(r, false, true);
       setChildren((cs) =>
         cs.some((c) => c.full === v)
           ? cs
@@ -516,7 +533,7 @@ export default function RedisPanel() {
     if (url !== urlNow.current) return;
     if (!r.ok) return setKeysStatus(failed(r));
     setKeysStatus(null);
-    showView(r);
+    showView(r, false, true);
   };
 
   // read the open key again, after a change or on Refresh: the outcome shows next to the value
@@ -570,6 +587,7 @@ export default function RedisPanel() {
         cs.flatMap((ch) => (!isRow(ch, view) ? [ch] : ch.hasChildren ? [{ ...ch, isKey: false, type: undefined, error: undefined }] : [])),
       );
       setKeysStatus(succeeded(r, r.removed === 0 ? `${key} was already gone` : `Deleted ${key}`));
+      setGoneKey((g) => ({ key, n: (g?.n ?? 0) + 1 }));
     }
   };
 
@@ -601,7 +619,7 @@ export default function RedisPanel() {
       setEdit(failed(r));
       return false;
     }
-    setEdit(succeeded(r, r.ttlKept ? 'Saved; the key keeps its TTL' : 'Saved'));
+    setEdit(succeeded(r, r.id ? `Added entry ${r.id}` : r.ttlKept ? 'Saved; the key keeps its TTL' : 'Saved'));
     rereadKey(true);
     return true;
   };
@@ -637,7 +655,7 @@ export default function RedisPanel() {
       setSubState('error');
       return;
     }
-    const es = new EventSource(`/api/redis/subscribe?token=${encodeURIComponent(started.token)}`);
+    const es = new StreamSource(`/api/redis/subscribe?token=${encodeURIComponent(started.token)}`);
     es.addEventListener('ready', () => setSubState('live'));
     es.addEventListener('message', (e) => {
       let d: any;
@@ -646,7 +664,7 @@ export default function RedisPanel() {
       setFeed((f) => [row, ...f].slice(0, 200));
     });
     // The server's error event carries { error, detail, log }; a native failure carries no
-    // data, and EventSource would retry forever: stop and flag either way, so a broken
+    // data, and the stream would retry forever: stop and flag either way, so a broken
     // subscription is not shown as still listening.
     es.addEventListener('error', (e) => {
       const data = (e as MessageEvent).data;
@@ -750,7 +768,7 @@ export default function RedisPanel() {
             onBlur={connDelete.disarm}
             title={pickedConn ? `Delete the saved connection ${pickedConn} (and whether the assistant may read through it)` : 'Open a saved connection to delete it'}
           >
-            {connDelete.showsArmed(pickedConn) ? 'Click again to delete' : 'Delete'}
+            {connDelete.showsArmed(pickedConn) ? confirmLabel('delete') : 'Delete'}
           </button>
         </div>
         {pickedConn && conns.some((c) => c.name === pickedConn) && (
@@ -1068,7 +1086,7 @@ export default function RedisPanel() {
                 onMouseLeave={exampleArm.disarm}
                 onBlur={exampleArm.disarm}
               >
-                {exampleArm.showsArmed('example') ? 'Click again to replace your connection' : 'Try 127.0.0.1:6379'}
+                {exampleArm.showsArmed('example') ? confirmLabel('replace your connection') : 'Try 127.0.0.1:6379'}
               </button>
             </Empty>
           )}
@@ -1079,6 +1097,7 @@ export default function RedisPanel() {
             url={url}
             secrets={secrets}
             targetKey={commandsKey}
+            goneKey={goneKey}
             hintType={view?.type}
             prepared={prepared}
             aiReads={aiReads}
@@ -1162,7 +1181,7 @@ export default function RedisPanel() {
             {feed.length > 0 ? (
               <>
                 <div className="feed-head">
-                  <span className="count">{fq ? `${shownFeed.length} / ${feed.length}` : feed.length} messages</span>
+                  <span className="count">{fq ? `${shownFeed.length} / ${plural(feed.length, 'message')}` : plural(feed.length, 'message')}</span>
                   <input
                     className="grow"
                     placeholder="Filter messages"
@@ -1191,7 +1210,7 @@ export default function RedisPanel() {
                 </div>
                 <div className="feed">
                   {shownFeed.map((f) => (
-                    <FeedRow key={f.id} channel={f.channel} at={f.at} text={f.message} meta={f.note} pretty={!f.note} copy />
+                    <FeedRow key={f.id} channel={f.channel} at={f.at} text={f.message} meta={f.note} pretty={!f.note} copy clip />
                   ))}
                 </div>
               </>
@@ -1406,6 +1425,7 @@ function CommandsTab({
   url,
   secrets,
   targetKey,
+  goneKey,
   hintType,
   prepared,
   aiReads,
@@ -1415,7 +1435,10 @@ function CommandsTab({
 }: {
   url: string;
   secrets: string[];
-  targetKey: string;
+  /** the key opened or drilled into; `n` changes with each pick, the same key again included */
+  targetKey: { key: string; n: number };
+  /** a key just deleted: Target key lets go of it */
+  goneKey: { key: string; n: number } | null;
   hintType?: string;
   /** commands the AI assistant prepared, for the user to run */
   prepared?: { tag: AiTag & { conn: string }; commands: string; n: number } | null;
@@ -1426,7 +1449,7 @@ function CommandsTab({
   /** the assistant's commands ran or were replaced: what they switched stays */
   onAiSettled: () => void;
 }) {
-  const [key, setKey] = useState(targetKey);
+  const [key, setKey] = useState(targetKey.key);
   const [script, setScript] = useState('');
   const [aiTag, setAiTag] = useState<(AiTag & { conn: string }) | null>(null);
   // the user's commands from before the assistant's, for them to put back
@@ -1446,8 +1469,13 @@ function CommandsTab({
   const runConfirm = useArmedConfirm();
   // follow the drilled/opened key without wiping an in-progress script
   useEffect(() => {
-    if (targetKey) setKey(targetKey);
-  }, [targetKey]);
+    if (targetKey.key) setKey(targetKey.key);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetKey.n]);
+  // a deleted key is no target any more: templates would fill in a name that is gone
+  useEffect(() => {
+    if (goneKey) setKey((k) => (k === goneKey.key ? '' : k));
+  }, [goneKey?.n]);
   const [results, setResults] = useState<
     { argv: string[]; ok: boolean; reply?: unknown; error?: string; ms?: number; cut?: number }[] | null
   >(null);
@@ -1482,18 +1510,19 @@ function CommandsTab({
     setScript((s) => (s ? `${s.replace(/\n$/, '')}\n${line}` : line));
   };
 
-  const argvsOf = (text: string) =>
-    text
-      .split('\n')
-      .map((l) => l.trim())
-      .filter((l) => l && !l.startsWith('#'))
-      .map(tokenize)
-      .filter((a) => a.length);
+  // every command line's arguments, and the lines redis-cli would refuse (a quote left open):
+  // none of the batch runs while one is there, so nothing goes out cut short
+  const parsed = script.split('\n').flatMap((raw, i) => {
+    const l = raw.trim();
+    return l && !l.startsWith('#') ? [{ line: i + 1, ...splitArgs(l) }] : [];
+  });
+  const badLine = parsed.find((p): p is { line: number; error: string } => 'error' in p);
+  const argvs = parsed.flatMap((p) => ('args' in p && p.args.length ? [p.args] : []));
   // Commands that empty, delete or reconfigure run on a second click naming the server.
-  const danger = redisChange(argvsOf(script));
+  const danger = redisChange(argvs);
   // The confirmation is for this script on this server: editing either asks again.
   const runKey = `${url}\n${script}`;
-  const where = `${targetOf(url)}${redisSwitchesDb(argvsOf(script)) ? ' (this script switches database)' : ''}`;
+  const where = scopeOf(targetOf(url), argvs);
   const cancel = async () => {
     if (!batchId.current) return;
     setCancelling(true);
@@ -1501,8 +1530,7 @@ function CommandsTab({
     await fetch('/api/redis/cmd-cancel', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: batchId.current }) }).catch(() => {});
   };
   const runAll = async () => {
-    const argvs = argvsOf(script);
-    if (!argvs.length || busy) return;
+    if (!argvs.length || busy || badLine) return;
     if (danger && !runConfirm.isArmed(runKey)) return runConfirm.arm(runKey);
     runConfirm.disarm();
     setBatch(running('Running…'));
@@ -1531,6 +1559,8 @@ function CommandsTab({
     if (r.ok) {
       const res = r.results as NonNullable<typeof results>;
       const bad = res.filter((x) => !x.ok).length;
+      // the target key these commands deleted is let go of, as Delete key does
+      if (targetDeleted(res, key)) setKey('');
       setResults(res);
       setBatch({
         ...succeeded(
@@ -1646,6 +1676,11 @@ function CommandsTab({
           if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) runAll();
         }}
       />
+      {badLine && (
+        <div className="error" role="alert">
+          Invalid argument(s) on line {badLine.line}: {badLine.error}. Nothing is run until it is fixed, as redis-cli refuses it.
+        </div>
+      )}
       <div className="hint">
         Quotes group words, and <code>\"</code> or <code>\'</code> puts a quote inside them, as in redis-cli. <code>#</code> starts a
         comment. Each command waits up to 30 s for its reply; SUBSCRIBE and MONITOR belong in Pub / Sub.
@@ -1658,19 +1693,21 @@ function CommandsTab({
         ) : (
           <button
             className={`btn-primary ${runConfirm.showsArmed(runKey) ? 'btn-danger btn-on btn-wrap' : ''}`}
-            disabled={!script.trim()}
+            disabled={!script.trim() || !!badLine}
             onClick={runAll}
             onBlur={runConfirm.disarm}
             onMouseLeave={runConfirm.disarm}
-            title="Run every command line in order"
+            title={badLine ? `Line ${badLine.line} cannot be read: fix it first` : 'Run every command line in order'}
           >
-            {runConfirm.showsArmed(runKey) ? `Run ${danger} on ${where}?` : 'Run'}
+            {runConfirm.showsArmed(runKey) ? confirmLabel(`run ${danger}`, where) : 'Run'}
           </button>
         )}
         {busy ? (
           <span className="hint m-0">Running…</span>
-        ) : script.trim() && danger ? (
-          <span className="hint m-0 text-warn">{danger} can delete, take out, block or reconfigure: Run asks once more.</span>
+        ) : badLine ? null : script.trim() && danger ? (
+          <span className="hint m-0 text-warn">
+            {dangerHint(danger)}: Run asks once more.
+          </span>
         ) : script.trim() ? (
           <span className="hint m-0">
             <kbd>{MOD_KEY}</kbd> runs
@@ -1808,9 +1845,12 @@ function CommandsTab({
   );
 }
 
+/** How much of a field, member or element a row shows before it opens the full value: more than
+ *  a DB cell, since a row here is one value rather than one column of many. */
+const REDIS_CELL_CHARS = 300;
+
 function Cell({ value, fmtJsonOn }: { value: string; fmtJsonOn: boolean }) {
-  const pretty = fmtJsonOn ? tryJson(value) : null;
-  return pretty ? <pre className="cell-json">{pretty}</pre> : <>{value}</>;
+  return <LongValue cell text={value} pretty={fmtJsonOn} limit={REDIS_CELL_CHARS} />;
 }
 
 const ValueRows = memo(function ValueRows({
@@ -1831,12 +1871,12 @@ onDelMember: (m: string) => void;
         type="button"
         className={`del-x ${arm.showsArmed(key) ? 'del-x-armed' : ''}`}
         aria-label={label}
-        title={arm.showsArmed(key) ? 'Click again to remove' : label}
+        title={arm.showsArmed(key) ? confirmLabel('remove') : label}
         onClick={() => (arm.isArmed(key) ? (arm.disarm(), onDelMember(member)) : arm.arm(key))}
         onMouseLeave={arm.disarm}
         onBlur={arm.disarm}
       >
-        {arm.showsArmed(key) ? 'Remove?' : '✕'}
+        {arm.showsArmed(key) ? confirmLabel('remove') : '✕'}
       </button>
     );
   // a module's type (RedisJSON, TimeSeries…) has no value read here: say which command reads it
@@ -1855,9 +1895,7 @@ onDelMember: (m: string) => void;
     );
   }
   if (view.type === 'string') {
-    const s = String(view.value ?? '');
-    const pretty = fmtJsonOn ? tryJson(s) : null;
-    return <pre>{pretty ?? s}</pre>;
+    return <LongValue text={String(view.value ?? '')} pretty={fmtJsonOn} title={view.key} />;
   }
   if (view.type === 'hash' || view.type === 'zset') {
     // rows are [field, value] for a hash and [member, score] for a zset: the first is the name
@@ -2053,7 +2091,7 @@ function KeyDetail({
           onBlur={delArmed.disarm}
           title={`Delete the whole key ${view.key}`}
         >
-          {delArmed.showsArmed('key') ? 'Click again to delete' : 'Delete key'}
+          {delArmed.showsArmed('key') ? confirmLabel('delete') : 'Delete key'}
         </button>
       </div>
       {view.type === 'string' && !view.binary ? (
@@ -2096,11 +2134,10 @@ function StringEditor({
   onSave: (value: string) => Promise<boolean>;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
-  const pretty = fmtJsonOn ? tryJson(value) : null;
   if (draft === null)
     return (
       <>
-        <pre>{pretty ?? value}</pre>
+        <LongValue text={value} pretty={fmtJsonOn} />
         <div className="inline addrow">
           <button className="btn-secondary" disabled={busy} onClick={() => setDraft(value)} title="Change this value in place">
             Edit value
@@ -2136,6 +2173,64 @@ function StringEditor({
         )}
         <span className="hint m-0">{hasTtl ? 'The key keeps its TTL.' : 'The key has no expiry; Set TTL gives it one.'}</span>
       </div>
+    </div>
+  );
+}
+
+/** A new stream entry (XADD): its id, `*` for the server to pick one, and its field/value pairs. */
+function StreamAdd({ busy, onAdd }: { busy: boolean; onAdd: (p: Record<string, unknown>) => Promise<boolean> }) {
+  const [id, setId] = useState('');
+  const [pairs, setPairs] = useState<[string, string][]>([['', '']]);
+  const filled = pairs.filter(([f, v]) => f.trim() || v);
+  const unnamed = filled.some(([f]) => !f.trim());
+  // an explicit id is two numbers, ms-seq, or ms-* for the server to pick the sequence
+  const idBad = id.trim() !== '' && id.trim() !== '*' && !/^\d+(-(\d+|\*))?$/.test(id.trim());
+  const set = (i: number, j: 0 | 1, v: string) => setPairs((ps) => ps.map((p, k) => (k === i ? ((j ? [p[0], v] : [v, p[1]]) as [string, string]) : p)));
+  const add = () =>
+    onAdd({ id: id.trim() || '*', fields: filled }).then((ok) => {
+      if (ok) {
+        setId('');
+        setPairs([['', '']]);
+      }
+    });
+  return (
+    <div className="addrow">
+      <label htmlFor="redis-xadd-id" className="field-first">New entry</label>
+      <input
+        id="redis-xadd-id"
+        className="w-md mono"
+        placeholder="* (auto)"
+        aria-invalid={idBad || undefined}
+        title="The entry id: * lets the server pick one; or milliseconds-sequence, e.g. 1700000000000-0"
+        value={id}
+        onChange={(e) => setId(e.target.value)}
+      />
+      {pairs.map(([f, v], i) => (
+        <div key={i} className="row mt-2">
+          <input className="w-md" placeholder="Field" aria-label={`Field ${i + 1}`} value={f} onChange={(e) => set(i, 0, e.target.value)} />
+          <LongField className="grow" placeholder="Value" aria-label={`Value ${i + 1}`} value={v} onChange={(x) => set(i, 1, x)} />
+          {pairs.length > 1 && (
+            <button type="button" className="btn-ghost btn-sm" title="Remove this field" aria-label={`Remove field ${i + 1}`} onClick={() => setPairs((ps) => ps.filter((_, k) => k !== i))}>
+              ✕
+            </button>
+          )}
+        </div>
+      ))}
+      <div className="inline mt-2">
+        <button type="button" className="btn-ghost btn-sm" onClick={() => setPairs((ps) => [...ps, ['', '']])}>
+          + Field
+        </button>
+        <button
+          className="btn-secondary"
+          disabled={busy || !filled.length || unnamed || idBad}
+          onClick={add}
+          title={!filled.length ? 'Fill in at least one field' : unnamed ? 'Every value needs a field name' : 'Append this entry to the stream (XADD)'}
+        >
+          XADD
+        </button>
+      </div>
+      {idBad && <div className="error">The id must be *, or milliseconds-sequence like 1700000000000-0.</div>}
+      {unnamed && !idBad && <div className="error">Every value needs a field name.</div>}
     </div>
   );
 }
@@ -2192,5 +2287,6 @@ function AddRow({ type, busy, onAdd }: { type: RedisType; busy: boolean; onAdd: 
         {btn('LPUSH', 'Prepend to the head of the list', { value: a, left: true })}
       </div>
     );
+  if (type === 'stream') return <StreamAdd busy={busy} onAdd={onAdd} />;
   return null;
 }

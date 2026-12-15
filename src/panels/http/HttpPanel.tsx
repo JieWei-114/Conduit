@@ -1,8 +1,9 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { useFlash } from '../../hooks/useFlash';
 import { SaveAs } from '../../components/SaveAs';
+import { ConfirmButton } from '../../components/ConfirmButton';
 import AuthBox, { AUTH_DEFAULTS, authHeader, type AuthState } from '../../components/AuthBox';
-import JsonTree from '../../components/JsonTree';
+import { BodyView, BodyViewSeg, bodyViews, parseBody, type BodyViewKind } from '../../components/BodyView';
 import { AttemptLogBar, CopyButton, OutcomeView, shareableLog } from '../../components/AttemptLog';
 import type { AttemptError, AttemptLog } from '../../lib/types';
 import { rowKeyDown, rowTabIndex } from '../../lib/rowNav';
@@ -19,23 +20,37 @@ import {
   extractInto,
   maskSecrets,
   NO_REQUEST_VARS,
+  previewVars,
   resolve,
+  sentWithoutVars,
   usesVars,
   useEnvs,
   type RequestVars,
 } from '../../lib/vars';
 import { appendQuery } from '../../lib/url';
 import { parseCurl, splitUrl, type CurlRequest } from './curl';
-import { fmtBytes, isSensitiveHeader, MASK, maskDeep, maskHeaderValue, maskJsonBody, maskUrl, shellQuote } from '../../lib/share';
+import { fmtBytes, isSensitiveHeader, MASK, maskDeep, maskHeaderValue, maskJsonBody, maskUrl, shellQuote, storedBytes } from '../../lib/share';
 import { OPEN_HTTP, OPEN_REQUEST, type OpenHttp } from '../../lib/nav';
-import { formatJson, parseJson, stringifyJson } from '../../lib/json';
 
 const LS_FORM = 'conduit.http.form.v2';
 const LS_TABS = 'conduit.http.tabs.v1';
 const LS_SAVED = 'conduit.http.saved.v1';
 const LS_HISTORY = 'conduit.http.history.v1';
 const HISTORY_MAX = 30;
+/** What History keeps of a response body, and of a request body too long to send again from it. */
 const SNAP_MAX = 20_000;
+/** What the draft keeps of a request body across a reload, and History of one it can send again;
+ *  a longer one is cut (see `bodyCut`). */
+const DRAFT_BODY_MAX = 1024 * 1024;
+/** What the request bodies of all History entries may take in the data file together (counted as
+ *  it writes them, see `storedBytes`): past it, older entries' bodies are cut to SNAP_MAX. The tabs'
+ *  draft bodies have as much again (DRAFT_BODIES_MAX), and History's response texts are at most
+ *  30 × SNAP_MAX characters, so the HTTP panel stays well inside the 16 MB the store takes in one
+ *  save, with room for every other panel. */
+const HISTORY_BODIES_MAX = 4 * 1024 * 1024;
+/** What the request bodies of all open tabs' drafts may take in the data file together: past it,
+ *  the bodies of tabs other than the active one, last first, are cut (see `bodyCut`). */
+const DRAFT_BODIES_MAX = 4 * 1024 * 1024;
 
 const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
 /** A method name as HTTP allows it (a token): PURGE, PROPFIND, QUERY and the like are sent too. */
@@ -73,6 +88,10 @@ interface HttpForm {
   insecure: boolean;
   /** `{{name}}` variables, computed values and response extraction for this request. */
   vars: RequestVars;
+  /** The body was cut where it was kept (History, or a draft over 1 MB): its whole length in
+   *  characters. It is not sent, nor saved, until the whole body is put back (pasted over all of
+   *  it, or cleared and written again): an edit inside it keeps it cut. */
+  bodyCut?: number;
 }
 
 interface HttpResult {
@@ -90,6 +109,14 @@ interface HttpResult {
   bodyBase64?: string;
   /** false when the body was cut and the server did not say how long it is */
   sizeKnown?: boolean;
+  /** bytes of the body read and shown (after decoding) */
+  shownBytes?: number;
+  /** the Content-Encoding undone to show the body, its decoded size, and whether that is all */
+  decoded?: { encoding: string; bytes: number; complete: boolean };
+  /** why a compressed body is shown as received, or only in part */
+  decodeError?: string;
+  /** why the body broke off after the part shown (the connection failed while it was counted) */
+  bodyError?: string;
   /** where the request ended up, when redirects were followed */
   finalUrl?: string;
   redirects?: { status: number; url: string }[];
@@ -106,8 +133,28 @@ interface HttpHist {
   ok: boolean;
   status?: number;
   durationMs?: number;
-  /** the body, or the error; a failure also keeps why and its record, masked */
-  snapshot?: { text: string; truncated: boolean; detail?: AttemptError; log?: AttemptLog };
+  /**
+   * the body (its first SNAP_MAX characters), or the error, and what the response said about
+   * itself, so a restored entry reads as it did: why a failure failed, the status text, sizes,
+   * the response headers and the record. All masked; the record's bodies are left out, being the
+   * snapshot's text and the form's body already.
+   */
+  snapshot?: {
+    text: string;
+    truncated: boolean;
+    detail?: AttemptError;
+    log?: AttemptLog;
+    statusText?: string;
+    headers?: Record<string, string>;
+    size?: number;
+    sizeKnown?: boolean;
+    cut?: boolean;
+    binary?: boolean;
+    contentType?: string;
+    decoded?: HttpResult['decoded'];
+    decodeError?: string;
+    bodyError?: string;
+  };
 }
 
 const DEFAULTS: HttpForm = {
@@ -126,16 +173,7 @@ const DEFAULTS: HttpForm = {
   vars: NO_REQUEST_VARS,
 };
 
-function tryParse(s: unknown): unknown | undefined {
-  if (typeof s !== 'string') return undefined;
-  const t = s.trim();
-  if (!(t.startsWith('{') || t.startsWith('['))) return undefined;
-  try {
-    return parseJson(t);
-  } catch {
-    return undefined;
-  }
-}
+const tryParse = parseBody;
 
 function loadJson<T>(key: string, fallback: T): T {
   try {
@@ -163,9 +201,67 @@ function withoutFileContent(files: FileItem[]): FileItem[] {
   return files.map((f) => ({ field: f.field, name: f.name, contentB64: '', missing: true }));
 }
 
-/** `form` as kept without the user saving it: no auth, no secret variable values, no file content. */
-function unsaved(form: HttpForm): HttpForm {
-  return { ...form, auth: AUTH_DEFAULTS, files: withoutFileContent(form.files), vars: { ...form.vars, vars: withoutSecretValues(form.vars.vars) } };
+/** `form` as kept without the user saving it: no auth, no secret variable values, no file content,
+ *  and a body cut to `max` characters (marked, so it is not sent cut). */
+function unsaved(form: HttpForm, max = DRAFT_BODY_MAX): HttpForm {
+  return {
+    ...form,
+    ...cutBody(form, max),
+    auth: AUTH_DEFAULTS,
+    files: withoutFileContent(form.files),
+    vars: { ...form.vars, vars: withoutSecretValues(form.vars.vars) },
+  };
+}
+
+/** The body fields of `f` with its body cut to `max` characters, `bodyCut` holding the whole length. */
+function cutBody(f: HttpForm, max: number): Pick<HttpForm, 'body' | 'bodyCut'> {
+  if (f.body.length <= max) return { body: f.body, bodyCut: f.bodyCut };
+  return { body: f.body.slice(0, max), bodyCut: f.bodyCut ?? f.body.length };
+}
+
+/** `sent` as History keeps it: like the draft, its body whole up to DRAFT_BODY_MAX so it can be
+ *  sent again; a longer one, which could not be, only its first SNAP_MAX characters. */
+function historyForm(sent: HttpForm): HttpForm {
+  return unsaved(sent, sent.body.length > DRAFT_BODY_MAX ? SNAP_MAX : DRAFT_BODY_MAX);
+}
+
+/** `forms` (the first matters most) with their bodies within `budget` bytes of the data file
+ *  together: the first keep theirs, a later one that does not fit is cut to SNAP_MAX characters
+ *  (and says so, see `bodyCut`). */
+function fitBodies(forms: HttpForm[], budget: number): HttpForm[] {
+  let room = budget;
+  return forms.map((f) => {
+    const size = storedBytes(f.body);
+    if (f.body.length <= SNAP_MAX || size <= room) {
+      room = Math.max(0, room - size);
+      return f;
+    }
+    const cut = { ...f, ...cutBody(f, SNAP_MAX) };
+    room = Math.max(0, room - storedBytes(cut.body));
+    return cut;
+  });
+}
+
+/** `list` (newest first) with its request bodies within HISTORY_BODIES_MAX together. */
+function fitHistory(list: HttpHist[]): HttpHist[] {
+  const forms = fitBodies(list.map((h) => h.form), HISTORY_BODIES_MAX);
+  return list.map((h, i) => (forms[i] === h.form ? h : { ...h, form: forms[i] }));
+}
+
+/** The request body a restored History entry's record shows: the text sent when the form holds it
+ *  whole, else what was kept and why, never a cut, unfilled or left-over text passed off as sent. */
+function keptRequestBody(f: HttpForm): string | null {
+  if (!sendsBody(f)) return null;
+  if (f.bodyKind === 'form' || f.bodyKind === 'multipart') return '(not kept in History: its fields are in the request form)';
+  if (f.bodyCut) return `(not kept in History: ${chars(f.bodyCut)}, of which the request form holds the first ${chars(f.body.length)})`;
+  const sent = sentWithoutVars(f.body);
+  if (sent === null) return `(as written, before variables were filled in)\n${f.body}`;
+  return sent || null;
+}
+
+/** A count of characters as the window says it: "20,000 characters". */
+function chars(n: number): string {
+  return `${n.toLocaleString('en-US')} character${n === 1 ? '' : 's'}`;
 }
 
 /** Why `f` cannot be sent as it stands, or null. */
@@ -175,6 +271,8 @@ function notReady(f: HttpForm): string | null {
   if (schemeMissing(url)) return 'Start the URL with http:// or https://.';
   if (!METHOD_RE.test(f.method)) return 'The method is one word of letters, such as GET or PURGE.';
   if (!timeoutOk(f.timeoutMs)) return 'Timeout is a whole number of milliseconds, 1 or more.';
+  if (f.bodyCut && sendsBody(f) && (f.bodyKind === 'json' || f.bodyKind === 'raw'))
+    return `Only the first ${chars(f.body.length)} of this body (${f.bodyCut.toLocaleString('en-US')}) were kept: put the whole body back to send it.`;
   if (sendsBody(f) && f.bodyKind === 'multipart') {
     const missing = f.files.filter((x) => x.missing).map((x) => x.name);
     if (missing.length) return `Pick ${missing.join(', ')} again: file content is not kept.`;
@@ -269,11 +367,13 @@ function headersOf(f: HttpForm): Record<string, string> {
   return out;
 }
 
-/** The headers `f` sends: its own, plus a JSON content type for a JSON body that names none. */
+/** The headers `f` sends: its own, plus a content type for a JSON or text body that names none
+ *  (a server reading a body by its type would otherwise not read it at all). */
 function sentHeadersOf(f: HttpForm): Record<string, string> {
   const headers = headersOf(f);
-  if (sendsBody(f) && f.bodyKind === 'json' && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-type'))
-    headers['content-type'] = 'application/json';
+  const named = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
+  if (sendsBody(f) && !named && f.bodyKind === 'json') headers['content-type'] = 'application/json';
+  if (sendsBody(f) && !named && f.bodyKind === 'raw') headers['content-type'] = 'text/plain; charset=utf-8';
   return headers;
 }
 
@@ -317,8 +417,25 @@ interface HttpTab {
   form: HttpForm;
   /** set when the AI assistant prepared this request; its result is reported back */
   ai?: AiTag;
+  /** opened from a webhook call: this scheme and host are where it arrived, to be changed */
+  placeholder?: string;
 }
-function loadTabs(): { tabs: HttpTab[]; activeId: number } {
+/** Each form's JSON, worked out once per form: a form is replaced, never changed, on every edit,
+ *  so telling which tabs have changes on each render costs no more than the tab that changed. */
+const formTexts = new WeakMap<HttpForm, string>();
+function formText(f: HttpForm): string {
+  let text = formTexts.get(f);
+  if (text === undefined) {
+    text = JSON.stringify(f);
+    formTexts.set(f, text);
+  }
+  return text;
+}
+
+/** The tabs as the draft kept them; `clean`: those that held nothing unsent when it was written
+ *  (sent, saved or opened as they are), so closing one after a reload does not ask; `links`: the
+ *  saved request each tab was opened from or saved as, by tab. */
+function loadTabs(): { tabs: HttpTab[]; activeId: number; clean: number[]; links: Record<number, string> } {
   try {
     const raw = JSON.parse(localStorage.getItem(LS_TABS) ?? 'null');
     if (raw && Array.isArray(raw.tabs) && raw.tabs.length) {
@@ -326,16 +443,21 @@ function loadTabs(): { tabs: HttpTab[]; activeId: number } {
         id: t.id ?? i + 1,
         form: hydrate(t.form ?? {}),
         ai: t.ai,
+        ...(typeof t.placeholder === 'string' && t.placeholder ? { placeholder: t.placeholder } : {}),
       }));
       const activeId = tabs.some((t) => t.id === raw.activeId) ? raw.activeId : tabs[0].id;
-      return { tabs, activeId };
+      const clean = raw.tabs.filter((t: any) => t.clean === true).map((t: any, i: number) => t.id ?? i + 1);
+      const links: Record<number, string> = Object.fromEntries(
+        raw.tabs.flatMap((t: any, i: number) => (typeof t.saved === 'string' && t.saved ? [[t.id ?? i + 1, t.saved]] : [])),
+      );
+      return { tabs, activeId, clean, links };
     }
   } catch {
     /* fall through to migration */
   }
   // migrate a pre-tabs single form (LS_FORM), else start with one empty tab
   const old = loadJson<Partial<HttpForm>>(LS_FORM, {});
-  return { tabs: [{ id: 1, form: hydrate(old) }], activeId: 1 };
+  return { tabs: [{ id: 1, form: hydrate(old) }], activeId: 1, clean: [], links: {} };
 }
 
 /** The form a parsed cURL command fills. */
@@ -415,6 +537,21 @@ function KvTable({
   );
 }
 
+/** The response's size as the status line says it: on the wire, "over" when the server never said
+ *  and it was too long to count; a compressed one also decoded ("41.2 KB gzip, 1.2 MB decoded"). */
+function sizeText(r: HttpResult): string {
+  const wire = `${r.sizeKnown === false ? 'over ' : ''}${fmtBytes(r.size ?? 0)}`;
+  if (!r.decoded) return wire;
+  return `${wire} ${r.decoded.encoding}, ${r.decoded.complete ? '' : 'at least '}${fmtBytes(r.decoded.bytes)} decoded`;
+}
+
+/** The label a request tab carries: its method, host and path (no query), so two tabs to one host
+ *  are told apart. */
+function tabText(f: HttpForm): string {
+  const rest = f.url.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[?#]/)[0];
+  return `${f.method} ${rest.replace(/\/$/, '') || 'new'}`;
+}
+
 const ResponseBody = memo(function ResponseBody({
   result,
   parsed,
@@ -424,16 +561,23 @@ const ResponseBody = memo(function ResponseBody({
   parsed: unknown;
   view: string;
 }) {
+  if (result.binary && !result.bodyBase64)
+    return (
+      <div className="hint">
+        Binary response ({result.contentType || 'unknown type'}, {sizeText(result)}). History keeps no binary bytes: Send again to
+        download it.
+      </div>
+    );
   if (result.binary)
     return (
       <div>
         <div className="hint mb-2">
-          Binary response ({result.contentType || 'unknown type'}, {result.sizeKnown === false ? 'over ' : ''}{fmtBytes(result.size ?? 0)}), not shown as text.
-          {result.truncated && ' Only its first 2 MB were read, so Download saves those only.'}
+          Binary response ({result.contentType || 'unknown type'}, {sizeText(result)}), not shown as text.
+          {result.truncated && ` Only its first ${fmtBytes(result.shownBytes ?? 0)} were read, so Download saves those only.`}
         </div>
         <button
           className="btn-secondary"
-          title={result.truncated ? 'Save the first 2 MB of the response to a file' : 'Save the binary response to a file'}
+          title={result.truncated ? `Save the first ${fmtBytes(result.shownBytes ?? 0)} of the response to a file` : 'Save the binary response to a file'}
           onClick={() => {
             const bin = atob(result.bodyBase64 ?? '');
             const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
@@ -446,17 +590,15 @@ const ResponseBody = memo(function ResponseBody({
             setTimeout(() => URL.revokeObjectURL(url), 1000);
           }}
         >
-          {result.truncated ? 'Download the first 2 MB' : 'Download'}
+          {result.truncated ? `Download the first ${fmtBytes(result.shownBytes ?? 0)}` : 'Download'}
         </button>
       </div>
     );
-  if (parsed !== undefined && view === 'tree') return <JsonTree data={parsed} />;
-  if (parsed !== undefined && view === 'pretty') return <pre>{formatJson(result.bodyText ?? '', 2)}</pre>;
-  return <pre>{result.bodyText || '(empty body)'}</pre>;
+  return <BodyView text={result.bodyText ?? ''} parsed={parsed} view={view as BodyViewKind} />;
 });
 
 export default function HttpPanel() {
-  const init = useRef<{ tabs: HttpTab[]; activeId: number } | null>(null);
+  const init = useRef<ReturnType<typeof loadTabs> | null>(null);
   if (!init.current) init.current = loadTabs();
   const [tabs, setTabs] = useState<HttpTab[]>(init.current.tabs);
   const [activeId, setActiveId] = useState<number>(init.current.activeId);
@@ -485,9 +627,7 @@ export default function HttpPanel() {
   useEffect(() => {
     const on = (e: Event) => {
       const s = saved.find((x) => x.name === (e as CustomEvent<string>).detail);
-      if (!s) return;
-      setPickedSaved(s.name);
-      openForm(hydrate(s.form));
+      if (s) openForm(hydrate(s.form), s.name);
     };
     window.addEventListener(OPEN_REQUEST, on);
     return () => window.removeEventListener(OPEN_REQUEST, on);
@@ -507,14 +647,37 @@ export default function HttpPanel() {
         ...(r.body ? { body: r.body, bodyKind: tryParse(r.body) !== undefined ? ('json' as const) : ('raw' as const) } : {}),
       });
       bases.current[id] = JSON.stringify(form);
-      setTabs((ts) => [...ts, { id, form }]);
+      setTabs((ts) => [...ts, { id, form, placeholder: r.placeholderOrigin }]);
       setActiveId(id);
       flash('Opened in a new tab: change the URL to where it should go, then Send');
     };
     window.addEventListener(OPEN_HTTP, on);
     return () => window.removeEventListener(OPEN_HTTP, on);
   });
-  const [pickedSaved, setPickedSaved] = useState('');
+  // which saved request each tab was opened from or saved as (per tab, as in gRPC; kept with the
+  // draft, so a reload keeps it): the Save box offers that name and saves over it without asking
+  // while it is as this tab last saw it; any other existing name, or that one saved from another
+  // tab since, asks first, so a tab never silently replaces what another tab saved
+  const [savedOf, setSavedOf] = useState<Record<number, string>>(() =>
+    Object.fromEntries(Object.entries(init.current!.links).filter(([, name]) => saved.some((s) => s.name === name))),
+  );
+  const pickedSaved = savedOf[active.id] ?? '';
+  /** each linked tab's saved request as it last saw it */
+  const linkedAs = useRef<Record<number, string>>(null!);
+  if (!linkedAs.current)
+    linkedAs.current = Object.fromEntries(
+      Object.entries(savedOf).map(([id, name]) => [id, JSON.stringify(hydrate(saved.find((s) => s.name === name)!.form))]),
+    );
+  const linkSaved = (id: number, name: string, as?: HttpForm) => {
+    if (name && as) linkedAs.current[id] = JSON.stringify(hydrate(as));
+    else delete linkedAs.current[id];
+    setSavedOf((m) => {
+      const c = { ...m };
+      if (name) c[id] = name;
+      else delete c[id];
+      return c;
+    });
+  };
   // per-tab result & busy (in memory only), so parallel sends don't clobber
   const [resultsMap, setResultsMap] = useState<Record<number, HttpResult | null>>({});
   const [busyMap, setBusyMap] = useState<Record<number, boolean>>({});
@@ -522,7 +685,7 @@ export default function HttpPanel() {
   const busy = !!busyMap[activeId];
   const [showHeaders, setShowHeaders] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
-  const [respView, setRespView] = useState<'pretty' | 'tree' | 'raw'>('tree');
+  const [respView, setRespView] = useState<BodyViewKind>('tree');
   const [hist, setHist] = useState<HttpHist[]>(() =>
     loadJson<HttpHist[]>(LS_HISTORY, []).map((h) => ({ ...h, form: { ...h.form, files: withoutFileContent(h.form.files ?? []) } })),
   );
@@ -530,25 +693,52 @@ export default function HttpPanel() {
   const [tab, setTab] = useState<'response' | 'history'>('response');
   // each tab's form as it was last opened, sent or saved (in memory): a tab that differs has
   // changes of its own, and opening something else must not replace them
-  const bases = useRef<Record<number, string>>({});
-  const isDirty = (t: HttpTab) => JSON.stringify(t.form) !== (bases.current[t.id] ?? JSON.stringify(hydrate({ timeoutMs: t.form.timeoutMs })));
+  const bases = useRef<Record<number, string>>(null!);
+  if (!bases.current)
+    bases.current = Object.fromEntries(
+      init.current.tabs.filter((t) => init.current!.clean.includes(t.id)).map((t) => [t.id, JSON.stringify(t.form)]),
+    );
+  const isDirty = (t: HttpTab) => formText(t.form) !== (bases.current[t.id] ?? JSON.stringify(hydrate({ timeoutMs: t.form.timeoutMs })));
   // ids come from a counter, not from the last render: two opens in one moment get two tabs
   const lastId = useRef(0);
   const nextId = () => (lastId.current = Math.max(lastId.current, ...tabs.map((t) => t.id)) + 1);
 
   const set = <K extends keyof HttpForm>(k: K, v: HttpForm[K]) => setForm((f) => ({ ...f, [k]: v }));
+  // where the response shows: on a phone it is below the whole form, so a Send scrolls to it
+  const rightRef = useRef<HTMLDivElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const revealResponse = () => {
+    const el = rightRef.current;
+    if (!el) return;
+    const top = el.getBoundingClientRect().top;
+    if (top > window.innerHeight * 0.6 || top < 0) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
   const aborts = useRef<Record<number, AbortController>>({});
 
-  const persisted = useMemo(() => ({ tabs, activeId }), [tabs, activeId]);
-  usePersist(LS_TABS, persisted, () =>
-    JSON.stringify({ tabs: tabs.map((t) => ({ id: t.id, form: unsaved(t.form), ai: t.ai })), activeId }),
-  );
+  // which tabs hold nothing unsent changes on a Send or Save too, without a tab changing: kept with them
+  const cleanIds = tabs.filter((t) => !isDirty(t)).map((t) => t.id).join(',');
+  const persisted = useMemo(() => ({ tabs, activeId, cleanIds, savedOf }), [tabs, activeId, cleanIds, savedOf]);
+  usePersist(LS_TABS, persisted, () => {
+    // the active tab's body first, then the others in order, within DRAFT_BODIES_MAX together
+    const order = [...tabs].sort((a, b) => Number(b.id === activeId) - Number(a.id === activeId));
+    const fitted = fitBodies(order.map((t) => unsaved(t.form)), DRAFT_BODIES_MAX);
+    const formOf = new Map(order.map((t, i) => [t.id, fitted[i]]));
+    return JSON.stringify({
+      tabs: tabs.map((t) => ({
+        id: t.id,
+        form: formOf.get(t.id),
+        ai: t.ai,
+        // still marked after a reload: the URL points at the webhook receiver until changed
+        ...(t.placeholder ? { placeholder: t.placeholder } : {}),
+        ...(isDirty(t) ? {} : { clean: true }),
+        ...(savedOf[t.id] ? { saved: savedOf[t.id] } : {}),
+      })),
+      activeId,
+    });
+  });
 
   // ── tab operations ──────────────────────────────────────────────────────────
-  const tabLabel = (t: HttpTab) => {
-    const host = t.form.url.replace(/^https?:\/\//, '').split(/[/?]/)[0] || 'new';
-    return `${t.ai ? 'AI · ' : ''}${t.form.method} ${host}`;
-  };
+  const tabLabel = (t: HttpTab) => `${t.ai ? 'AI · ' : ''}${tabText(t.form)}`;
   const addTab = () => {
     const id = nextId();
     const origin = form.url.trim().match(/^[a-z][a-z0-9+.-]*:\/\/[^/?#\s]+/i)?.[0];
@@ -562,6 +752,7 @@ export default function HttpPanel() {
     // a send still on its way is stopped: its answer has no tab to land in
     aborts.current[id]?.abort();
     delete bases.current[id];
+    linkSaved(id, '');
     const idx = tabs.findIndex((t) => t.id === id);
     const next = tabs.filter((t) => t.id !== id);
     setTabs(next);
@@ -595,6 +786,7 @@ export default function HttpPanel() {
     const aiTag = active.ai;
     setBusyMap((m) => ({ ...m, [tid]: true }));
     setTab('response');
+    requestAnimationFrame(revealResponse);
     // registered before the variables are filled: Cancel also stops a slow recipe or token fetch
     const ctl = new AbortController();
     aborts.current[tid] = ctl;
@@ -700,11 +892,32 @@ export default function HttpPanel() {
     // kept snapshot never carries a secret value nor the Auth box's credentials
     const text = maskSecrets(res.ok ? (res.bodyText ?? '') : (res.error ?? ''), hidden);
     // a failure keeps why it failed and its record, so a restored entry reads as it did
+    // the record without its bodies: the response's is the snapshot's text, the request's the form's
+    const keptLog = res.log
+      ? (() => {
+          const l = shareableLog(res.log, hidden);
+          return { ...l, request: { ...l.request, body: null }, response: l.response ? { ...l.response, body: null } : null };
+        })()
+      : undefined;
     const failure = res.ok
-      ? {}
+      ? {
+          statusText: res.statusText,
+          headers: res.headers
+            ? Object.fromEntries(Object.entries(res.headers).map(([k, v]) => [k, isSensitiveHeader(k) ? MASK : maskSecrets(v, hidden)]))
+            : undefined,
+          size: res.size,
+          sizeKnown: res.sizeKnown,
+          cut: res.truncated,
+          binary: res.binary,
+          contentType: res.contentType,
+          decoded: res.decoded,
+          decodeError: res.decodeError,
+          bodyError: res.bodyError,
+          log: keptLog,
+        }
       : {
           detail: res.detail ? (maskDeep(res.detail, hidden) as AttemptError) : undefined,
-          log: res.log ? shareableLog(res.log, hidden) : undefined,
+          log: keptLog,
         };
     setHist((h) => {
       const next: HttpHist[] = [
@@ -712,16 +925,17 @@ export default function HttpPanel() {
           at: new Date().toISOString(),
           // strip credentials and secret values — history is an implicit record of every
           // request; saved requests keep them, opt-in. {{templates}} are kept as written.
-          form: unsaved(sentForm),
+          form: historyForm(sentForm),
           ok: res.ok && (res.status ?? 0) < 400,
           status: res.status,
           durationMs: res.durationMs,
           snapshot: { text: text.slice(0, SNAP_MAX), truncated: text.length > SNAP_MAX, ...failure },
         },
         ...h,
-      ].slice(0, HISTORY_MAX);
-      localStorage.setItem(LS_HISTORY, JSON.stringify(next));
-      return next;
+      ];
+      const kept = fitHistory(next.slice(0, HISTORY_MAX));
+      localStorage.setItem(LS_HISTORY, JSON.stringify(kept));
+      return kept;
     });
     setBusyMap((m) => ({ ...m, [tid]: false }));
   };
@@ -731,7 +945,10 @@ export default function HttpPanel() {
     // file content is never kept: a few uploads would outgrow what Conduit's store takes
     localStorage.setItem(LS_SAVED, JSON.stringify(next.map((x) => ({ ...x, form: { ...x.form, files: withoutFileContent(x.form.files) } }))));
   };
-  const [flashMsg, flash] = useFlash();
+  const [flashMsg, flash, flashBad] = useFlash();
+  // a name the user was told already exists, in the tab they were told in; saving it again there
+  // replaces that request
+  const [replacing, setReplacing] = useState<{ tab: number; name: string } | null>(null);
 
   /**
    * A cURL command is multi-line and long, so it is pasted into a field rather
@@ -739,28 +956,55 @@ export default function HttpPanel() {
    * every other outcome in this panel is.
    */
   const [curlOpen, setCurlOpen] = useState(false);
+  // the whole body is selected, so the next change replaces all of it (see `bodyCut`)
+  const wholeSelected = useRef(false);
   const [curlText, setCurlText] = useState('');
+  // why the pasted text could not be read: said in the box, in red, until the text changes
+  const [curlError, setCurlError] = useState('');
 
   const importCurl = () => {
     const text = curlText.trim();
-    if (!text) return flash('Paste a cURL command first');
+    if (!text) return setCurlError('Paste a cURL command first.');
     const parsed = parseCurl(text);
-    if (!parsed) return flash('No cURL command found in that text');
-    if ('error' in parsed) return flash(parsed.error);
+    if (!parsed) return setCurlError('No cURL command found in that text: it should start with curl.');
+    if ('error' in parsed) return setCurlError(parsed.error);
+    setCurlError('');
     // the request is replaced whole; this tab's Variables stay
     setForm((f) => hydrate({ ...fromCurl(parsed), vars: f.vars, timeoutMs: parsed.timeoutMs ?? f.timeoutMs }));
     setCurlText('');
     setCurlOpen(false);
     flash(parsed.notes.length ? `Request filled from cURL. Not carried over: ${parsed.notes.join('; ')}` : 'Request filled from cURL');
   };
-  const curlOf = (reveal = false) => {
+  /** `form` as a cURL command. Masked: plain variables filled in, secret ones and credentials
+   *  masked. With secrets: every variable resolved (computed ones run), exactly as Send would. */
+  const curlOf = async (reveal = false): Promise<string> => {
+    let f: HttpForm;
+    if (reveal) {
+      const templates = templatesOf(form);
+      // computed values run as on Send (a recipe, a token fetch): within the request's timeout,
+      // so a copy never hangs on one that does not answer
+      const signal = AbortSignal.timeout(Number(form.timeoutMs) || 15000);
+      f = usesVars(Object.values(templates), form.vars)
+        ? applyRendered(form, (await resolve(templates, form.vars, activeEnv(envs), signal)).rendered)
+        : form;
+    } else {
+      const env = activeEnv(envs);
+      const rendered = Object.fromEntries(Object.entries(templatesOf(form)).map(([k, v]) => [k, previewVars(v, env, form.vars)]));
+      f = applyRendered(form, rendered);
+    }
+    return curlText_(f, reveal);
+  };
+  const curlText_ = (form: HttpForm, reveal: boolean) => {
     const val = (k: string, v: string) => (reveal ? v : maskHeaderValue(k, v));
+    const fullUrl = urlOf(form);
     const url = reveal ? fullUrl : maskUrl(fullUrl);
     // HEAD is `-I`: `-X HEAD` makes curl wait for a body that never comes
     // -L and -k: the same redirect and certificate choices Conduit sends with
     const opts = `${form.followRedirects ? ' -L' : ''}${form.insecure ? ' -k' : ''}`;
     const lines = [`curl${opts} ${form.method === 'HEAD' ? '-I' : `-X ${form.method}`} ${shellQuote(url)}`];
-    for (const [k, v] of Object.entries(sentHeadersOf(form))) lines.push(`  -H ${shellQuote(`${k}: ${val(k, v)}`)}`);
+    // a header with no value is not sent (`Content-Type:` keeps the panel's own out): curl drops
+    // one written `Name:` the same way
+    for (const [k, v] of Object.entries(sentHeadersOf(form))) lines.push(`  -H ${shellQuote(v ? `${k}: ${val(k, v)}` : `${k}:`)}`);
     if (sendsBody(form)) {
       const fields = form.form.filter((f) => f.key);
       if (form.bodyKind === 'form')
@@ -779,9 +1023,10 @@ export default function HttpPanel() {
   /**
    * Put a saved or past request in place: in this tab when it holds nothing of its own, else in a
    * new tab, so neither unsent changes nor the assistant's prepared request (whose answer it
-   * waits for) are lost. The tab it went to.
+   * waits for) are lost. `savedName`: the saved request it is, which that tab then saves over;
+   * anything else leaves the tab linked to none. The tab it went to.
    */
-  const openForm = (f: HttpForm): number => {
+  const openForm = (f: HttpForm, savedName = ''): number => {
     let id = active.id;
     if (active.ai || isDirty(active)) {
       id = nextId();
@@ -790,6 +1035,7 @@ export default function HttpPanel() {
       flash(active.ai ? "Opened in a new tab: this one holds the assistant's request" : 'Opened in a new tab: this one has unsent changes');
     } else setTabs((ts) => ts.map((t) => (t.id === id ? { id, form: f } : t)));
     bases.current[id] = JSON.stringify(f);
+    linkSaved(id, savedName, f);
     return id;
   };
 
@@ -798,10 +1044,35 @@ export default function HttpPanel() {
     if (h.snapshot) {
       const text = h.snapshot.text + (h.snapshot.truncated ? '\n… (truncated in history)' : '');
       // no status means no answer came back: the snapshot is the error, not a body
+      const snap = h.snapshot;
+      // the record's bodies were left out when kept: put back from the snapshot and the form
+      const log = snap.log
+        ? {
+            ...snap.log,
+            request: { ...snap.log.request, body: keptRequestBody(h.form) },
+            response: snap.log.response ? { ...snap.log.response, body: h.status == null ? null : snap.text } : null,
+          }
+        : undefined;
       const r: HttpResult =
         h.status == null
-          ? { ok: false, error: text, durationMs: h.durationMs, detail: h.snapshot.detail, log: h.snapshot.log }
-          : { ok: true, status: h.status, bodyText: text, durationMs: h.durationMs };
+          ? { ok: false, error: text, durationMs: h.durationMs, detail: snap.detail, log }
+          : {
+              ok: true,
+              status: h.status,
+              statusText: snap.statusText,
+              headers: snap.headers,
+              bodyText: snap.binary ? '' : text,
+              binary: snap.binary,
+              contentType: snap.contentType,
+              durationMs: h.durationMs,
+              size: snap.size,
+              sizeKnown: snap.sizeKnown,
+              truncated: snap.cut || snap.truncated,
+              decoded: snap.decoded,
+              decodeError: snap.decodeError,
+              bodyError: snap.bodyError,
+              log,
+            };
       setResultsMap((m) => ({ ...m, [id]: r }));
     }
     setTab('response');
@@ -816,8 +1087,7 @@ export default function HttpPanel() {
      across responses, so it can name a view the current response does not have;
      the effective view is what both the tab strip and the body render from, so
      the highlighted tab always matches what is on screen. */
-  const respViews = parsedResp !== undefined ? (['tree', 'pretty', 'raw'] as const) : (['raw'] as const);
-  const respViewEff = (respViews as readonly string[]).includes(respView) ? respView : 'raw';
+  const { views: respViews, view: respViewEff } = bodyViews(parsedResp !== undefined, respView);
 
   const loadExample = (ex: typeof EXAMPLES.http) => {
     const blank = !form.url.trim();
@@ -825,6 +1095,7 @@ export default function HttpPanel() {
     if (blank) {
       setForm(next);
       bases.current[active.id] = JSON.stringify(next);
+      linkSaved(active.id, '');
     } else {
       const id = nextId();
       bases.current[id] = JSON.stringify(next);
@@ -912,6 +1183,7 @@ export default function HttpPanel() {
         onClose={closeTab}
         onAdd={addTab}
         addTitle="New tab with the same connection"
+        unsent={isDirty}
       />
 
       <div className="layout">
@@ -931,12 +1203,27 @@ export default function HttpPanel() {
                 <CopyButton
                   text={() => curlOf()}
                   label="Copy as cURL"
-                  title="Copy this request as a cURL command, with credential headers, query values and passwords masked. {{variables}} are left as written."
+                  disabled={!form.url.trim()}
+                  title={
+                    form.url.trim()
+                      ? 'Copy this request as a cURL command: variables filled in, with secret ones, credential headers, query values and passwords masked'
+                      : 'Enter a URL first'
+                  }
                 />
                 <CopyButton
-                  text={() => curlOf(true)}
+                  text={() =>
+                    curlOf(true).catch((e) => {
+                      flash(`Not copied: variables: ${e?.message ?? e}`, true);
+                      throw e;
+                    })
+                  }
                   label="Copy with secrets"
-                  title="Copy this request as a cURL command exactly as it would be sent, credentials included"
+                  disabled={!form.url.trim()}
+                  title={
+                    form.url.trim()
+                      ? 'Copy this request as a cURL command exactly as Send would send it: every variable filled in (computed ones run, as on Send), credentials included'
+                      : 'Enter a URL first'
+                  }
                 />
               </>
             }
@@ -959,9 +1246,10 @@ export default function HttpPanel() {
               value={pickedSaved}
               aria-label="Saved requests"
               onChange={(e) => {
-                setPickedSaved(e.target.value);
+                setReplacing(null);
                 const s = saved.find((x) => x.name === e.target.value);
-                if (s) openForm(hydrate(s.form));
+                if (s) openForm(hydrate(s.form), s.name);
+                else linkSaved(active.id, '');
               }}
             >
               <option value="">{saved.length ? 'Open a saved request…' : 'No saved requests yet'}</option>
@@ -972,28 +1260,75 @@ export default function HttpPanel() {
               ))}
             </select>
             <SaveAs
-              canSave={() => (form.url.trim() ? null : 'Enter a URL first')}
+              key={`save-${active.id}-${pickedSaved}`}
+              suggested={pickedSaved}
+              canSave={() =>
+                !form.url.trim()
+                  ? 'Enter a URL first'
+                  : form.bodyCut && sendsBody(form) && (form.bodyKind === 'json' || form.bodyKind === 'raw')
+                    ? 'Only part of this body was kept: put the whole body back before saving it'
+                    : null
+              }
               onSave={(name) => {
-                persistSaved([...saved.filter((s) => s.name !== name), { name, form }]);
-                setPickedSaved(name);
+                // the request this tab opened is saved over without asking; another one's name asks once more
+                const confirmed = replacing?.tab === active.id && replacing.name === name;
+                const there = saved.find((x) => x.name === name);
+                if (there && !confirmed) {
+                  if (name !== pickedSaved) {
+                    setReplacing({ tab: active.id, name });
+                    return { keepOpen: `"${name}" already exists. Press Save again to replace it.` };
+                  }
+                  if (JSON.stringify(hydrate(there.form)) !== linkedAs.current[active.id]) {
+                    setReplacing({ tab: active.id, name });
+                    return { keepOpen: `"${name}" was saved from another tab since this one opened it. Press Save again to replace it.` };
+                  }
+                }
+                setReplacing(null);
+                // a saved request never inherits a cut: a body left over from another kind is not
+                // sent, so it is dropped rather than kept cut
+                const keep = form.bodyCut ? { ...form, body: '', bodyCut: undefined } : form;
+                persistSaved([...saved.filter((s) => s.name !== name), { name, form: keep }]);
+                linkSaved(active.id, name, keep);
                 bases.current[active.id] = JSON.stringify(form);
                 return form.files.length ? `Saved "${name}"; its files are not kept, so pick them again when you open it` : `Saved "${name}"`;
               }}
               onMessage={flash}
             />
-            <button
-              className="btn-secondary btn-danger"
+            {pickedSaved && (
+              <SaveAs
+                key={`rename-${active.id}-${pickedSaved}`}
+                label="Rename"
+                placeholder="New name"
+                suggested={pickedSaved}
+                onSave={(name) => {
+                  if (name === pickedSaved) return;
+                  if (saved.some((x) => x.name === name)) return { keepOpen: `"${name}" already exists: choose another name.` };
+                  persistSaved(saved.map((x) => (x.name === pickedSaved ? { ...x, name } : x)));
+                  // every tab that opened it follows the new name
+                  setSavedOf((m) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, v === pickedSaved ? name : v])));
+                  return `Renamed "${pickedSaved}" to "${name}"`;
+                }}
+                onMessage={flash}
+              />
+            )}
+            <ConfirmButton
+              action="delete"
               title="Delete the selected saved request"
               disabled={!pickedSaved}
-              onClick={() => {
+              onConfirm={() => {
                 persistSaved(saved.filter((s) => s.name !== pickedSaved));
-                setPickedSaved('');
+                flash(`Deleted "${pickedSaved}"`);
+                setSavedOf((m) => Object.fromEntries(Object.entries(m).filter(([, v]) => v !== pickedSaved)));
               }}
             >
               Delete
-            </button>
+            </ConfirmButton>
           </div>
-          {flashMsg && <div className="toast">{flashMsg}</div>}
+          {flashMsg && (
+            <div className={`toast ${flashBad ? 'toast-bad' : ''}`} role={flashBad ? 'alert' : 'status'}>
+              {flashMsg}
+            </div>
+          )}
 
           {curlOpen && (
             <div className="refl-box">
@@ -1004,11 +1339,20 @@ export default function HttpPanel() {
                 autoFocus
                 placeholder="curl 'https://api.example.com/v1/things' -H 'authorization: Bearer …'"
                 value={curlText}
-                onChange={(e) => setCurlText(e.target.value)}
+                aria-invalid={!!curlError}
+                onChange={(e) => {
+                  setCurlText(e.target.value);
+                  setCurlError('');
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) importCurl();
                 }}
               />
+              {curlError && (
+                <div className="error mt-2" role="alert">
+                  {curlError}
+                </div>
+              )}
               <div className="inline mt-2">
                 <button className="btn-primary" onClick={importCurl}>
                   Fill from cURL
@@ -1018,6 +1362,7 @@ export default function HttpPanel() {
                   onClick={() => {
                     setCurlOpen(false);
                     setCurlText('');
+                    setCurlError('');
                   }}
                 >
                   Cancel
@@ -1057,10 +1402,23 @@ export default function HttpPanel() {
                 onEnter={() => send()}
               />
             </div>
+            {active.placeholder && form.url.startsWith(active.placeholder) && (
+              <div className="hint text-warn break" role="status">
+                <code>{active.placeholder}</code> is where the webhook call arrived (Conduit's receiver): change it to the service this
+                request should go to.
+              </div>
+            )}
             {schemeMissing(form.url) ? (
-              <div className="hint text-bad">Start the URL with http:// or https://.</div>
-            ) : activeQuery > 0 ? (
-              <div className="hint break">Sends to {fullUrl}</div>
+              <div className="hint text-bad inline">
+                <span>Start the URL with http:// or https://.</span>
+                {(['http://', 'https://'] as const).map((p) => (
+                  <button key={p} type="button" className="btn-secondary btn-sm" onClick={() => set('url', p + form.url.trim().replace(/^\/+/, ''))}>
+                    Use {p}
+                  </button>
+                ))}
+              </div>
+            ) : activeQuery > 0 || fullUrl.includes('{{') ? (
+              <div className="hint break">Sends to {previewVars(fullUrl, activeEnv(envs), form.vars)}</div>
             ) : (
               <div className="hint">
                 Press <kbd>Enter</kbd> to send. Use <code>{'{{name}}'}</code> for values from Variables below.
@@ -1113,7 +1471,16 @@ export default function HttpPanel() {
 
           <Section
             title="Body"
-            hint={!bodyAllowed && form.bodyKind !== 'none' ? `${form.method} requests are sent without a body.` : undefined}
+            hint={
+              !bodyAllowed && form.bodyKind !== 'none' ? (
+                `${form.method} requests are sent without a body.`
+              ) : (form.bodyKind === 'json' || form.bodyKind === 'raw') && !Object.keys(headersOf(form)).some((k) => k.toLowerCase() === 'content-type') ? (
+                <>
+                  Sent as <code>{form.bodyKind === 'json' ? 'application/json' : 'text/plain'}</code> unless Headers name a{' '}
+                  <code>Content-Type</code>; a <code>Content-Type:</code> line with no value sends none.
+                </>
+              ) : undefined
+            }
           >
             <div className="seg" role="group" aria-label="Body type">
               {(
@@ -1146,11 +1513,34 @@ export default function HttpPanel() {
                 spellCheck={false}
                 aria-label="Body"
                 placeholder={form.bodyKind === 'json' ? '{"name": "value"}' : 'Raw body text'}
-                onChange={(e) => set('body', e.target.value)}
+                aria-invalid={!!form.bodyCut}
+                // a cut body stays cut through edits inside it: only one put back whole (pasted or
+                // typed over all of it, or cleared) can be sent, never the cut part with a change
+                onSelect={(e) => {
+                  const el = e.currentTarget;
+                  wholeSelected.current = el.value.length > 0 && el.selectionStart === 0 && el.selectionEnd === el.value.length;
+                }}
+                onChange={(e) => {
+                  const whole = wholeSelected.current || e.target.value === '';
+                  wholeSelected.current = false;
+                  const body = e.target.value;
+                  setForm((f) => ({ ...f, body, bodyCut: whole ? undefined : f.bodyCut }));
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send();
                 }}
               />
+            )}
+            {!!form.bodyCut && (form.bodyKind === 'json' || form.bodyKind === 'raw') && (
+              <div className="hint text-bad inline" role="status">
+                <span>
+                  Only the first {chars(form.body.length)} of this body ({form.bodyCut.toLocaleString('en-US')} in all) were kept, so it
+                  is not sent as it is. Select all and paste the whole body, or clear it to write a new one.
+                </span>
+                <button type="button" className="btn-secondary btn-sm" onClick={() => setForm((f) => ({ ...f, body: '', bodyCut: undefined }))}>
+                  Clear body
+                </button>
+              </div>
             )}
             {(form.bodyKind === 'form' || form.bodyKind === 'multipart') && (
               <div className="mt-2">
@@ -1159,9 +1549,18 @@ export default function HttpPanel() {
             )}
             {form.bodyKind === 'multipart' && (
               <>
-                <label htmlFor="http-files">Files</label>
+                <div className="inline mt-2">
+                  {/* the browser's own picker reads "Choose Files" unstyled: this button opens it */}
+                  <button type="button" className="btn-secondary btn-sm" aria-controls="http-files" onClick={() => fileRef.current?.click()}>
+                    Choose files…
+                  </button>
+                  <span className="hint m-0">{form.files.length ? `${form.files.length} file${form.files.length === 1 ? '' : 's'}, up to 25 MB each` : 'No files yet: up to 25 MB each'}</span>
+                </div>
                 <input
                   id="http-files"
+                  ref={fileRef}
+                  hidden
+                  aria-label="Files"
                   type="file"
                   multiple
                   onChange={async (e) => {
@@ -1269,7 +1668,7 @@ export default function HttpPanel() {
           </div>
         </div>
 
-        <div className="right">
+        <div className="right" ref={rightRef}>
           <div className="tabs" role="tablist" aria-label="Result view">
             <button
               type="button"
@@ -1315,20 +1714,21 @@ export default function HttpPanel() {
                   {result.size != null && (
                     <>
                       <span className="sep">·</span>
-                      <span>
-                        {result.sizeKnown === false ? 'over ' : ''}
-                        {fmtBytes(result.size)}
-                      </span>
+                      <span>{sizeText(result)}</span>
                     </>
                   )}
                   {result.truncated && (
                     <>
                       <span className="sep">·</span>
-                      <span title="Only the first 2 MB of the body are read and shown">first 2 MB shown</span>
+                      <span title="Only the first 2 MB of the body are read and shown">
+                        {result.shownBytes != null ? `first ${fmtBytes(result.shownBytes)} shown` : 'cut'}
+                      </span>
                     </>
                   )}
                 </div>
               )}
+              {result?.ok && result.decodeError && <div className="hint text-warn break mb-2">{result.decodeError}</div>}
+              {result?.ok && result.bodyError && <div className="hint text-warn break mb-2">{result.bodyError}</div>}
               {result?.ok && result.finalUrl && (
                 <div className="hint break mb-2" title={result.redirects?.map((r) => `${r.status} → ${r.url}`).join('\n')}>
                   Redirected {result.redirects?.length === 1 ? 'once' : `${result.redirects?.length} times`} (
@@ -1337,22 +1737,15 @@ export default function HttpPanel() {
               )}
               {result?.ok && (
                 <div className="result-bar">
-                  {respViews.length > 1 && (
-                    <div className="seg seg-sm" role="group" aria-label="Response view">
-                      {respViews.map((v) => (
-                        <button
-                          type="button"
-                          key={v}
-                          className={respViewEff === v ? 'on' : ''}
-                          aria-pressed={respViewEff === v}
-                          title={`Show the response as ${v}`}
-                          onClick={() => setRespView(v)}
-                        >
-                          {v === 'tree' ? 'Tree' : v === 'pretty' ? 'Pretty' : 'Raw'}
-                        </button>
-                      ))}
-                    </div>
-                  )}
+                  <BodyViewSeg
+                    views={respViews}
+                    view={respViewEff}
+                    inactive={logOpen}
+                    onChange={(v) => {
+                      setRespView(v);
+                      setLogOpen(false);
+                    }}
+                  />
                   {(result.headers || result.log?.request?.headers) && (
                     <button
                       type="button"
@@ -1366,7 +1759,7 @@ export default function HttpPanel() {
                   )}
                   <AttemptLogBar log={result.log} secrets={result.secrets ?? []} open={logOpen} onOpenChange={setLogOpen} />
                   <span className="spacer" />
-                  {!result.binary && <CopyButton text={result.bodyText ?? ''} label="Copy body" title="Copy the response body" />}
+                  {!result.binary && <CopyButton text={result.bodyText ?? ''} label="Copy body" title="Copy the response body" disabled={!result.bodyText} />}
                 </div>
               )}
               {result?.ok && showHeaders && (result.headers || result.log?.request?.headers) && (
@@ -1380,11 +1773,10 @@ export default function HttpPanel() {
                   <HeaderTable title="Response headers" rows={result.headers} />
                 </div>
               )}
+              {/* the record is a view of its own: it replaces the body, as Tree, Pretty and Raw do */}
               {result ? (
                 result.ok &&
-                !(logOpen && result.log && !result.binary && !result.bodyText) && (
-                  <ResponseBody result={result} parsed={parsedResp} view={respViewEff} />
-                )
+                !(logOpen && result.log) && <ResponseBody result={result} parsed={parsedResp} view={respViewEff} />
               ) : (
                 !busy && (
                   <Empty
@@ -1467,16 +1859,17 @@ export default function HttpPanel() {
                 </div>
               ))}
               <div className="mt-2">
-                <button
+                <ConfirmButton
+                  action="clear history"
                   className="btn-secondary btn-danger btn-sm"
                   title="Delete every entry in the request history"
-                  onClick={() => {
+                  onConfirm={() => {
                     setHist([]);
                     localStorage.removeItem(LS_HISTORY);
                   }}
                 >
                   Clear history
-                </button>
+                </ConfirmButton>
               </div>
             </div>
           )}

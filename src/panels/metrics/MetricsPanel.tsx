@@ -6,9 +6,13 @@ import { type Line } from '../../components/LineChart';
 import { History, capWithin, quantilesOver, rates, seriesKey, type KeptSeries } from './metricsMath';
 import { ChartCard, MetricList, PromqlView, isBucketOf, labelText, valueOf, type Chart, type NewChart } from './MetricsViews';
 import { RegisteredCommandPicker, SavedBar, loadJson, placeholders, useRegistered, useSavedSources } from '../../components/SavedSources';
+import { plural } from '../../lib/text';
 
 const LS_SOURCES = 'conduit.metrics.sources.v1';
 const LS_FORM = 'conduit.metrics.form.v1';
+/** The charts of the source last scraped (what they draw and their lines to watch, not the
+ *  values), brought back when that source is started again after a reload. */
+const LS_CHARTS = 'conduit.metrics.charts.v1';
 /** How long a scrape's values are kept: an hour. */
 const KEEP_MS = 60 * 60 * 1000;
 const EVERY = ['1', '2', '5', '10', '30', '60'];
@@ -115,6 +119,18 @@ export default function MetricsPanel() {
       localStorage.setItem(LS_FORM, JSON.stringify({ ...next, token: '' }));
       return next;
     });
+  // each kind's URL, kept while another kind is picked: a /metrics URL is not a Prometheus server's
+  const urls = useRef<Partial<Record<Kind, string>>>({});
+  /** Pick another kind of source: the URL becomes the one last written for that kind. */
+  const switchKind = (k: Kind) => {
+    if (k === form.kind) return;
+    if (form.kind !== 'command') urls.current[form.kind] = form.url;
+    setForm((f) => {
+      const next = { ...f, kind: k, url: k === 'command' ? f.url : (urls.current[k] ?? '') };
+      localStorage.setItem(LS_FORM, JSON.stringify({ ...next, token: '' }));
+      return next;
+    });
+  };
   const save = (name: string) => {
     sources.save(name, form);
     flash(`Saved "${name}"`);
@@ -204,7 +220,9 @@ export default function MetricsPanel() {
       histSource.current = key;
       setFamilies({});
       setLastAt(0);
-      setCharts([]);
+      const kept = loadJson<{ source?: string; charts?: Chart[] }>(LS_CHARTS, {});
+      setCharts(kept.source === key && Array.isArray(kept.charts) ? kept.charts : []);
+      setReloaded(null);
       setVersion((v) => v + 1);
     }
     setRunning(src);
@@ -217,6 +235,15 @@ export default function MetricsPanel() {
     setConnecting(false);
   };
   useEffect(() => () => clearTimeout(timer.current), []);
+  // another kind of source in the form (picked, or a saved one opened): what ran stops, since the
+  // right side and the action bar (Stop, the PromQL view, the hint) describe the form's source
+  useEffect(() => {
+    if (!shown || shown === form.kind) return;
+    stop();
+    setShown(null);
+    setError('');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form.kind]);
 
   // ---------- the browser ----------
 
@@ -275,6 +302,20 @@ export default function MetricsPanel() {
     // drawn now rather than at the next scrape (a minute away at the slowest)
     if (adopted) setVersion((v) => v + 1);
   }, [charts, version]);
+
+  useEffect(() => {
+    if (!histSource.current) return;
+    try {
+      localStorage.setItem(LS_CHARTS, JSON.stringify({ source: histSource.current, charts }));
+    } catch {
+      /* storage full or off: the charts are simply not brought back */
+    }
+  }, [charts]);
+  // after a reload: what was not kept, and what Start brings back
+  const [reloaded, setReloaded] = useState<number | null>(() => {
+    const kept = loadJson<{ charts?: Chart[] }>(LS_CHARTS, {});
+    return Array.isArray(kept.charts) && kept.charts.length ? kept.charts.length : null;
+  });
 
   const addChart = (c: NewChart) => setCharts((cs) => [...cs, { ...c, id: Date.now() + Math.random() } as Chart]);
   const setLimit = (id: number, k: 'above' | 'below', v: string) => setCharts((cs) => cs.map((c) => (c.id === id ? { ...c, [k]: v } : c)));
@@ -344,7 +385,7 @@ export default function MetricsPanel() {
                 ['command', 'Command', 'A registered command that prints numbers'],
               ] as const
             ).map(([id, label, title]) => (
-              <button key={id} type="button" title={title} className={form.kind === id ? 'on' : ''} aria-pressed={form.kind === id} onClick={() => set('kind', id)}>
+              <button key={id} type="button" title={title} className={form.kind === id ? 'on' : ''} aria-pressed={form.kind === id} onClick={() => switchKind(id)}>
                 {label}
               </button>
             ))}
@@ -419,6 +460,17 @@ export default function MetricsPanel() {
       </div>
 
       <div className="right">
+        {reloaded != null && !running && (
+          <div className="hint m-0 inline" role="note">
+            <span className="grow">
+              Not kept across the reload: the values scraped before it (they were in memory only). Start the same source again and its{' '}
+              {reloaded === 1 ? 'chart comes' : `${reloaded} charts come`} back with their lines to watch.
+            </span>
+            <button className="btn-ghost btn-sm" onClick={() => setReloaded(null)}>
+              Dismiss
+            </button>
+          </div>
+        )}
         {error && (
           <div className="status bad">
             <span role="status">{error}</span>
@@ -496,7 +548,7 @@ export default function MetricsPanel() {
             })}
             <div className="logs-bar">
               <input aria-label="Metrics with" placeholder="Metrics with…" value={search} spellCheck={false} onChange={(e) => setSearch(e.target.value)} />
-              <span className="hint m-0">{listed.length} metrics</span>
+              <span className="hint m-0">{plural(listed.length, 'metric')}</span>
             </div>
             <MetricList key={histSource.current} listed={listed} families={families} typeOf={typeOf} isCounter={isCounter} hist={hist.current} onChart={addChart} />
           </>

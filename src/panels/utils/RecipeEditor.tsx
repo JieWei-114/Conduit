@@ -4,6 +4,7 @@ import { OutputView } from './OutputView';
 import { SaveAs } from '../../components/SaveAs';
 import { SecretField } from '../../components/SecretField';
 import { useArmedConfirm } from '../../hooks/useArmedConfirm';
+import { onOpenItem } from '../../lib/nav';
 import { useFlash } from '../../hooks/useFlash';
 import { VarList, withoutSecretValues } from '../../components/VarList';
 import { provides, setSavedRecipes, useSavedRecipes, type SavedRecipe, type Var } from '../../lib/vars';
@@ -167,7 +168,7 @@ export default function RecipeEditor({
   const [runError, setRunError] = useState('');
   const [running, setRunning] = useState(false);
   const [rerun, setRerun] = useState(0);
-  const [message, flash] = useFlash();
+  const [message, flash, messageBad] = useFlash();
   const del = useArmedConfirm();
 
   const [catalogTry, setCatalogTry] = useState(0);
@@ -254,8 +255,21 @@ export default function RecipeEditor({
     return [...new Set(texts.flatMap(referencedNames))].filter((n) => !defined.has(n));
   }, [draft]);
 
+  // secrets with no value that the recipe uses: after a reload the draft keeps none, so each must
+  // be filled in before it runs as meant or is saved
+  const blank = useMemo(() => {
+    const texts = [draft.input, ...draft.steps.flatMap((s) => Object.values(s.params))];
+    const used = new Set(texts.flatMap(referencedNames));
+    return draft.vars.filter((v) => v.secret && v.value === '' && used.has(v.name.trim())).map((v) => v.name.trim());
+  }, [draft]);
+  // said, not enforced: a secret may be left empty on purpose (an optional value)
+  const blankWhy = blank.length
+    ? `The secret ${blank.map((n) => `\`${n}\``).join(', ')} is empty: the working draft keeps no secret values after a reload, so fill it in under Variables unless it is meant to be empty.`
+    : '';
+
   const persistSaved = (next: SavedRecipe[]) => setSavedRecipes(next);
 
+  useEffect(() => onOpenItem('recipe', (name) => saved.some((s) => s.name === name) && openSaved(name)));
   const openSaved = (name: string) => {
     setPicked(name);
     const s = saved.find((x) => x.name === name);
@@ -295,8 +309,15 @@ export default function RecipeEditor({
         </select>
         <SaveAs
           suggested={picked}
-          canSave={() => (draft.steps.length ? null : 'Add a step before saving')}
+          canSave={() => (!draft.steps.length ? 'Add a step before saving' : null)}
           onSave={(name) => {
+            // a secret left empty after a reload would replace the value the saved recipe keeps
+            const kept = saved.find((s) => s.name === name)?.draft.vars ?? [];
+            const erased = blank.filter((n) => kept.some((v) => v.name.trim() === n && v.secret && v.value !== ''));
+            if (erased.length)
+              return {
+                keepOpen: `Saving would empty the secret ${erased.map((n) => `\`${n}\``).join(', ')} that "${name}" keeps: fill it in under Variables first.`,
+              };
             if (name !== picked && name !== replacing && saved.some((s) => s.name === name)) {
               setReplacing(name);
               return { keepOpen: `"${name}" already exists. Press Save again to replace it.` };
@@ -385,7 +406,7 @@ export default function RecipeEditor({
           Check each step and fill in any secret, then Save it under a name.
         </AiNote>
       )}
-      {message && <div className="toast">{message}</div>}
+      {message && <div className={`toast ${messageBad ? 'toast-bad' : ''}`} role={messageBad ? 'alert' : 'status'}>{message}</div>}
       {asked && (
         <div className="inline mt-2">
           <span className="hint m-0">Replace the current draft with the "{asked.label}" template?</span>
@@ -489,6 +510,8 @@ export default function RecipeEditor({
             </button>
           }
         >
+          {/* a blank secret says so, rather than the engine's "unknown variable" for a name that is there */}
+          {blankWhy && <div className="status warn">{blankWhy}</div>}
           {runError && <div className="status bad">{runError}</div>}
           {result && !result.ok && <div className="status bad">{result.error}</div>}
           {result?.ok && result.output && <OutputView value={result.output} onCopied={flash} />}

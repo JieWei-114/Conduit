@@ -73,9 +73,9 @@ describe('Commands', () => {
     // and Run asks once more
     await panel.locator('#cmd-p-who').fill('z');
     await run().click();
-    await panel.getByRole('button', { name: 'Run it? It changes things' }).waitFor();
+    await panel.getByRole('button', { name: 'Click again to run it: it changes things' }).waitFor();
     await page.waitForTimeout(700);
-    await panel.getByRole('button', { name: 'Run it? It changes things' }).click();
+    await panel.getByRole('button', { name: 'Click again to run it: it changes things' }).click();
     await panel.getByText('Exit code 0').waitFor({ timeout: 15000 });
     await panel.getByRole('checkbox', { name: 'Changes things (ask before running)' }).click();
   });

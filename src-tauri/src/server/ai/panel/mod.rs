@@ -4,11 +4,13 @@
 
 pub mod agents;
 pub mod alike;
+pub mod continuity;
 pub mod db;
 pub mod inbox;
 pub mod notes;
 pub mod overview;
 pub mod rules;
+pub mod sections;
 pub mod sessions;
 pub mod tasks;
 
@@ -58,6 +60,41 @@ impl Actor {
     pub fn is_you(&self) -> bool {
         matches!(self, Actor::You)
     }
+}
+
+/// The assistant writes no secret into anything Conduit keeps (a task, a note, a question, a
+/// summary, a skill, a review): what it writes is shown in the window and read back by every
+/// later session. The first text that holds one is refused, in the same words wherever it
+/// writes; the user's own writing is theirs. Only what really is a secret is refused
+/// ([`secret_in_writing`](crate::server::ai::mask::secret_in_writing)): ordinary work text that
+/// names a setting, a scheme or a placeholder goes through.
+pub fn refuse_secret<'a>(
+    texts: impl IntoIterator<Item = &'a str>,
+    by: &Actor,
+) -> Result<(), String> {
+    if by.is_you() {
+        return Ok(());
+    }
+    match texts
+        .into_iter()
+        .find_map(crate::server::ai::mask::secret_in_writing)
+    {
+        Some(part) => Err(format!("this part looks like it holds a secret (a password, a token, a key): {part:?}. Conduit never keeps those: leave the value out, and write where the user keeps it instead")),
+        None => Ok(()),
+    }
+}
+
+/// The digits of a short number such as `T12` or `n7` (`letter` in either case), or `None` when
+/// `r` is not one. Checked by character, never by byte: an id the assistant wrote may start with
+/// any letter (`任务`, `é1`), and slicing its first byte off would panic mid-call.
+pub fn ref_digits(r: &str, letter: char) -> Option<&str> {
+    let mut chars = r.chars();
+    let first = chars.next()?;
+    let digits = chars.as_str();
+    (first.eq_ignore_ascii_case(&letter)
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit()))
+    .then_some(digits)
 }
 
 tokio::task_local! {
@@ -190,5 +227,18 @@ mod tests {
         assert_eq!(super::clip("中文一句话没有空格也能切", 5), "中文一句话…");
         // one word longer than the line: cut, not nothing
         assert_eq!(super::clip("abcdefghijklmnop", 5), "abcde…");
+    }
+
+    #[test]
+    fn a_short_number_is_read_by_character_so_any_text_is_safe() {
+        assert_eq!(super::ref_digits("T12", 'T'), Some("12"));
+        assert_eq!(super::ref_digits("n7", 'N'), Some("7"));
+        assert_eq!(super::ref_digits("T", 'T'), None);
+        assert_eq!(super::ref_digits("T1a", 'T'), None);
+        assert_eq!(super::ref_digits("N12", 'T'), None);
+        // ids starting with a multi-byte character: no panic, simply not a number
+        for id in ["任务", "é1", "😀12", "Ｔ12", ""] {
+            assert_eq!(super::ref_digits(id, 'T'), None, "{id}");
+        }
     }
 }

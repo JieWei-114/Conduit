@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { diffLines } from '../../lib/lineDiff';
 import { goTo } from '../../lib/nav';
-import { byWord, call, daysOn, dueOf, isIdle, openAiPage, useMinute, when, type Agent, type Attention, type OpenSession, type Summary, type Topic } from './api';
+import { byWord, call, clientName, daysOn, dueOf, isIdle, openAiPage, useMinute, when, type Agent, type Attention, type OpenSession, type Summary, type Topic } from './api';
 import { Blank, ByMark, ErrorLine, Prose, useLoad, useResetWhenGone } from './ui';
 import { AI_TARGET_LABEL, aiNotNow, aiOpen, useAiWaiting } from '../assistant';
 
@@ -22,10 +22,26 @@ interface Status {
   blocking: number;
   sessions: OpenSession[];
   doneThisWeek: number;
+  /** every one, where the lists above stop at 20 */
+  counts: { inProgress: number; blocked: number; overdue: number };
   paused: boolean;
   usage: { above: boolean; now: { calls: number; kb: number }; lines: { calls: number; kb: number } } | null;
   /** per panel: how many are saved, and how many of those the assistant may read */
   readable: Record<string, { saved: number; readable: number }>;
+}
+
+/** Who is working, in a few words: each name once with how many share it, the most first, then
+ *  how many more ("Claude Code ×2, conduit, 3 more"). */
+export function workingWords(open: Pick<OpenSession, 'project' | 'client'>[], shown = 2): string {
+  const by = new Map<string, number>();
+  for (const s of open) {
+    const name = s.project || clientName(s.client) || 'an assistant';
+    by.set(name, (by.get(name) ?? 0) + 1);
+  }
+  const names = [...by.entries()].sort((a, b) => b[1] - a[1]);
+  const said = names.slice(0, shown).map(([n, c]) => (c > 1 ? `${n} ×${c}` : n));
+  const rest = names.slice(shown).reduce((a, [, c]) => a + c, 0);
+  return [...said, ...(rest ? [`${rest} more`] : [])].join(', ');
 }
 
 const PANEL_NAMES: Record<string, string> = { db: 'DB', redis: 'Redis', kafka: 'Kafka', pulsar: 'Pulsar', logs: 'Logs', metrics: 'Metrics', config: 'Config', deploy: 'Deploy' };
@@ -65,7 +81,8 @@ export default function OverviewPage() {
   const looks = useLoad(() => call<Attention[]>('GET', '/tasks/attention'), ['tasks']);
   // a task asked about under "Needs a look" is not listed again as overdue
   const asked = new Set((looks.value ?? []).map((a) => a.task.id));
-  const open: OpenSession[] = s?.sessions ?? [];
+  // a connection that never made a call (a client's probe beside the one it works in) is not work
+  const open: OpenSession[] = (s?.sessions ?? []).filter((x) => x.calls > 0);
   const minute = useMinute();
   const active = open.filter((x) => !isIdle(x.lastAt, minute));
   const idle = open.length - active.length;
@@ -106,12 +123,12 @@ export default function OverviewPage() {
       )}
       {s && (
         <div className="ov-cards">
-          <Card label="In progress" n={s.inProgress.length} go="tasks" />
-          <Card label="Blocked" n={s.blocked.length} go="tasks" level={s.blocked.length ? 'bad' : undefined} />
-          <Card label="Overdue" n={s.overdue.length} go="tasks" level={s.overdue.length ? 'bad' : undefined} />
+          <Card label="In progress" n={s.counts.inProgress} go="tasks" show="in_progress" />
+          <Card label="Blocked" n={s.counts.blocked} go="tasks" show="blocked" level={s.counts.blocked ? 'bad' : undefined} />
+          <Card label="Overdue" n={s.counts.overdue} go="tasks" show="overdue" level={s.counts.overdue ? 'bad' : undefined} />
           <Card label="Waiting for you" n={s.inbox} go="inbox" level={s.blocking ? 'bad' : s.inbox ? 'warn' : undefined} note={s.blocking ? `${s.blocking} blocking` : undefined} />
-          <Card label="Working now" n={active.length} go="sessions" note={[active[0] && (active[0].project || active[0].client || 'an assistant'), idle && `${idle} idle`].filter(Boolean).join(' · ') || undefined} />
-          <Card label="Done this week" n={s.doneThisWeek} go="tasks" />
+          <Card label="Working now" n={active.length} go="sessions" note={[workingWords(active), idle && `${idle} idle`].filter(Boolean).join(' · ') || undefined} />
+          <Card label="Done this week" n={s.doneThisWeek} go="tasks" show="done_week" />
         </div>
       )}
       <NeedsALook load={looks} />
@@ -129,9 +146,10 @@ export default function OverviewPage() {
   );
 }
 
-function Card({ label, n, go, level, note }: { label: string; n: number; go: string; level?: 'bad' | 'warn'; note?: string }) {
+/** A number, opening its page on what it counts (`show`: the Tasks filter). */
+function Card({ label, n, go, show, level, note }: { label: string; n: number; go: string; show?: string; level?: 'bad' | 'warn'; note?: string }) {
   return (
-    <button type="button" className={`ov-card ${level ? `ov-${level}` : ''}`} onClick={() => openAiPage(go)}>
+    <button type="button" className={`ov-card ${level ? `ov-${level}` : ''}`} onClick={() => openAiPage(go, undefined, show)}>
       <span className="ov-n">{n}</span>
       <span className="ov-label">{label}</span>
       {note && <span className="ov-note">{note}</span>}

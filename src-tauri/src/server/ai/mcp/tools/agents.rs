@@ -7,7 +7,7 @@ use rmcp::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::server::ai::{assistant, mask, panel};
+use crate::server::ai::{assistant, panel};
 
 use crate::server::ai::mcp::answer::result;
 use crate::server::ai::mcp::Conduit;
@@ -60,15 +60,14 @@ impl Conduit {
             }
             Err(e) => return result(Err(e)),
         };
-        assistant::record(
-            "agent_get",
-            &format!("Took on the {} agent", agent.name),
-            true,
-            json!({ "agent": agent.name }),
-        );
-        result(Ok(
-            json!({ "agent": agent, "instructions": agent_instructions(&agent) }),
-        ))
+        assistant::record(&format!("Took on the {} agent", agent.name));
+        // no `tools`: every tool
+        let mut out = json!({ "agent": lean(json!(agent), &["id", "createdAt", "updatedAt"]) });
+        let instructions = agent_instructions(&agent);
+        if !instructions.is_empty() {
+            out["instructions"] = json!(instructions);
+        }
+        result(Ok(out))
     }
 
     #[tool(
@@ -82,7 +81,7 @@ impl Conduit {
     }
 
     #[tool(
-        description = "Propose a skill: a procedure for a kind of work (the tools, the steps in order, the pitfalls), which every session can follow and the user can call as a prompt. Steps to follow belong here, not in memory. Waits in the inbox for the user. One named or described like an existing skill is refused with its name: say what to change instead."
+        description = "Propose a skill: a procedure for a kind of work (the tools, the steps in order, the pitfalls), which every session can follow and the user can call as a prompt. Steps to follow belong here, not in Notes. Waits in the inbox for the user. One named or described like an existing skill, or like one still waiting, is refused with its name: say what to change instead."
     )]
     async fn skill_propose(
         &self,
@@ -90,21 +89,18 @@ impl Conduit {
     ) -> Result<CallToolResult, McpError> {
         let me = panel::current();
         let name = a.name.trim().to_lowercase();
-        if let Some(part) = [a.description.as_str(), a.body.as_str()]
-            .iter()
-            .find_map(|t| mask::secret_in_note(t))
-        {
-            return result(Err(format!("this part looks like it holds a secret: {part:?}. A skill never keeps one: say where the user keeps it")));
+        if let Err(e) = panel::refuse_secret(
+            [a.name.as_str(), a.description.as_str(), a.body.as_str()],
+            &me,
+        ) {
+            return result(Err(e));
         }
-        if let Some(s) = panel::agents::skills()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|s| {
-                s.name.eq_ignore_ascii_case(&name)
-                    || panel::alike::alike(&s.description, &a.description)
-            })
-        {
-            return result(Err(format!("a skill like this exists: {} ({}). Ask the user to change it in the AI panel's Skills, or propose one for a different kind of work", s.name, s.description)));
+        if let Err(e) = skill_name_ok(&name) {
+            return result(Err(e));
+        }
+        match skill_alike(&name, &a.description) {
+            Ok(None) => {}
+            Ok(Some(e)) | Err(e) => return result(Err(e)),
         }
         let draft = panel::agents::SkillDraft {
             name: Some(name.clone()),
@@ -117,13 +113,8 @@ impl Conduit {
             None,
             &me,
         );
-        if let Ok(id) = &r {
-            assistant::record(
-                "skill_propose",
-                &format!("Proposed the skill {name}"),
-                true,
-                json!({ "proposal": id }),
-            );
+        if r.is_ok() {
+            assistant::record(&format!("Proposed the skill {name}"));
         }
         result(r.map(|id| json!({ "proposed": id, "status": "waiting for the user in the inbox" })))
     }
@@ -136,13 +127,76 @@ impl Conduit {
         Parameters(a): Parameters<NameOnly>,
     ) -> Result<CallToolResult, McpError> {
         result(panel::agents::skill(&a.name).and_then(|s| {
-            s.map(|s| json!(s))
+            s.map(|s| lean(json!(s), &["id", "createdAt", "updatedAt"]))
                 .ok_or_else(|| format!("there is no skill named {}", a.name))
         }))
     }
 }
 
-/// The words a skill is offered under as a prompt (a slash command in Claude Code).
+/// A skill's name as `skill_propose` takes it: lowercase words (letters, digits) joined by `-`,
+/// at most 60 characters, so it reads as its prompt `skill-<name>`.
+fn skill_name_ok(name: &str) -> Result<(), String> {
+    let words_ok = !name.is_empty()
+        && name.split('-').all(|w| {
+            !w.is_empty()
+                && w.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        });
+    if !words_ok || name.chars().count() > 60 {
+        return Err(format!(
+            "a skill's name is lowercase words joined by - (like sls-log-triage), at most 60 characters; not {name:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Why a proposed skill is refused as one there already: a skill, or a proposal still waiting,
+/// with the same name or a description in other words. Refused here, at once, rather than when
+/// the user approves it (where a second one of a name cannot be saved).
+fn skill_alike(name: &str, description: &str) -> Result<Option<String>, String> {
+    let same =
+        |n: &str, d: &str| n.eq_ignore_ascii_case(name) || panel::alike::alike(d, description);
+    if let Some(s) = panel::agents::skills()?
+        .into_iter()
+        .find(|s| same(&s.name, &s.description))
+    {
+        return Ok(Some(format!("a skill like this exists: {} ({}). Ask the user to change it in the AI panel's Skills, or propose one for a different kind of work", s.name, s.description)));
+    }
+    let waiting = panel::inbox::list(&Default::default())?
+        .into_iter()
+        .find(|it| {
+            it.status == "open"
+                && it.body["type"] == "skill.create"
+                && same(
+                    it.body["draft"]["name"].as_str().unwrap_or_default(),
+                    it.body["draft"]["description"].as_str().unwrap_or_default(),
+                )
+        });
+    Ok(waiting.map(|it| {
+        format!(
+            "a skill like this waits for the user's yes already ({}, {}): take it back with inbox_withdraw to propose it again",
+            it.id,
+            it.body["draft"]["name"].as_str().unwrap_or_default()
+        )
+    }))
+}
+
+/// An item as the assistant reads it, lean like a task (`task_whole`): without the fields named
+/// (an id beside its name, when it was made) and without any that say nothing (null, "", []).
+pub(super) fn lean(mut v: Value, drop: &[&str]) -> Value {
+    if let Some(o) = v.as_object_mut() {
+        for k in drop {
+            o.remove(*k);
+        }
+        o.retain(|_, x| {
+            !(x.is_null()
+                || x.as_str().is_some_and(str::is_empty)
+                || x.as_array().is_some_and(Vec::is_empty))
+        });
+    }
+    v
+}
+
 /// The user's instructions for an agent: global, its own, and those of the topics it works on.
 fn agent_instructions(agent: &panel::agents::Agent) -> Vec<Value> {
     let mut all = panel::rules::instructions_for(None, Some(&agent.name));
@@ -154,4 +208,51 @@ fn agent_instructions(agent: &panel::agents::Agent) -> Vec<Value> {
         }
     }
     all
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::server::ai::panel::{self, tasks::tests::fresh, Actor};
+    use serde_json::json;
+
+    #[test]
+    fn a_proposed_skill_is_refused_at_once_when_badly_named_or_like_one_there_or_waiting() {
+        // Arrange
+        let _g = fresh();
+        panel::inbox::propose(
+            "Skill: sls-log-triage",
+            json!({ "type": "skill.create", "draft": { "name": "sls-log-triage", "description": "Find why a pod restarted from its SLS logs" } }),
+            None,
+            &Actor::assistant(),
+        )
+        .unwrap();
+        // Act / Assert: the name's shape
+        for bad in ["SLS triage", "sls_triage", "-sls", "sls--triage", ""] {
+            assert!(super::skill_name_ok(bad).is_err(), "{bad}");
+        }
+        assert!(super::skill_name_ok("sls-log-triage2").is_ok());
+        // like one still waiting: by its name, or its description in other words
+        let e = super::skill_alike("sls-log-triage", "anything")
+            .unwrap()
+            .unwrap();
+        assert!(e.contains("waits for the user's yes"), "{e}");
+        assert!(super::skill_alike(
+            "pod-restarts",
+            "find why a pod restarted from its SLS logs."
+        )
+        .unwrap()
+        .is_some());
+        assert!(super::skill_alike("db-slow-queries", "Read slow queries")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn a_skill_or_agent_read_whole_has_no_id_dates_or_empty_fields() {
+        let v = super::lean(
+            json!({ "id": "u", "name": "reviewer", "steps": "", "skills": [], "tools": null, "createdAt": "x", "updatedAt": "y", "standards": "tests" }),
+            &["id", "createdAt", "updatedAt"],
+        );
+        assert_eq!(v, json!({ "name": "reviewer", "standards": "tests" }));
+    }
 }

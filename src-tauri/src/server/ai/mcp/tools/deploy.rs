@@ -17,6 +17,7 @@ use crate::server::ai::mcp::Conduit;
 pub(super) struct RolloutReadArgs {
     /// A Deploy target's name, from `connections` (under `deploy`); it must allow you to read.
     #[serde(alias = "target")]
+    #[schemars(extend("aliases" = ["target"]))]
     pub(super) connection: String,
 }
 
@@ -24,6 +25,7 @@ pub(super) struct RolloutReadArgs {
 pub(super) struct CiReadArgs {
     /// A CI source's name, from `connections` (under `ci`); it must allow you to read.
     #[serde(alias = "source")]
+    #[schemars(extend("aliases" = ["source"]))]
     pub(super) connection: String,
     /// A pipeline's id: its recent runs. Left out: the source's pipelines.
     pipeline: Option<String>,
@@ -42,6 +44,7 @@ pub(super) struct DeployPrepareArgs {
     /// The Deploy target's or CI source's name, from `connections` (under `deploy` or `ci`); it
     /// must allow you to read.
     #[serde(alias = "name")]
+    #[schemars(extend("aliases" = ["name"]))]
     pub(super) connection: String,
     /// rollout: "restart", "scale", "rollback", "pause" or "resume"; ci: "trigger", "cancel" or "rerun".
     action: String,
@@ -96,14 +99,13 @@ impl Conduit {
         &self,
         Parameters(a): Parameters<RolloutReadArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let detail = json!({ "target": a.connection });
         let saved = match assistant::readable(assistant::DEPLOY_TARGETS, "Deploy", &a.connection) {
             Ok(s) => s,
-            Err(e) => return refused("rollout_read", e, detail),
+            Err(e) => return refused("rollout_read", e),
         };
         let t: crate::server::operate::kube::Target = match serde_json::from_value(saved) {
             Ok(t) => t,
-            Err(e) => return refused("rollout_read", e.to_string(), detail),
+            Err(e) => return refused("rollout_read", e.to_string()),
         };
         match crate::server::operate::kube::read_once(&t).await {
             Ok(out) => {
@@ -111,22 +113,12 @@ impl Conduit {
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
-                assistant::record(
-                    "rollout_read",
-                    &format!("Read the rollout of {} ({state})", a.connection),
-                    true,
-                    detail,
-                );
+                assistant::record(&format!("Read the rollout of {} ({state})", a.connection));
                 result(Ok(for_ai(out)))
             }
             Err(e) => {
                 let e = crate::server::operate::kube::without_kubeconfig_path(&t, &e);
-                assistant::record(
-                    "rollout_read",
-                    &format!("Could not read {}: {e}", a.connection),
-                    false,
-                    detail,
-                );
+                assistant::record(&format!("Could not read {}: {e}", a.connection));
                 result(Err(e))
             }
         }
@@ -139,11 +131,9 @@ impl Conduit {
         &self,
         Parameters(a): Parameters<CiReadArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let detail =
-            json!({ "source": a.connection, "pipeline": a.pipeline, "run": a.run, "job": a.job });
         let saved = match assistant::readable(assistant::CI_SOURCES, "CI", &a.connection) {
             Ok(s) => s,
-            Err(e) => return refused("ci_read", e, detail),
+            Err(e) => return refused("ci_read", e),
         };
         let job = a.job.as_deref().filter(|j| !j.is_empty());
         let run = a.run.as_deref().filter(|r| !r.is_empty());
@@ -159,16 +149,11 @@ impl Conduit {
                         format!("the log of job {j} of run {r} in {}", a.connection)
                     }
                 };
-                assistant::record("ci_read", &format!("Read {what}"), true, detail);
+                assistant::record(&format!("Read {what}"));
                 result(Ok(for_ai(out)))
             }
             Err(e) => {
-                assistant::record(
-                    "ci_read",
-                    &format!("Could not read {}: {e}", a.connection),
-                    false,
-                    detail,
-                );
+                assistant::record(&format!("Could not read {}: {e}", a.connection));
                 result(Err(e))
             }
         }
@@ -189,13 +174,12 @@ impl Conduit {
                 return refused(
                     "deploy_prepare",
                     format!("kind is rollout or ci, not {other}"),
-                    detail,
                 )
             }
         };
         let saved = match assistant::readable(key, what, &a.connection) {
             Ok(s) => s,
-            Err(e) => return refused("deploy_prepare", e, detail),
+            Err(e) => return refused("deploy_prepare", e),
         };
         // a Jenkins job is started by its parameters alone; the others on a branch or tag
         let needs_ref = saved["provider"] != "jenkins";
@@ -223,7 +207,6 @@ impl Conduit {
             return refused(
                 "deploy_prepare",
                 format!("{} {} needs {m}", a.kind, a.action),
-                detail,
             );
         }
         // GitLab's retry runs the failed and cancelled jobs again, never the whole pipeline: the
@@ -231,11 +214,7 @@ impl Conduit {
         let mut detail = detail;
         if a.kind == "ci" && a.action == "rerun" && saved["provider"] == "gitlab" {
             if a.failed_only == Some(false) {
-                return refused(
-                    "deploy_prepare",
-                    "GitLab re-runs only a pipeline's failed and cancelled jobs: prepare the rerun with failed_only true, or a trigger on its branch for a whole new run".into(),
-                    detail,
-                );
+                return refused("deploy_prepare", "GitLab re-runs only a pipeline's failed and cancelled jobs: prepare the rerun with failed_only true, or a trigger on its branch for a whole new run".into());
             }
             detail["failedOnly"] = json!(true);
         }
@@ -287,12 +266,12 @@ impl Conduit {
                     }
                     kept.insert(id.clone(), c);
                 }
-                assistant::record("deploy_prepare", &summary, true, detail);
+                assistant::record(&summary);
                 result(Ok(
                     json!({ "id": id, "status": "shown in the Deploy panel; the user confirms it or not. read_result says whether they did; watch (source rollout or ci) with `after` set to this id waits for their answer, then for the rollout or run this change starts" }),
                 ))
             }
-            Err(e) => refused("deploy_prepare", e, detail),
+            Err(e) => refused("deploy_prepare", e),
         }
     }
 }

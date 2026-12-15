@@ -14,15 +14,25 @@
 //! token, `connect` the Connect page's routes, `instructions` and `prompts` the texts, `news` what
 //! an answer brings besides its data, `answer` how an answer leaves, and `tools/` the tools by area.
 
+mod alive;
 mod answer;
+mod args;
 mod auth;
 mod connect;
+mod hook;
 mod instructions;
 mod news;
 mod prompts;
 mod tools;
 
 pub use connect::info_routes;
+pub use hook::routes as hook_routes;
+
+/// Whether a tool's answer is masked as notes (see `news::answers_notes`), for the masking tests.
+#[cfg(test)]
+pub(crate) fn answers_notes_for_test(tool: &str) -> bool {
+    answers_notes(tool)
+}
 
 use std::sync::Arc;
 
@@ -32,9 +42,7 @@ use rmcp::{
     handler::server::router::tool::ToolRouter,
     model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
     tool_handler,
-    transport::streamable_http_server::{
-        session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
-    },
+    transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService},
     ErrorData as McpError, ServerHandler,
 };
 use serde_json::{json, Value};
@@ -43,9 +51,9 @@ use crate::server::ai::{mask, panel};
 
 use answer::mask_answer;
 use auth::require_token;
-use instructions::INSTRUCTIONS;
+use instructions::instructions;
 use news::{answers_notes, attention_news, inbox_news};
-use prompts::{tidy_prompt, CONTINUE, CONTINUE_TASK, START, WRAP_UP};
+use prompts::{continue_prompt, tidy_prompt, START, WRAP_UP};
 
 /// A tool as the assistant is given it: its schema without what tells it nothing (the JSON
 /// Schema dialect, `null` beside the type of a field that is optional anyway, a number's storage
@@ -61,10 +69,24 @@ fn slim_tool(mut t: rmcp::model::Tool) -> rmcp::model::Tool {
 }
 
 fn slim_schema(v: &mut Value) {
+    // a nested type's own doc repeats what the field that holds it says
+    if let Some(Value::Object(defs)) = v.get_mut("$defs") {
+        for d in defs.values_mut() {
+            if let Some(o) = d.as_object_mut() {
+                o.remove("description");
+            }
+        }
+    }
     match v {
         Value::Object(o) => {
+            // an unsigned number's floor: a negative one is refused by name anyway (`args`)
+            if o.get("minimum") == Some(&json!(0)) {
+                o.remove("minimum");
+            }
             o.remove("$schema");
             o.remove("format");
+            // older names stay readable without being offered
+            o.remove(args::ALIASES);
             // ["string", "null"] → "string": a field left out is the same as null here
             if let Some(Value::Array(types)) = o.get("type") {
                 let kept: Vec<Value> = types.iter().filter(|t| *t != "null").cloned().collect();
@@ -129,16 +151,59 @@ pub fn held_sessions() -> std::collections::HashSet<String> {
     HELD.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// The sessions whose client is there now: held by a connection that made a call (unless its
+/// stream to Conduit dropped: the client was killed or cut off), or with that stream open (a
+/// client that came back after Conduit restarted, not yet calling).
+pub(crate) fn live_sessions() -> std::collections::HashSet<String> {
+    let mut live = held_sessions();
+    for mcp in alive::WATCHED.dropped() {
+        if let Some(s) = panel::sessions::of_connection(&mcp) {
+            live.remove(&s);
+        }
+    }
+    for mcp in alive::WATCHED.streaming() {
+        if let Some(s) = panel::sessions::of_connection(&mcp) {
+            live.insert(s);
+        }
+    }
+    live
+}
+
+/// Close the connections whose client went away without closing them (see `alive`).
+pub async fn close_gone_connections() -> usize {
+    alive::WATCHED.close_gone().await
+}
+
+/// The sessions whose connection Conduit is closing because their client went away: they end
+/// as gone, not as closed by the client.
+static GONE: Lazy<std::sync::Mutex<std::collections::HashSet<String>>> =
+    Lazy::new(Default::default);
+
+fn mark_gone(session: &str) {
+    GONE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(session.to_string());
+}
+
 /// The connection went: its session ends, unless Conduit is
 /// quitting, when it waits for its assistant to come back.
 impl Drop for SessionSlot {
     fn drop(&mut self) {
         if let Some(s) = self.id.lock().unwrap_or_else(|e| e.into_inner()).take() {
             HELD.lock().unwrap_or_else(|e| e.into_inner()).remove(&s);
+            // what it was told once is told again to whatever comes back, and not kept meanwhile
+            instructions::forget(&s);
+            tools::briefing::forget(&s);
+            let gone = GONE.lock().unwrap_or_else(|e| e.into_inner()).remove(&s);
             if panel::sessions::quitting() {
                 return;
             }
-            if let Err(e) = panel::sessions::end(&s) {
+            let why = if gone {
+                panel::sessions::Ended::Gone
+            } else {
+                panel::sessions::Ended::Closed
+            };
+            if let Err(e) = panel::sessions::end_as(&s, why) {
                 eprintln!("ai panel: session {s} could not be ended ({e})");
             }
         }
@@ -218,16 +283,24 @@ impl rmcp::transport::streamable_http_server::session::store::SessionStore for K
 
 impl Conduit {
     /// This connection's session: made with its first call, named after the client; the one it
-    /// was before, when it comes back after Conduit restarted (`mcp`: its connection's id).
+    /// was before, when it comes back after Conduit restarted (`mcp`: its connection's id), or
+    /// when its client process (`pid`, see [`client_pid`]) connects anew while its session is
+    /// held by no connection: the same process, so the same session. One Conduit ended on its own
+    /// while this connection still holds it is taken back (see `sessions::reopen`).
     fn session(
         &self,
         client: &str,
         who: &panel::rules::TokenIdentity,
         mcp: Option<&str>,
+        pid: Option<u32>,
     ) -> Option<String> {
         let mut s = self.session.id.lock().unwrap_or_else(|e| e.into_inner());
         if s.is_none() {
-            let before = mcp.and_then(panel::sessions::of_connection);
+            let before = mcp.and_then(panel::sessions::of_connection).or_else(|| {
+                pid.and_then(|p| {
+                    panel::sessions::of_client(p, who.token_id.as_deref(), &held_sessions())
+                })
+            });
             let id = match before {
                 Some(id) => {
                     eprintln!("ai panel: session {id} carries on");
@@ -242,6 +315,9 @@ impl Conduit {
                     if let Some(m) = mcp {
                         panel::sessions::link_connection(m, &id);
                     }
+                    if let Some(p) = pid {
+                        panel::sessions::set_client_pid(&id, p);
+                    }
                     HELD.lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(id.clone());
@@ -253,6 +329,7 @@ impl Conduit {
             if !client.is_empty() {
                 panel::sessions::set_client(id, client);
             }
+            panel::sessions::reopen(id);
         }
         s.clone()
     }
@@ -273,16 +350,16 @@ impl Conduit {
             .peer_info()
             .map(|i| {
                 let c = &i.client_info;
-                format!("{} {}", c.title.as_deref().unwrap_or(&c.name), c.version)
+                client_label(c.title.as_deref().unwrap_or(&c.name), &c.version)
             })
             .unwrap_or_default();
-        let mcp = context
-            .extensions
-            .get::<axum::http::request::Parts>()
+        let parts = context.extensions.get::<axum::http::request::Parts>();
+        let mcp = parts
             .and_then(|p| p.headers.get("mcp-session-id"))
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let session = self.session(client.trim(), &who, mcp.as_deref());
+        let pid = parts.and_then(|p| client_pid(&p.headers));
+        let session = self.session(client.trim(), &who, mcp.as_deref(), pid);
         (who, session)
     }
 
@@ -345,10 +422,51 @@ impl Conduit {
             }
             Err(_) => None,
         };
-        if let Some(name) = root.and_then(|r| project_name(&r.uri, r.name.as_deref())) {
-            panel::sessions::set_project(session, &name);
+        if let Some(r) = root {
+            if let Some(name) = project_name(&r.uri, r.name.as_deref()) {
+                panel::sessions::set_project(session, &name, project_path(&r.uri).as_deref());
+            }
         }
     }
+}
+
+/// A client as it calls itself, with its version (`Claude Code 2.1.283`): the version once,
+/// when its name already ends with it.
+fn client_label(name: &str, version: &str) -> String {
+    let (name, version) = (name.trim(), version.trim());
+    if version.is_empty() || name.ends_with(&format!(" {version}")) || name == version {
+        name.to_string()
+    } else {
+        format!("{name} {version}")
+    }
+}
+
+/// The header naming the client's process: Claude Code's pid, added by its headers helper
+/// (`conduit-hook.sh headers`) to every request of its connection, and sent by the hooks it runs
+/// (see docs/AI.md, "Carrying on across sessions"). What ties a hook to the session it is about.
+pub(crate) const CLIENT_PID: &str = "x-conduit-client-pid";
+
+/// The client's process, as `headers` name it (see [`CLIENT_PID`]); none when it is not a pid.
+pub(crate) fn client_pid(headers: &axum::http::HeaderMap) -> Option<u32> {
+    headers
+        .get(CLIENT_PID)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|p| *p > 1)
+}
+
+/// A project's folder from its root (`file:///Users/j/My%20Project/` → `/Users/j/My Project`):
+/// what a hook names it by (the folder Claude Code runs in). None for a root that is no file.
+fn project_path(uri: &str) -> Option<String> {
+    let path = uri.strip_prefix("file://")?;
+    let path = percent_encoding::percent_decode_str(path)
+        .decode_utf8_lossy()
+        .into_owned();
+    let path = path.trim_end_matches('/');
+    (!path.is_empty()).then(|| path.to_string())
 }
 
 /// A project's name from its root: the root's own name, or its folder's.
@@ -469,14 +587,24 @@ impl ServerHandler for Conduit {
 
     async fn call_tool(
         &self,
-        request: rmcp::model::CallToolRequestParams,
+        mut request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
         let (who, session) = self.caller(&context);
         self.note_project(&context, session.as_deref()).await;
         let tool = request.name.to_string();
+        // what clients add that is no parameter (`_meta`, a dummy): out before the record, the
+        // check and the tool alike
+        if let (Some(t), Some(a)) = (self.tool_router.get(&tool), request.arguments.as_mut()) {
+            args::drop_ignored(&t.input_schema, a);
+        }
         // what it sent, as the assistant sent it (secrets masked), for the record
         let args = mask::mask_for_ai(Value::Object(request.arguments.clone().unwrap_or_default()));
+        // counted as running from before its session is checked until it is recorded (dropped at
+        // the end of this function): a session whose first call is still running is not taken for
+        // an empty probe and deleted, and the user ending it at that moment cannot slip between
+        // the check and the record
+        let _running = panel::sessions::CallRunning::start(session.as_deref());
         let refusal = refusal_for(&tool, session.as_deref(), &who);
         let record = |ok: bool, summary: &str, text: &str, ms: u128| {
             panel::sessions::record(&panel::sessions::Call {
@@ -494,6 +622,16 @@ impl ServerHandler for Conduit {
         if let Some(why) = refusal {
             record(false, &format!("Refused: {why}"), &why, 0);
             return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+        }
+        // one rule for every tool: what it does not take, or takes in another shape, is refused
+        // by name before it runs (see `args`)
+        if let Some(t) = self.tool_router.get(&tool) {
+            let given = request.arguments.clone().unwrap_or_default();
+            if let Err(why) = args::check(&tool, &t.input_schema, &given) {
+                let why = mask::mask_text_for_ai(&why);
+                record(false, &why, &why, 0);
+                return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+            }
         }
         let actor = panel::Actor::Assistant {
             session: session.clone(),
@@ -569,6 +707,24 @@ impl ServerHandler for Conduit {
             Err(e) => record(false, &e.message, &e.message, ms),
         }
         out
+    }
+
+    /// The handshake, as rmcp makes it, with the instructions for this connection: with an
+    /// agent's token, only the rules about the tools that agent may use.
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::InitializeResult, McpError> {
+        context.peer.set_peer_info(request.clone());
+        let mut info = self.negotiate_initialize(&request)?;
+        let (who, _) = self.caller_so_far(&context);
+        if who.agent.is_some() {
+            // an agent that is gone is refused at its first call; meanwhile told every rule
+            let allowed = agent_tools(&who).ok().flatten();
+            info.instructions = Some(instructions(who.agent.as_deref(), allowed.as_deref()));
+        }
+        Ok(info)
     }
 
     /// The protocol before 2026-07-28 only. There a connection is one session, one conversation
@@ -706,9 +862,12 @@ impl ServerHandler for Conduit {
                 .and_then(|t| t.as_str())
                 .map(str::trim)
                 .filter(|t| !t.is_empty());
-            match task {
-                Some(t) => CONTINUE_TASK.replace("{task}", t),
-                None => CONTINUE.to_string(),
+            match continue_prompt(task, session.as_deref()) {
+                Ok(text) => text,
+                Err(why) => {
+                    record(false, &why, &why);
+                    return Err(McpError::invalid_params(why, None));
+                }
             }
         } else {
             match panel::agents::skill_prompts()
@@ -745,22 +904,101 @@ impl ServerHandler for Conduit {
                 .build(),
         )
         .with_server_info(Implementation::new("conduit", env!("CARGO_PKG_VERSION")))
-        .with_instructions(INSTRUCTIONS)
+        .with_instructions(instructions(None, None))
+    }
+
+    /// Conduit offers tools and prompts, no resources; a client that asks anyway (Claude Code
+    /// does) gets an empty list rather than a bare "resources/list" error.
+    async fn list_resources(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListResourcesResult, McpError> {
+        Ok(rmcp::model::ListResourcesResult::default())
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListResourceTemplatesResult, McpError> {
+        Ok(rmcp::model::ListResourceTemplatesResult::default())
+    }
+
+    async fn read_resource(
+        &self,
+        request: rmcp::model::ReadResourceRequestParams,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceResponse, McpError> {
+        Err(McpError::invalid_params(
+            format!("Conduit has no resource {}: what it holds is read with its tools (briefing, get, task_list, note_list)", request.uri),
+            None,
+        ))
     }
 }
 
 pub fn routes() -> Router {
-    // a connection idle this long is closed, and its session ends.
-    // An assistant is often idle for a long while (the user reads, thinks, is away), so it is
-    // long; a client that goes away without saying so shows as idle meanwhile.
-    let mut sessions = LocalSessionManager::default();
-    sessions.session_config.keep_alive = Some(std::time::Duration::from_secs(8 * 3600));
+    // connections idle for hours close (see `alive::WATCHED`); one whose client went away
+    // without saying so closes once its stream has been gone a while (`close_gone_connections`)
     let mut config = StreamableHttpServerConfig::default().enforce_origin_validation();
     config.session_store = Some(Arc::new(KeptConnections));
-    let service = StreamableHttpService::new(|| Ok(Conduit::new()), Arc::new(sessions), config);
+    let limit = config.max_request_body_bytes;
+    let service = StreamableHttpService::new(|| Ok(Conduit::new()), alive::WATCHED.clone(), config);
     Router::new()
         .nest_service("/mcp", service)
+        .layer(middleware::from_fn_with_state(limit, read_whole_body))
         .layer(middleware::from_fn(require_token))
+}
+
+/// An MCP message is read to its end before it is answered, a too-large one too. rmcp answers
+/// 413 once its limit is passed and stops reading; the connection then closes with the rest
+/// unread, and the client, still sending, gets a reset (`write ECONNRESET`) instead of the
+/// answer. Past `limit` the rest is read and dropped, up to 64 MB (the cap the rest of the server
+/// reads to), so a client cannot hold the server with an endless body.
+async fn read_whole_body(
+    axum::extract::State(limit): axum::extract::State<usize>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    use axum::{http::StatusCode, response::IntoResponse};
+    use futures_util::StreamExt;
+    const DRAIN: usize = 64 * 1024 * 1024;
+    let too_large = || {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "the request is too large: a message to Conduit's MCP server may be at most {} MB",
+                limit / (1024 * 1024)
+            ),
+        )
+            .into_response()
+    };
+    let (parts, body) = request.into_parts();
+    let mut stream = body.into_data_stream();
+    let mut kept = bytes::BytesMut::new();
+    let mut total = 0usize;
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            return (StatusCode::BAD_REQUEST, "the request body was cut off").into_response();
+        };
+        total += chunk.len();
+        if total > DRAIN {
+            return too_large();
+        }
+        if total <= limit {
+            kept.extend_from_slice(&chunk);
+        } else if !kept.is_empty() {
+            kept = bytes::BytesMut::new();
+        }
+    }
+    if total > limit {
+        return too_large();
+    }
+    next.run(axum::extract::Request::from_parts(
+        parts,
+        axum::body::Body::from(kept.freeze()),
+    ))
+    .await
 }
 
 #[cfg(test)]
@@ -814,6 +1052,47 @@ mod tests {
         );
     }
 
+    // every session carries every listed tool's schema: the prepare tools' once took 4.5K, 4.2K
+    // and 3.8K (now about 3.4K, 3.3K, 3.0K); what each field takes in detail is in conduit_guide
+    // (the panel's), not here
+    #[test]
+    fn the_prepare_tools_schemas_stay_small() {
+        for t in super::Conduit::new().tool_router.list_all() {
+            if !["http_prepare", "grpc_prepare", "ws_prepare"].contains(&t.name.as_ref()) {
+                continue;
+            }
+            let slim = super::slim_tool(t.clone());
+            let size = serde_json::to_string(&*slim.input_schema).unwrap().len()
+                + slim.description.as_deref().map_or(0, str::len);
+            assert!(size <= 3500, "{} takes {size} bytes", t.name);
+        }
+    }
+
+    #[test]
+    fn a_client_is_named_with_its_version_once() {
+        assert_eq!(
+            client_label("Claude Code", "2.1.283"),
+            "Claude Code 2.1.283"
+        );
+        assert_eq!(
+            client_label("Claude Code 2.1.283", "2.1.283"),
+            "Claude Code 2.1.283"
+        );
+        assert_eq!(client_label("cursor", ""), "cursor");
+    }
+
+    #[test]
+    fn a_client_process_is_named_by_a_pid_and_nothing_else() {
+        let mut h = axum::http::HeaderMap::new();
+        assert_eq!(client_pid(&h), None);
+        h.insert(CLIENT_PID, "4242".parse().unwrap());
+        assert_eq!(client_pid(&h), Some(4242));
+        for bad in ["", "0", "1", "-3", "42x", "99999999999"] {
+            h.insert(CLIENT_PID, bad.parse().unwrap());
+            assert_eq!(client_pid(&h), None, "{bad}");
+        }
+    }
+
     #[test]
     fn a_session_reads_as_its_project_folder() {
         assert_eq!(
@@ -825,6 +1104,59 @@ mod tests {
             Some("Conduit app")
         );
         assert_eq!(super::project_name("file:///", None), None);
+    }
+
+    /// A too-large message is read to its end before the 413, so the client gets the answer and
+    /// not a reset; one within the limit reaches rmcp whole, however it was split.
+    #[tokio::test]
+    async fn a_too_large_message_is_read_to_its_end_and_answered_413() {
+        use axum::{body::Body, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route(
+                "/mcp",
+                post(|b: axum::body::Bytes| async move { b.len().to_string() }),
+            )
+            .layer(middleware::from_fn_with_state(1024, super::read_whole_body));
+        // `chunks` pieces of 300 bytes; `sent` counts the ones the server pulled
+        let send = |chunks: usize, sent: Arc<AtomicUsize>| {
+            let body = Body::from_stream(futures_util::stream::iter((0..chunks).map(move |_| {
+                sent.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(vec![b'x'; 300])
+            })));
+            app.clone()
+                .oneshot(axum::http::Request::post("/mcp").body(body).unwrap())
+        };
+        let read = |r: axum::response::Response| async {
+            let status = r.status();
+            let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        };
+        let sent = Arc::new(AtomicUsize::new(0));
+        let (status, body) = read(send(3, sent.clone()).await.unwrap()).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "900"));
+        // 100 × 300 bytes against a 1 KB limit: every piece read, then the answer
+        let sent = Arc::new(AtomicUsize::new(0));
+        let (status, body) = read(send(100, sent.clone()).await.unwrap()).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(body.contains("too large"), "{body}");
+        assert_eq!(sent.load(Ordering::SeqCst), 100, "the rest was left unread");
+        // past the 64 MB drain cap reading stops: still a 413
+        let sent = Arc::new(AtomicUsize::new(0));
+        let big = Body::from_stream(futures_util::stream::iter((0..80).map({
+            let sent = sent.clone();
+            move |_| {
+                sent.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(vec![b'x'; 1024 * 1024])
+            }
+        })));
+        let r = app
+            .oneshot(axum::http::Request::post("/mcp").body(big).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(sent.load(Ordering::SeqCst) < 80);
     }
 
     /// The whole path a client takes: the guard, the token check, then rmcp answering
@@ -869,11 +1201,26 @@ mod tests {
             .await
             .unwrap();
         let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
-        let answer = app.oneshot(post(list, session.as_deref())).await.unwrap();
+        let answer = app
+            .clone()
+            .oneshot(post(list, session.as_deref()))
+            .await
+            .unwrap();
         let body = axum::body::to_bytes(answer.into_body(), 1 << 20)
             .await
             .unwrap();
-        let text = String::from_utf8_lossy(&body);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        // a client that asks for resources gets none, not a bare "resources/list" error
+        let res = r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#;
+        let answer = app.oneshot(post(res, session.as_deref())).await.unwrap();
+        let body = axum::body::to_bytes(answer.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let res = String::from_utf8_lossy(&body);
+        assert!(
+            res.contains(r#""resources":[]"#) && !res.contains("error"),
+            "{res}"
+        );
         for tool in [
             "briefing",
             "get",

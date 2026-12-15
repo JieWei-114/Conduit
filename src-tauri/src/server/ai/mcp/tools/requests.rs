@@ -19,27 +19,27 @@ use crate::server::text::counted;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct HttpPrepareArgs {
-    /// GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS or any other method (PURGE…). Default GET.
+    /// Any method (PURGE…). Default GET.
     method: Option<String>,
-    /// The full URL; `{{name}}` for an environment variable (connections) and anything secret.
+    /// The full http(s) URL, or one starting with `{{base}}`.
     url: String,
-    /// Name to value; a secret as `{{token}}`, never its value.
+    /// Name to value; a secret as `{{token}}`.
     headers: Option<BTreeMap<String, String>>,
-    /// The body as text; JSON is shown as JSON.
+    /// The body as text.
     body: Option<String>,
-    /// Query parameters, in order (or write them into the URL).
+    /// Query parameters, in order.
     query: Option<Vec<KeyValue>>,
-    /// json, text, form (fields in `form`) or none. Default: from the body.
+    /// json, text, form or none. Default: from the body.
     body_type: Option<String>,
-    /// Form fields, in order, when body_type is form.
+    /// Form fields, with body_type form.
     form: Option<Vec<KeyValue>>,
-    /// Milliseconds before the request is given up. Default 15000.
+    /// Default 15000.
     timeout_ms: Option<u64>,
     #[serde(flatten)]
     vars: VarsArgs,
-    /// One short line for the user: what this request is for.
+    /// One line for the user: what it is for.
     note: Option<String>,
-    /// Fields you could not fill, each marked red with your note for the user ("URL", "Body", a header's name).
+    /// Fields left for the user, marked red.
     needs: Option<Vec<FieldNeed>>,
 }
 
@@ -85,46 +85,45 @@ struct DiagPrepareArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct WsPrepareArgs {
-    /// websocket, socketio or sse. Default websocket.
+    /// websocket (default), socketio or sse.
     protocol: Option<String>,
-    /// wss:// or ws:// (WebSocket), the server's root such as https://host (Socket.IO), an
-    /// https:// stream (SSE).
+    /// ws(s):// for WebSocket; http(s):// for Socket.IO (the server's root) and SSE.
     url: String,
-    /// Handshake headers; a secret as `{{token}}`, never its value.
+    /// Handshake headers; a secret as `{{token}}`.
     headers: Option<BTreeMap<String, String>>,
-    /// SSE: GET (default), or POST and the like for a stream opened with a body.
+    /// SSE: GET (default) or POST…
     method: Option<String>,
-    /// SSE: the request body (JSON is sent as JSON), with a method other than GET.
+    /// SSE: the body, with a method other than GET.
     body: Option<String>,
-    /// WebSocket: subprotocols, comma-separated.
+    /// WebSocket: comma-separated.
     subprotocols: Option<String>,
-    /// WebSocket: the first frame to send, put in Message for the user to send.
+    /// WebSocket: the first frame, ready to send.
     message: Option<String>,
-    /// Socket.IO: the mount path (default /socket.io).
+    /// Socket.IO: default /socket.io.
     path: Option<String>,
-    /// Socket.IO: the namespace (default /).
+    /// Socket.IO: default /.
     namespace: Option<String>,
-    /// Socket.IO: extra query on the handshake (e.g. room=1).
+    /// Socket.IO: handshake query (room=1).
     query: Option<String>,
-    /// Socket.IO: the JSON of the CONNECT packet (its auth).
+    /// Socket.IO: the CONNECT packet's JSON.
     auth: Option<String>,
     /// Socket.IO: the event to emit.
     event: Option<String>,
-    /// Socket.IO: the event's JSON argument.
+    /// Socket.IO: its JSON argument.
     payload: Option<String>,
     #[serde(flatten)]
     vars: VarsArgs,
-    /// One short line for the user: what this connection is for.
+    /// One line for the user: what it is for.
     note: Option<String>,
-    /// Fields you could not fill, marked red for the user ("Headers", "Handshake query", …).
+    /// Fields left for the user, marked red.
     needs: Option<Vec<FieldNeed>>,
 }
 
 #[derive(Debug, Deserialize, serde::Serialize, schemars::JsonSchema)]
 struct KeyValue {
-    /// The name (a header's, a query parameter's, a metadata key).
+    /// The name.
     key: String,
-    /// Its value; `{{name}}` takes a variable.
+    /// Its value; `{{name}}` for a variable.
     value: String,
 }
 
@@ -132,43 +131,43 @@ struct KeyValue {
 /// just before it is sent.
 #[derive(Debug, Default, Deserialize, serde::Serialize, schemars::JsonSchema)]
 pub(super) struct VarsArgs {
-    /// Variables for this request only, over the environment's. A secret one gets no value from you: it is marked for the user.
+    /// This request's own variables; a secret one without a value.
     pub(super) variables: Option<Vec<VarArg>>,
-    /// Values a saved recipe (Utils, Recipe) works out before each send, e.g. a signature.
+    /// Values a saved recipe works out before each send (a signature).
     pub(super) computed: Option<Vec<ComputedArg>>,
-    /// Values saved into the active environment from a successful response, for the next request.
+    /// Values saved into the environment from a successful response.
     pub(super) extract: Option<Vec<ExtractArg>>,
-    /// The environment it is meant for (connections); another active one is marked for the user to switch.
+    /// The environment it is meant for.
     pub(super) environment: Option<String>,
 }
 
 #[derive(Debug, Deserialize, serde::Serialize, schemars::JsonSchema)]
 pub(super) struct VarArg {
-    /// Letters, digits, `_`, `-`, `.`.
+    /// Letters, digits, _ - .
     pub(super) name: String,
-    /// Its value; none for a secret (the user fills it).
+    /// None for a secret.
     value: Option<String>,
-    /// Masked, and kept out of history. Default false.
+    /// Default false.
     pub(super) secret: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, serde::Serialize, schemars::JsonSchema)]
 pub(super) struct ComputedArg {
-    /// The variable it fills (`{{name}}` in the request).
+    /// The variable it fills.
     name: String,
-    /// A recipe saved in Utils (by its name).
+    /// A saved recipe's name.
     recipe: String,
 }
 
 #[derive(Debug, Deserialize, serde::Serialize, schemars::JsonSchema)]
 pub(super) struct ExtractArg {
-    /// The environment variable to write.
+    /// The variable to write.
     name: String,
-    /// json (a path into the body) or header.
+    /// json or header.
     from: String,
-    /// A JSON path such as data.token, or a header's name.
+    /// A JSON path (data.token) or a header's name.
     path: String,
-    /// Kept secret. Default false; always for a credential (token, password, Authorization, Set-Cookie).
+    /// Default false; always for a credential.
     secret: Option<bool>,
 }
 
@@ -238,57 +237,119 @@ pub(super) fn vars_problem(v: &VarsArgs) -> Option<String> {
     None
 }
 
+/// What is wrong with a prepared request's address, if anything: the full URL (or one whose base
+/// is a `{{variable}}`) in one of the schemes the tab speaks.
+fn url_problem(url: &str, schemes: &[&str]) -> Option<String> {
+    let u = url.trim();
+    if u.starts_with("{{") {
+        return None;
+    }
+    let lower = u.to_ascii_lowercase();
+    let rest = schemes
+        .iter()
+        .find_map(|s| lower.strip_prefix(&format!("{s}://")));
+    let bad = match rest {
+        None => true,
+        Some(r) => r.is_empty() || r.starts_with('/') || u.contains(char::is_whitespace),
+    };
+    let names: Vec<String> = schemes.iter().map(|s| format!("{s}://")).collect();
+    bad.then(|| {
+        format!(
+            "url {u:?} is no full address: write it whole ({}host/path), or start it with a {{{{variable}}}} that holds the base",
+            names.join(" or ")
+        )
+    })
+}
+
+/// The first part of a prepared request that holds what looks like a secret, as a refusal: the
+/// assistant writes none (it is shown, kept in history and read back), so it goes in as a
+/// `{{name}}` variable the user fills. A header with a credential's name (Authorization,
+/// X-Api-Key, Cookie) counts when its value, past a scheme word (Bearer, Basic), is shaped like
+/// one, so a placeholder (`Bearer TOKEN_HERE`, `<token>`) stays; anything else when it reads as
+/// one wherever it stands (a JWT, `password=…`, a token known by its prefix).
+fn secret_problem<'a>(
+    headers: impl IntoIterator<Item = (&'a String, &'a String)>,
+    parts: impl IntoIterator<Item = (String, Option<&'a str>)>,
+) -> Option<String> {
+    // worded without `name: value` pairs, which masking would blank on the way out
+    let steer = |at: &str, part: &str| {
+        format!(
+            "{at} looks like it holds a secret (a password, a token, a key): {part:?}. Never write one: write {{{{name}}}} there, add that variable marked secret and without a value, and name the field in needs, for the user to fill"
+        )
+    };
+    for (k, v) in headers {
+        if mask::credential_field(k) {
+            let value = v.trim();
+            let token = match value.split_once(char::is_whitespace) {
+                Some((scheme, rest)) if scheme.chars().all(|c| c.is_ascii_alphabetic()) => {
+                    rest.trim()
+                }
+                _ => value,
+            };
+            if !token.contains("{{") && mask::secret_shaped_value(token) {
+                let shown: String = token.chars().take(4).collect();
+                return Some(steer(&format!("header {k}"), &format!("{shown}…")));
+            }
+            continue;
+        }
+        if let Some(part) = mask::secret_in_note(v) {
+            return Some(steer(&format!("header {k}"), &part));
+        }
+    }
+    parts.into_iter().find_map(|(at, text)| {
+        let part = mask::secret_in_note(text?)?;
+        Some(steer(&at, &part))
+    })
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct GrpcPrepareArgs {
-    /// "reflection": ask a server that has reflection for its methods (direct only).
-    /// "proto": use .proto files from a folder on this machine.
+    /// reflection (direct only) or proto (.proto files in a folder here).
     source: String,
-    /// "direct": native gRPC to host:port. "gateway": gRPC-Web through an HTTP gateway (proto
-    /// only). Default direct.
+    /// direct (default) or gateway (gRPC-Web, proto only).
     transport: Option<String>,
-    /// Direct: the server's host.
+    /// Direct: the host.
     host: Option<String>,
-    /// Direct: the server's port.
+    /// Direct: the port.
     port: Option<String>,
-    /// Direct: true for no TLS (a local server, a port-forward). Default true, as in the panel.
+    /// Direct: no TLS. Default true.
     plaintext: Option<bool>,
-    /// Direct over TLS: true to accept any certificate (a self-signed dev server).
+    /// Direct, TLS: accept any certificate.
     skip_verify: Option<bool>,
-    /// Direct: the host name to ask for (`:authority`, TLS name) when it differs from host.
+    /// Direct: `:authority` when not the host.
     authority: Option<String>,
     /// Gateway: the base URL.
     base: Option<String>,
-    /// Gateway: the path prefix put before /package.Service/Method.
+    /// Gateway: path before /pkg.Service/Method.
     prefix: Option<String>,
-    /// Proto: the folder holding the .proto files.
+    /// Proto: the folder.
     root: Option<String>,
-    /// Proto: the .proto file, relative to that folder.
+    /// Proto: the file, relative to it.
     proto: Option<String>,
-    /// The method, "package.Service/Method" ("Service/Method" also works).
+    /// package.Service/Method.
     method: String,
-    /// Metadata name to value; `{{name}}` for anything secret.
+    /// Metadata, name to value; a secret as `{{token}}`.
     headers: Option<BTreeMap<String, String>>,
-    /// The request message as JSON (proto3 JSON names); with .proto files protobuf text
-    /// (`name: "value"`) also works.
+    /// The message as JSON (protobuf text with proto).
     body: Option<String>,
-    /// Direct: "grpc" (default) or "connect".
+    /// Direct: grpc (default) or connect.
     protocol: Option<String>,
-    /// Gateway: "proto" (default) or "json" on the wire.
+    /// Gateway: proto (default) or json.
     encoding: Option<String>,
-    /// Milliseconds before the call is given up. Default 15000.
+    /// Default 15000.
     timeout_ms: Option<u64>,
     #[serde(flatten)]
     vars: VarsArgs,
-    /// One short line for the user: what this call is for.
+    /// One line for the user: what it is for.
     note: Option<String>,
-    /// Fields you could not fill, each marked red with your note ("Request body", a metadata name…).
+    /// Fields left for the user, marked red.
     needs: Option<Vec<FieldNeed>>,
 }
 
 #[tool_router(router = requests_router, vis = "pub(crate)")]
 impl Conduit {
     #[tool(
-        description = "Open an HTTP request in a new HTTP tab for the user to check and send. Secrets go in as `{{name}}` variables the user fills."
+        description = "Open an HTTP request in a new HTTP tab for the user to check and send. Secrets go in as `{{name}}` variables the user fills, never as values. conduit_guide HTTP says what each field takes."
     )]
     async fn http_prepare(
         &self,
@@ -301,7 +362,6 @@ impl Conduit {
             return refused(
                 "http_prepare",
                 format!("method {method:?} is not one word of letters (GET, PURGE…)"),
-                json!({ "url": a.url }),
             );
         }
         if let Some(t) = a
@@ -312,11 +372,28 @@ impl Conduit {
             return refused(
                 "http_prepare",
                 format!("body_type {t:?}: json, text, form or none"),
-                json!({ "url": a.url }),
             );
         }
-        if let Some(why) = vars_problem(&a.vars) {
-            return refused("http_prepare", why, json!({ "url": a.url }));
+        let pairs = |kv: &Option<Vec<KeyValue>>, what: &str| -> Vec<(String, Option<String>)> {
+            kv.iter()
+                .flatten()
+                .map(|x| (format!("{what} {}", x.key), Some(x.value.clone())))
+                .collect()
+        };
+        let mut parts = pairs(&a.query, "query parameter");
+        parts.extend(pairs(&a.form, "form field"));
+        parts.push(("url".into(), Some(a.url.clone())));
+        parts.push(("body".into(), a.body.clone()));
+        let problem = url_problem(&a.url, &["http", "https"])
+            .or_else(|| vars_problem(&a.vars))
+            .or_else(|| {
+                secret_problem(
+                    a.headers.iter().flatten(),
+                    parts.iter().map(|(at, t)| (at.clone(), t.as_deref())),
+                )
+            });
+        if let Some(why) = problem {
+            return refused("http_prepare", why);
         }
         let data = json!({
             "method": method,
@@ -334,12 +411,12 @@ impl Conduit {
         let summary = format!("Prepared {method} {}", a.url);
         match assistant::prepare("http", data.clone()) {
             Ok(id) => {
-                assistant::record("http_prepare", &summary, true, data);
+                assistant::record(&summary);
                 result(Ok(
                     json!({ "id": id, "status": "opened in the HTTP panel; the user checks it and presses Send" }),
                 ))
             }
-            Err(e) => refused("http_prepare", e, data),
+            Err(e) => refused("http_prepare", e),
         }
     }
 
@@ -361,14 +438,12 @@ impl Conduit {
             return refused(
                 "webhook_prepare",
                 "give the status, the content type, the headers, the delay or the body".into(),
-                data,
             );
         }
         if let Some(s) = a.status.filter(|s| !(100..=599).contains(s)) {
             return refused(
                 "webhook_prepare",
                 format!("status {s}: give one from 100 to 599"),
-                data,
             );
         }
         if let Some(Err(e)) = a
@@ -376,7 +451,7 @@ impl Conduit {
             .as_deref()
             .map(crate::server::protocols::webhook::check_content_type)
         {
-            return refused("webhook_prepare", e, data);
+            return refused("webhook_prepare", e);
         }
         if let Some(Err(e)) = headers
             .iter()
@@ -384,56 +459,44 @@ impl Conduit {
             .map(|(k, v)| crate::server::protocols::webhook::check_header(k, v))
             .find(Result::is_err)
         {
-            return refused("webhook_prepare", e, data);
+            return refused("webhook_prepare", e);
         }
         if let Some(d) = a.delay_ms.filter(|d| *d > 60_000) {
             return refused(
                 "webhook_prepare",
                 format!("delay_ms {d}: give one from 0 to 60000"),
-                data,
             );
         }
         match assistant::prepare("webhook", data.clone()) {
             Ok(id) => {
-                assistant::record(
-                    "webhook_prepare",
-                    "Prepared the webhook's canned response",
-                    true,
-                    json!({ "status": a.status, "contentType": a.content_type }),
-                );
+                assistant::record("Prepared the webhook's canned response");
                 result(Ok(
                     json!({ "id": id, "status": "filled in the Webhook panel, Canned response; the user checks it and presses Save response" }),
                 ))
             }
-            Err(e) => refused("webhook_prepare", e, data),
+            Err(e) => refused("webhook_prepare", e),
         }
     }
 
     #[tool(
-        description = "The latest webhook calls already captured, newest first, without waiting (needs AI can read on the Webhook panel); secrets masked, each body cut to 4 KB. To wait for one, watch."
+        description = "The latest webhook calls already captured, newest first, without waiting (needs AI can read on the Webhook panel); secrets masked, each body (decoded when it came gzip, deflate, br or zstd) cut to 4 KB; path is readable (an escaped /, ?, # or % kept escaped), rawPath as it arrived. To wait for one, watch."
     )]
     async fn webhook_read(
         &self,
         Parameters(a): Parameters<WebhookReadArgs>,
     ) -> Result<CallToolResult, McpError> {
         let contains = a.contains.filter(|c| !c.is_empty());
-        let detail = json!({ "count": a.count, "contains": contains });
         if let Err(e) = assistant::webhook_readable() {
-            return refused("webhook_read", e, detail);
+            return refused("webhook_read", e);
         }
         let (calls, kept) = crate::server::protocols::webhook::recent(
             a.count.unwrap_or(5).clamp(1, 20),
             contains.as_deref(),
         );
-        assistant::record(
-            "webhook_read",
-            &format!(
-                "Read {} of the captured webhook calls",
-                counted(calls.len(), "call")
-            ),
-            true,
-            detail,
-        );
+        assistant::record(&format!(
+            "Read {} of the captured webhook calls",
+            counted(calls.len(), "call")
+        ));
         result(Ok(for_ai(json!({ "calls": calls, "kept": kept }))))
     }
 
@@ -486,7 +549,7 @@ impl Conduit {
             other => Some(format!("check {other:?}: tcp, tls, dns or health")),
         };
         if let Some(why) = bad {
-            return refused("diag_prepare", why, json!({ "check": a.check }));
+            return refused("diag_prepare", why);
         }
         let data =
             json!({ "check": a.check, "host": host, "port": port, "urls": urls, "note": a.note });
@@ -500,22 +563,17 @@ impl Conduit {
         };
         match assistant::prepare("diag", data.clone()) {
             Ok(id) => {
-                assistant::record(
-                    "diag_prepare",
-                    &format!("Prepared a {} check of {what}", a.check),
-                    true,
-                    data,
-                );
+                assistant::record(&format!("Prepared a {} check of {what}", a.check));
                 result(Ok(
                     json!({ "id": id, "status": "opened in the Diag panel; the user presses Check; read_result gives the result" }),
                 ))
             }
-            Err(e) => refused("diag_prepare", e, data),
+            Err(e) => refused("diag_prepare", e),
         }
     }
 
     #[tool(
-        description = "Open a WebSocket, Socket.IO or SSE connection in a new WS/SSE tab for the user to connect: WebSocket with its first `message` ready, Socket.IO with an `event` and `payload`, SSE receive-only (a `method` and `body` for POST streams). Secrets go in as `{{name}}` variables. read_result gives the tab's state and latest messages (masked), refreshed while it stays open."
+        description = "Open a WebSocket, Socket.IO or SSE connection in a new WS/SSE tab for the user to connect: WebSocket with its first `message` ready, Socket.IO with an `event` and `payload`, SSE receive-only (a `method` and `body` for POST streams). Secrets go in as `{{name}}` variables. read_result gives the tab's state and latest messages (masked), refreshed while it stays open. conduit_guide WS/SSE says what each field takes."
     )]
     async fn ws_prepare(
         &self,
@@ -530,27 +588,41 @@ impl Conduit {
                 return refused(
                     "ws_prepare",
                     format!("protocol {other:?}: websocket, socketio or sse"),
-                    json!({ "url": a.url }),
                 );
             }
         };
         if mode != "sse" && (a.method.is_some() || a.body.is_some()) {
-            return refused(
-                "ws_prepare",
-                "method and body are for sse only".into(),
-                json!({ "url": a.url }),
-            );
+            return refused("ws_prepare", "method and body are for sse only".into());
         }
         if a.vars.extract.as_ref().is_some_and(|x| !x.is_empty()) {
             return refused(
                 "ws_prepare",
                 "extract is for http_prepare and grpc_prepare: a stream has no single response"
                     .into(),
-                json!({ "url": a.url }),
             );
         }
-        if let Some(why) = vars_problem(&a.vars) {
-            return refused("ws_prepare", why, json!({ "url": a.url }));
+        let schemes: &[&str] = match mode {
+            "ws" => &["ws", "wss"],
+            "sio" => &["http", "https", "ws", "wss"],
+            _ => &["http", "https"],
+        };
+        let problem = url_problem(&a.url, schemes)
+            .or_else(|| vars_problem(&a.vars))
+            .or_else(|| {
+                secret_problem(
+                    a.headers.iter().flatten(),
+                    [
+                        ("url".to_string(), Some(a.url.as_str())),
+                        ("body".to_string(), a.body.as_deref()),
+                        ("message".to_string(), a.message.as_deref()),
+                        ("query".to_string(), a.query.as_deref()),
+                        ("auth".to_string(), a.auth.as_deref()),
+                        ("payload".to_string(), a.payload.as_deref()),
+                    ],
+                )
+            });
+        if let Some(why) = problem {
+            return refused("ws_prepare", why);
         }
         let data = json!({
             "mode": mode,
@@ -572,22 +644,17 @@ impl Conduit {
         });
         match assistant::prepare("ws", data.clone()) {
             Ok(id) => {
-                assistant::record(
-                    "ws_prepare",
-                    &format!("Prepared a {protocol} connection to {}", a.url),
-                    true,
-                    data,
-                );
+                assistant::record(&format!("Prepared a {protocol} connection to {}", a.url));
                 result(Ok(
                     json!({ "id": id, "status": "opened in the WS/SSE panel; the user connects and sends; read_result gives the tab's messages" }),
                 ))
             }
-            Err(e) => refused("ws_prepare", e, data),
+            Err(e) => refused("ws_prepare", e),
         }
     }
 
     #[tool(
-        description = "Open a gRPC call in a new gRPC tab for the user to check and send (by reflection, or from .proto files, direct or through a gateway)."
+        description = "Open a gRPC call in a new gRPC tab for the user to check and send (by reflection, or from .proto files, direct or through a gateway). Secrets as `{{name}}` variables. conduit_guide gRPC says what each field takes."
     )]
     async fn grpc_prepare(
         &self,
@@ -632,9 +699,21 @@ impl Conduit {
                     _ => Some(format!("method {m:?}: write it as package.Service/Method")),
                 }
             })
-            .or_else(|| vars_problem(&a.vars));
+            .or_else(|| vars_problem(&a.vars))
+            .or_else(|| {
+                a.base
+                    .as_deref()
+                    .and_then(|b| url_problem(b, &["http", "https"]))
+                    .map(|e| e.replacen("url", "base", 1))
+            })
+            .or_else(|| {
+                secret_problem(
+                    a.headers.iter().flatten(),
+                    [("body".to_string(), a.body.as_deref())],
+                )
+            });
         if let Some(why) = bad {
-            return refused("grpc_prepare", why, json!({ "method": a.method }));
+            return refused("grpc_prepare", why);
         }
         let data = json!({
             "source": a.source,
@@ -666,10 +745,10 @@ impl Conduit {
         };
         match assistant::prepare("grpc", data.clone()) {
             Ok(id) => {
-                assistant::record("grpc_prepare", &summary, true, data);
+                assistant::record(&summary);
                 result(Ok(json!({ "id": id, "status": status })))
             }
-            Err(e) => refused("grpc_prepare", e, data),
+            Err(e) => refused("grpc_prepare", e),
         }
     }
 }
@@ -702,6 +781,90 @@ mod tests {
             .map(|x| x.secret == Some(true))
             .collect();
         assert_eq!(secret, [true, true, true, false]);
+    }
+
+    // http_prepare took url "not a url" and opened a tab that could never send
+    #[test]
+    fn a_prepared_address_is_a_full_url_or_starts_with_a_variable() {
+        let http = ["http", "https"];
+        assert_eq!(
+            super::url_problem("https://api.example.com/v1", &http),
+            None
+        );
+        assert_eq!(super::url_problem("{{base_url}}/orders", &http), None);
+        assert_eq!(super::url_problem("HTTP://localhost:8080", &http), None);
+        for bad in [
+            "not a url",
+            "api.example.com/v1",
+            "https://",
+            "https:///x",
+            "ftp://h",
+            "https://h/a b",
+        ] {
+            assert!(
+                super::url_problem(bad, &http).is_some(),
+                "{bad:?} let through"
+            );
+        }
+        assert_eq!(super::url_problem("wss://h/socket", &["ws", "wss"]), None);
+    }
+
+    // a token written into a header went into the tab, its history and the session's record:
+    // the assistant is steered to a {{variable}} the user fills, as everywhere else it writes
+    #[test]
+    fn a_secret_written_into_a_prepared_request_is_refused() {
+        let _g = crate::server::ai::panel::tasks::tests::fresh();
+        let h =
+            |k: &str, v: &str| std::collections::BTreeMap::from([(k.to_string(), v.to_string())]);
+        let none = || -> [(String, Option<&str>); 0] { [] };
+        let e =
+            super::secret_problem(&h("Authorization", "Bearer 8f2c41d0a9b7e6"), none()).unwrap();
+        assert!(
+            e.contains("header Authorization") && e.contains("{{name}}"),
+            "{e}"
+        );
+        assert!(
+            !e.contains("8f2c41d0a9b7e6"),
+            "the refusal repeats the secret: {e}"
+        );
+        assert!(super::secret_problem(&h("X-Api-Key", "k7Hq2mZ9pLx4"), none()).is_some());
+        assert_eq!(
+            super::secret_problem(&h("Authorization", "Bearer {{token}}"), none()),
+            None
+        );
+        assert_eq!(
+            super::secret_problem(&h("Content-Type", "application/json"), none()),
+            None
+        );
+        // a placeholder for the user is no secret
+        assert_eq!(
+            super::secret_problem(&h("Authorization", "Bearer TOKEN_HERE"), none()),
+            None
+        );
+        assert_eq!(
+            super::secret_problem(&h("X-Api-Key", "<your key>"), none()),
+            None
+        );
+        assert!(
+            super::secret_problem(&h("Authorization", "Basic dXNlcjpwYXNzd29yZDEy"), none())
+                .is_some()
+        );
+        // the refusal survives masking on its way out: nothing in it turned into •••
+        assert_eq!(crate::server::ai::mask::mask_text_for_ai(&e), e);
+        let body = [("body".to_string(), Some(r#"{"password":"hunter2-Xy9"}"#))];
+        assert!(super::secret_problem(&h("a", "b"), body).is_some());
+        let body = [("body".to_string(), Some(r#"{"password":"{{password}}"}"#))];
+        assert_eq!(super::secret_problem(&h("a", "b"), body), None);
+        // a value after `“`, `–` or `…` once panicked here and the call never answered
+        for text in [
+            "password: “Zq7$kd9-Lm2”",
+            "password=–Zq7kd9Lm2x",
+            "token: …Zq7kd9Lm2x…",
+        ] {
+            let e = super::secret_problem(&h("a", "b"), [("body".to_string(), Some(text))])
+                .unwrap_or_else(|| panic!("not refused: {text}"));
+            assert!(!e.contains("Zq7"), "{e}");
+        }
     }
 
     #[test]

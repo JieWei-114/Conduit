@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useFlash } from '../../hooks/useFlash';
 import { SaveAs } from '../../components/SaveAs';
-import { useArmedConfirm } from '../../hooks/useArmedConfirm';
+import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { AiReadToggle, Empty, FeedRow, LongField, PanelHead, ReqTabs, Section, persistLater } from '../../components/ui';
 import { Outcome, OutcomeView } from '../../components/AttemptLog';
 import type { AttemptError, AttemptLog } from '../../lib/types';
@@ -13,6 +13,7 @@ import { plural } from '../../lib/text';
 import { dropKey, useStreamTabs } from '../streams/useStreamTabs';
 import { ConnectButton, LiveFeed, StreamStatus } from '../streams/LiveFeed';
 import { ViewTabs } from '../streams/ViewTabs';
+import { parsePairs } from '../streams/pairs';
 
 const SEND_KEY = navigator.platform.includes('Mac') ? '⌘↵' : 'Ctrl↵';
 
@@ -161,6 +162,10 @@ interface Group {
   protocolType: string;
   members: { clientId: string; host: string; assigned: { topic: string; partitions: number[] }[] }[];
   topics: string[];
+  /** 'committed': no live members, so the topics are those it committed offsets on */
+  topicsFrom?: 'committed';
+  /** why its topics are not known (not looked up, or the offsets could not be read) */
+  topicsNote?: string;
 }
 interface LagRow {
   topic: string;
@@ -216,15 +221,9 @@ function parseStreamError(data: string | undefined): { msg?: string; detail?: At
   return { msg: data };
 }
 
-/** Headers typed one `name: value` per line, in order: a name may come twice. */
-function parseHeaders(text: string): [string, string][] {
-  const h: [string, string][] = [];
-  for (const line of text.split('\n')) {
-    const i = line.indexOf(':');
-    if (i > 0) h.push([line.slice(0, i).trim(), line.slice(i + 1).trim()]);
-  }
-  return h;
-}
+/** Headers typed one `name: value` per line, in order: a name may come twice; a line that is not
+ *  one blocks Publish rather than being left out. */
+const parseHeaders = (text: string) => parsePairs(text, { what: 'Header', unique: false });
 function loadJson<T>(key: string, fallback: T): T {
   try {
     return JSON.parse(localStorage.getItem(key) ?? 'null') ?? fallback;
@@ -335,6 +334,8 @@ export default function KafkaPanel() {
   const [groupOutcome, setGroupOutcome] = useState<Outcome | undefined>();
   const [lagOutcome, setLagOutcome] = useState<Outcome | undefined>();
   const [lagGroup, setLagGroup] = useState('');
+  // the topic the lag was measured on (the tab's topic then): another tab's is not this one's
+  const [lagTopic, setLagTopic] = useState('');
 
   const armed = useArmedConfirm();
 
@@ -364,9 +365,11 @@ export default function KafkaPanel() {
       return;
     }
     setTopics(loadTopics(conn.brokers));
-    // another cluster's groups are not this one's
+    // another cluster's groups are not this one's, nor the lag measured there
     setGroupList(null);
     setLag(null);
+    setLagGroup('');
+    setLagTopic('');
     setGroupOutcome(undefined);
     setLagOutcome(undefined);
   }, [conn.brokers]);
@@ -447,7 +450,14 @@ export default function KafkaPanel() {
   if (active.ai && aiConn && aiConn.brokers.trim() !== conn.brokers.trim()) publishRisks.push(`these are not ${active.ai.conn}'s brokers`);
   const partitionText = active.partition.trim();
   const partitionBad = partitionText !== '' && !/^\d+$/.test(partitionText);
-  const publishBlock = !active.topic.trim() ? 'Enter a topic first.' : partitionBad ? 'The partition is a whole number, or blank.' : '';
+  const headerRead = parseHeaders(active.headers);
+  const publishBlock = !active.topic.trim()
+    ? 'Enter a topic first.'
+    : partitionBad
+      ? 'The partition is a whole number, or blank.'
+      : headerRead.problems.length
+        ? `${headerRead.problems[0]}.`
+        : '';
 
   const produce = async () => {
     const id = active.id;
@@ -462,7 +472,7 @@ export default function KafkaPanel() {
         ...cfg(),
         topic,
         key: active.key,
-        headers: parseHeaders(active.headers),
+        headers: headerRead.pairs,
         value: active.valueNull ? null : active.value,
         valueBase64: !active.valueNull && active.valueBase64,
         partition: partitionText === '' ? null : Number(partitionText),
@@ -524,12 +534,13 @@ export default function KafkaPanel() {
     setGroupOutcome(settle(r, r.ok ? plural(r.groups.length, 'group') : ''));
     if (r.ok) setGroupList(r.groups);
   };
-  const loadLag = async (group: string) => {
+  const loadLag = async (group: string, on = active.topic.trim()) => {
+    const topic = on;
     setLagGroup(group);
+    setLagTopic(topic);
     setLag(null);
     setLagOutcome({ ok: true, busy: true, text: `Reading the offsets of ${group}…` });
     const ctl = startOp('lag');
-    const topic = active.topic.trim();
     const r = await post('group-lag', { ...cfg(), group, topics: topic ? [topic] : [] }, ctl.signal);
     delete aborts.current.lag;
     if (r.cancelled) return setLagOutcome({ ok: false, text: 'Cancelled: the answer was not waited for.' });
@@ -647,7 +658,7 @@ export default function KafkaPanel() {
               onMouseLeave={armed.disarm}
               onBlur={armed.disarm}
             >
-              {armed.showsArmed('delete') ? 'Confirm delete' : 'Delete'}
+              {armed.showsArmed('delete') ? confirmLabel('delete') : 'Delete'}
             </button>
           </div>
           {picked && conns.some((c) => c.name === picked) && (
@@ -813,9 +824,23 @@ export default function KafkaPanel() {
             </div>
             <div className="hint">The key picks the partition, so records with the same key stay in order. A partition typed here wins.</div>
             <label htmlFor="kafka-headers">Headers</label>
-            <textarea id="kafka-headers" rows={2} value={active.headers} spellCheck={false} placeholder="trace-id: abc" onChange={(e) => setA('headers', e.target.value)} />
-            <div className="hint">
-              Per-record metadata, one <code>name: value</code> per line; a name may come twice.
+            <textarea
+              id="kafka-headers"
+              rows={2}
+              value={active.headers}
+              spellCheck={false}
+              placeholder="trace-id: abc"
+              aria-invalid={headerRead.problems.length > 0}
+              onChange={(e) => setA('headers', e.target.value)}
+            />
+            <div className={`hint ${headerRead.problems.length ? 'text-bad' : ''}`}>
+              {headerRead.problems.length ? (
+                headerRead.problems.join('. ') + '.'
+              ) : (
+                <>
+                  Per-record metadata, one <code>name: value</code> per line; a name may come twice.
+                </>
+              )}
             </div>
             <label htmlFor="kafka-value">Value</label>
             <textarea
@@ -858,14 +883,14 @@ export default function KafkaPanel() {
                   onMouseLeave={armed.disarm}
                   onBlur={armed.disarm}
                 >
-                  {armed.showsArmed('publish') ? 'Confirm publish' : 'Publish'}
+                  {armed.showsArmed('publish') ? confirmLabel('publish', conn.brokers.trim()) : 'Publish'}
                 </button>
               )}
               <span className={`hint m-0 ${publishRisks.length && !publishBlock ? 'text-warn' : ''}`}>
                 {publishBlock ||
                   (publishRisks.length ? (
                     <>
-                      To {conn.brokers.trim()}: {publishRisks.join('; ')}. {armed.showsArmed('publish') ? 'Press again to publish.' : 'Publish asks twice.'}
+                      To {conn.brokers.trim()}: {publishRisks.join('; ')}. {armed.showsArmed('publish') ? '' : 'Publish asks twice.'}
                     </>
                   ) : (
                     <>
@@ -924,7 +949,10 @@ export default function KafkaPanel() {
                           <td>{g.name}</td>
                           <td className={g.state === 'Empty' || g.state === 'Dead' ? 'text-warn' : undefined}>{g.state || '-'}</td>
                           <td>{g.members.length}</td>
-                          <td>{g.topics.join(', ') || '-'}</td>
+                          <td className={g.topics.length ? undefined : 'cell-null'} title={g.topicsFrom === 'committed' ? 'No live members: the topics it has committed offsets on' : g.topicsNote}>
+                            {g.topics.length ? g.topics.join(', ') : g.topicsNote ? 'unknown' : 'none'}
+                            {g.topicsFrom === 'committed' && g.topics.length > 0 && <span className="faint"> (committed)</span>}
+                          </td>
                           <td className="nowrap">
                             <button className="btn-secondary btn-sm" disabled={!!lagOutcome?.busy} onClick={() => loadLag(g.name)} title={`Committed offsets and lag of ${g.name}`}>
                               Lag
@@ -941,7 +969,10 @@ export default function KafkaPanel() {
             {lagGroup && (
               <div className="mt-3">
                 <div className="inline">
-                  <b className="break">Lag of {lagGroup}</b>
+                  <b className="break">
+                    Lag of {lagGroup}
+                    {lagTopic && <span className="faint"> on {lagTopic}</span>}
+                  </b>
                   {lag && <span className={`badge ${lag.totalLag > 0 ? 'badge-warn' : 'badge-ok'}`}>total {lag.totalLag}</span>}
                   <span className="spacer" />
                   {lagOutcome?.busy ? (
@@ -949,7 +980,7 @@ export default function KafkaPanel() {
                       Cancel
                     </button>
                   ) : (
-                    <button className="btn-ghost btn-sm" onClick={() => loadLag(lagGroup)}>
+                    <button className="btn-ghost btn-sm" title={lagTopic ? `Measure ${lagGroup} on ${lagTopic} again` : `Measure ${lagGroup} again`} onClick={() => loadLag(lagGroup, lagTopic)}>
                       Refresh
                     </button>
                   )}
@@ -961,8 +992,8 @@ export default function KafkaPanel() {
                     compact
                     title="No committed offsets"
                     hint={
-                      active.topic.trim()
-                        ? `${lagGroup} has no live members and no offsets committed on ${active.topic.trim()}.`
+                      lagTopic
+                        ? `${lagGroup} has no live members and no offsets committed on ${lagTopic}.`
                         : `${lagGroup} has no live members and no committed offsets: set this tab's topic to measure it there.`
                     }
                   />
@@ -1037,11 +1068,25 @@ export default function KafkaPanel() {
                 <label className="m-0" htmlFor="kafka-start-partition">
                   Partition
                 </label>
-                <input id="kafka-start-partition" className="w-sm" inputMode="numeric" value={active.startPartition} onChange={(e) => editConsumeField('startPartition', e.target.value)} />
+                <input
+                  id="kafka-start-partition"
+                  className="w-sm"
+                  inputMode="numeric"
+                  aria-label="Partition to start in"
+                  value={active.startPartition}
+                  onChange={(e) => editConsumeField('startPartition', e.target.value)}
+                />
                 <label className="m-0" htmlFor="kafka-start-offset">
                   Offset
                 </label>
-                <input id="kafka-start-offset" className="grow" inputMode="numeric" value={active.startOffset} onChange={(e) => editConsumeField('startOffset', e.target.value)} />
+                <input
+                  id="kafka-start-offset"
+                  className="grow"
+                  inputMode="numeric"
+                  aria-label="Offset to start at"
+                  value={active.startOffset}
+                  onChange={(e) => editConsumeField('startOffset', e.target.value)}
+                />
               </div>
             )}
             <div className="hint">
@@ -1127,7 +1172,7 @@ export default function KafkaPanel() {
               onFilter={(v) => setFeedFilter((f) => ({ ...f, [active.id]: v }))}
               match={(m, q) => (m.payload ?? '').toLowerCase().includes(q) || (m.key ?? '').toLowerCase().includes(q) || JSON.stringify(m.headers ?? []).toLowerCase().includes(q)}
               record={(m) => (
-                <FeedRow key={`${m.partition}-${m.offset}-${m.at}`} channel={recordChannel(m)} at={m.at} text={m.payload ?? ''} pretty={m.payloadEncoding !== 'base64'} meta={recordMeta(m)} copy />
+                <FeedRow key={`${m.partition}-${m.offset}-${m.at}`} channel={recordChannel(m)} at={m.at} text={m.payload ?? ''} pretty={m.payloadEncoding !== 'base64'} meta={recordMeta(m)} copy clip />
               )}
               emptyHint={
                 cs === 'live' ? (

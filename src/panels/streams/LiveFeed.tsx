@@ -34,7 +34,8 @@ export function StreamStatus({ state, consuming, connectBlock, secrets }: { stat
     <>
       <div className="inline mt-2">
         <ConnPill state={cs} text={streamText(state)} />
-        <span className="hint m-0">{!consuming && connectBlock ? connectBlock : 'Other tabs keep streaming in the background.'}</span>
+        {/* only while this tab streams: after a disconnect or a failure it would read as if it still did */}
+        <span className="hint m-0">{!consuming && connectBlock ? connectBlock : cs === 'live' ? 'Other tabs keep streaming in the background.' : ''}</span>
       </div>
       {cs === 'error' && <OutcomeView o={{ ok: false, text: state?.msg, detail: state?.detail, log: state?.log }} secrets={secrets} />}
     </>
@@ -79,10 +80,11 @@ export function LiveFeed<R extends object>({
   const filtering = !!filter.trim();
   const shown = filterFeed(entries, filter, match);
   const count = entries.filter(isFeedRecord).length;
+  const matching = shown.filter(isFeedRecord).length;
   return (
     <>
       <div className="feed-head">
-        <span className="count">{filtering ? `${shown.filter(isFeedRecord).length} / ${count} ${noun}s` : plural(count, noun)}</span>
+        <span className="count">{filtering ? `${matching} / ${plural(count, noun)}` : plural(count, noun)}</span>
         {dropped > 0 && (
           <span className="count" title="The feed keeps the newest 200 entries">
             · {dropped} older dropped
@@ -98,6 +100,9 @@ export function LiveFeed<R extends object>({
         </button>
       </div>
       {notes}
+      {filtering && matching === 0 && count > 0 && (
+        <Empty className="mt-3" compact title={`No ${noun}s match`} hint={`None of the ${plural(count, noun)} received contains “${filter.trim()}”. New ones that do appear here.`} />
+      )}
       <div className="feed">
         {shown.map((m, i) =>
           isFeedWarning(m) ? (

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { appendQuery, joinUrl } from './url';
+import { appendQuery, joinUrl, readableQuery } from './url';
 
 describe('joinUrl', () => {
   it('joins with exactly one slash however the parts are written', () => {
@@ -40,5 +40,16 @@ describe('appendQuery', () => {
 
   it('returns the URL untouched for an empty query', () => {
     expect(appendQuery('http://h/p#x', '')).toBe('http://h/p#x');
+  });
+});
+
+describe('readableQuery', () => {
+  it('decodes text but keeps what would read as a separator escaped', () => {
+    expect(readableQuery('name=%E5%BC%A0&q=a+b')).toBe('name=张&q=a b');
+    // one pair whose value holds & and =, not two pairs; a literal + and % stay told apart
+    expect(readableQuery('a=x%26b%3Dc&p=1%2B1%25&h=%23x')).toBe('a=x%26b%3Dc&p=1%2B1%25&h=%23x');
+    expect(readableQuery('nl=a%0Ab')).toBe('nl=a%0Ab');
+    // bytes that are not UTF-8 are left as they came
+    expect(readableQuery('bad=%FF&ok=%41')).toBe('bad=%FF&ok=A');
   });
 });

@@ -5,6 +5,7 @@ import { parseJson, stringifyJson } from '../lib/json';
 import { isSensitiveHeader, maskDeep, maskHeaders, maskProtoText } from '../lib/share';
 import { maskSecrets, type Env, type RequestVars, type Var } from '../lib/vars';
 import { flagFromAssistant, removeFlagsOf } from './AiFlags';
+import { StreamSource } from '../lib/streams';
 
 /** What an AI assistant connected to Conduit does through it: requests it prepares, which open
  *  as new tabs for the user to send, and a list of everything it did. The server pushes both on
@@ -45,10 +46,10 @@ let onOpenPanel: ((panel: string) => string | null) | null = null;
 /** Start listening, once, for the whole app. `openPanel` brings a panel forward. */
 export function startAi(openPanel: (panel: string) => string | null) {
   onOpenPanel = openPanel;
-  let es: EventSource | null = null;
+  let es: StreamSource | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const connect = () => {
-    es = new EventSource('/api/ai/events');
+    es = new StreamSource('/api/ai/events');
     es.onmessage = (e) => {
       let m: any;
       try {
@@ -66,6 +67,7 @@ export function startAi(openPanel: (panel: string) => string | null) {
             // opened where it belongs without taking the user away from what they are doing: the
             // panel's tab counts it, and a notice offers to go there
             const tag = { id: m.id, note: m.data?.note, needs: Array.isArray(m.data?.needs) ? m.data.needs : undefined, at: Date.now() };
+            keepOpened(m.id, { target: m.target, tag, data: m.data });
             handlers.get(m.target)!(tag, m.data);
             window.dispatchEvent(new CustomEvent<AiArrived>(AI_ARRIVED, { detail: { id: m.id, target: m.target, note: tag.note ?? null } }));
           })
@@ -81,7 +83,7 @@ export function startAi(openPanel: (panel: string) => string | null) {
     };
     // a stream the browser gave up on is opened again a few seconds later
     es.onerror = () => {
-      if (es?.readyState !== EventSource.CLOSED) return;
+      if (es?.readyState !== StreamSource.CLOSED) return;
       timer = setTimeout(connect, 3000);
     };
   };
@@ -91,6 +93,65 @@ export function startAi(openPanel: (panel: string) => string | null) {
     es?.close();
   };
 }
+
+/** What this window opened for the assistant that the user has not acted on yet, so a reload does
+ *  not lose it: panels that keep their tabs (HTTP, gRPC, WS/SSE, Kafka, Pulsar, DB) bring theirs
+ *  back themselves; the others (Diag, Webhook, Utils, Redis, Deploy) get it again from here. Kept
+ *  in sessionStorage: a reload keeps it, another window never sees it, so each item still opens
+ *  in one window only. An item goes once it is answered (its result reported), turned down, or let
+ *  go by its panel. */
+const OPENED_KEY = 'conduit.ai.opened.v1';
+/** At most this many are kept, the oldest dropped first (as the server keeps untaken ones). */
+const OPENED_MAX = 50;
+interface Opened {
+  target: AiTarget;
+  tag: AiTag;
+  data: unknown;
+}
+function readOpened(): Record<string, Opened> {
+  try {
+    const v = JSON.parse(sessionStorage.getItem(OPENED_KEY) ?? '{}');
+    return v && typeof v === 'object' ? v : {};
+  } catch {
+    return {};
+  }
+}
+function writeOpened(all: Record<string, Opened>) {
+  try {
+    sessionStorage.setItem(OPENED_KEY, JSON.stringify(all));
+  } catch {
+    /* storage refused (private mode, full): a reload then loses what was open, as before */
+  }
+}
+function keepOpened(id: string, item: Opened) {
+  const all = readOpened();
+  all[id] = item;
+  const ids = Object.keys(all).sort((a, b) => (all[a].tag.at ?? 0) - (all[b].tag.at ?? 0));
+  for (const old of ids.slice(0, Math.max(0, ids.length - OPENED_MAX))) delete all[old];
+  writeOpened(all);
+}
+function forgetOpened(id: string) {
+  const all = readOpened();
+  if (!(id in all)) return;
+  delete all[id];
+  writeOpened(all);
+}
+/** Ids a panel has held since this page loaded: one no longer held was let go, and is forgotten. */
+const seenHeld = new Set<string>();
+/** The panels given back what they had opened before the reload, since this page loaded. */
+const reopened = new Set<AiTarget>();
+/** What this window had opened in `target` before it was reloaded and the panel did not bring back
+ *  from its own saved tabs, opened again: when the panel is first there to take it (a panel that
+ *  mounts late, lazily, still gets its own), two frames on so one that keeps its tabs has said
+ *  which it holds. */
+function reopenKept(target: AiTarget) {
+  const holding = new Set(waiting.map((w) => w.id));
+  for (const [id, o] of Object.entries(readOpened())) {
+    if (o.target !== target || holding.has(id)) continue;
+    handlers.get(target)?.(o.tag, o.data);
+  }
+}
+const frames = (n: number): Promise<void> => new Promise((done) => (n ? requestAnimationFrame(() => void frames(n - 1).then(done)) : done()));
 
 /** A window event naming a prepared change that has been answered (in any window). */
 export const AI_RESOLVED = 'conduit:ai-resolved';
@@ -119,6 +180,9 @@ let waiting: AiWaiting[] = [];
 const waitingListeners = new Set<() => void>();
 function publishWaiting() {
   waiting = [...held.entries()].flatMap(([target, h]) => h.tags.map((t) => ({ ...t, target }))).sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
+  const now = new Set(waiting.map((w) => w.id));
+  for (const id of seenHeld) if (!now.has(id)) (seenHeld.delete(id), forgetOpened(id));
+  for (const id of now) seenHeld.add(id);
   waitingListeners.forEach((l) => l());
 }
 
@@ -165,6 +229,7 @@ export function aiOpen(target: AiTarget, id?: string) {
 /** The user turns down an item the assistant prepared: it is told, and the panel lets it go. */
 export function aiNotNow(id: string) {
   reportAiResult({ id }, DECLINED);
+  forgetOpened(id);
   removeFlagsOf(id);
   for (const h of held.values()) if (h.tags.some((t) => t.id === id)) h.drop(id);
 }
@@ -174,6 +239,10 @@ export function useAiPrepare(target: AiTarget, fn: (tag: AiTag, data: any) => vo
   const stable = useStableCallback(fn);
   useEffect(() => {
     handlers.set(target, stable);
+    if (!reopened.has(target)) {
+      reopened.add(target);
+      void frames(2).then(() => reopenKept(target));
+    }
     return () => {
       if (handlers.get(target) === stable) handlers.delete(target);
     };
@@ -188,6 +257,8 @@ export const PUT_BACK = { opened: false, error: 'the user put back what they had
 /** Report the result of a prepared request; `result` must already have its secrets masked.
  *  `live`: a stream's state, replaced by each newer report rather than settled by the first. */
 export function reportAiResult(tag: AiTag, result: unknown, live = false) {
+  // answered: nothing left to open again after a reload (a stream's live state is not an answer)
+  if (!live) forgetOpened(tag.id);
   fetch('/api/ai/result', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },

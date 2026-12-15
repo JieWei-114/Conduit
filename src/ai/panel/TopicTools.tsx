@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useArmedConfirm } from '../../hooks/useArmedConfirm';
+import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { call, type Topic } from './api';
 
 /** The topic shown, renamed, merged into another (its name given) or deleted: on the pages that
@@ -78,6 +78,7 @@ export function TopicTools({ name, topics, onRenamed, onDeleted, onError }: { na
           <button
             type="button"
             className={`btn-ghost btn-sm btn-danger ${del.showsArmed('d') ? 'btn-on' : ''}`}
+            onBlur={del.disarm}
             title="Its tasks and notes stay, without a topic; its instructions and summaries go"
             onClick={async () => {
               if (!del.isArmed('d')) return del.arm('d');
@@ -89,7 +90,7 @@ export function TopicTools({ name, topics, onRenamed, onDeleted, onError }: { na
               }
             }}
           >
-            {del.showsArmed('d') ? 'Click again: its tasks and notes stay, without a topic' : 'Delete topic'}
+            {del.showsArmed('d') ? confirmLabel('delete it: its tasks and notes stay, without a topic') : 'Delete topic'}
           </button>
         </>
       )}

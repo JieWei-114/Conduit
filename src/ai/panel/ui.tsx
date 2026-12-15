@@ -136,6 +136,21 @@ function htmlAsText() {
   return walk;
 }
 
+type MdNode = { type: string; value?: string; children?: MdNode[] };
+
+/** A single newline is a line break, as it was typed (a handoff's "Done: …" / "Next: …" lines),
+ *  rather than Markdown's joining the lines into one paragraph. Code keeps its own lines. */
+export function lineBreaks() {
+  const walk = (n: MdNode) => {
+    if (!n.children) return;
+    n.children = n.children.flatMap((c) => {
+      if (c.type !== 'text' || !c.value?.includes('\n')) return (walk(c), [c]);
+      return c.value.split(/\r?\n/).flatMap((part, i): MdNode[] => [...(i ? [{ type: 'break' }] : []), ...(part ? [{ type: 'text', value: part }] : [])]);
+    });
+  };
+  return walk;
+}
+
 /** Text written as Markdown (what the assistant writes: headings, bold, lists, tables, code),
  *  shown formatted. Nothing in it runs: HTML shows as text, and a link is shown with where it
  *  goes rather than followed from inside Conduit. */
@@ -143,7 +158,7 @@ export function Markdown({ text, className = '' }: { text: string; className?: s
   return (
     <div className={`md ${className}`}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, htmlAsText]}
+        remarkPlugins={[remarkGfm, htmlAsText, lineBreaks]}
         components={{
           a: ({ href, children }) => (
             <span className="md-link" title={href}>
@@ -222,7 +237,7 @@ export function MarkdownField({
   );
 }
 
-/** A task's or a memory's short number (T12, M7), copied with a click: what the user says to
+/** A task's or a note's short number (T12, N3), copied with a click: what the user says to
  *  the assistant ("close T12", "change M7"). */
 export function RefChip({ short }: { short: string }) {
   const [copied, copy] = useCopy();

@@ -81,11 +81,27 @@ describe('Settings', () => {
   });
   after(async () => c?.stop());
 
-  it('shows the running ports and refuses a port below 1024', async () => {
+  it('shows the running ports and refuses a bad port or a relative folder before Save', async () => {
     await panel.getByText(`Running now on ${c.port} and ${c.receiverPort}`).waitFor();
-    await page.locator('#set-port').fill('80');
-    await page.getByRole('button', { name: 'Save', exact: true }).click();
-    await panel.getByText(/from 1024 to 65535/).waitFor();
+    const save = page.getByRole('button', { name: 'Save', exact: true });
+    for (const bad of ['80', '70000', 'abc']) {
+      await page.locator('#set-port').fill(bad);
+      await panel.getByText(/Port must be a whole number from 1024 to 65535/).waitFor();
+      assert.equal(await save.isDisabled(), true, `Save is off for ${bad}`);
+    }
+    // the receiver's default follows a valid port only
+    await page.locator('#set-port').fill('69998');
+    assert.notEqual(await page.locator('#set-webhook-port').getAttribute('placeholder'), '69999');
+    await page.locator('#set-port').fill('');
+    await panel.getByRole('textbox', { name: 'Data folder' }).fill('relative/folder');
+    await panel.getByText(/must be a full path/).waitFor();
+    assert.equal(await save.isDisabled(), true);
+    await panel.getByRole('textbox', { name: 'Data folder' }).fill('');
+    // and the server still refuses one if sent anyway
+    const r = await c.api('/api/settings', { method: 'PUT', body: { port: '80' } });
+    assert.match(r.json.error, /from 1024 to 65535/);
+    // a way back to the panels
+    await panel.getByRole('button', { name: /Back to/ }).waitFor();
   });
 
   it('refuses a folder with Conduit’s files unless told to use them, and a folder others can write in', async () => {

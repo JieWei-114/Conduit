@@ -8,6 +8,7 @@ use axum::{
     extract::{Path, Query},
     routing, Json, Router,
 };
+use once_cell::sync::Lazy;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -74,6 +75,16 @@ pub struct Task {
     pub handoff: String,
     pub handoff_at: Option<String>,
     pub handoff_by: Option<String>,
+    /// The latest lines of its handoff log, newest first: what writers appended (`handoffAdd`)
+    /// and what Conduit noted itself when a session was cut off, compacted or ended
+    pub handoff_log: Vec<HandoffEntry>,
+    /// How many lines the log holds in all
+    pub handoff_lines: i64,
+    /// The next step: from the lines appended since the whole handoff was written, else from it
+    pub next: Option<String>,
+    /// When the whole handoff was last written (the log's lines are newer or older than it)
+    #[serde(skip)]
+    pub handoff_set_at: Option<String>,
     /// Not asked about until this day (YYYY-MM-DD): "still on it"
     pub snooze_until: Option<String>,
     pub ai_may_edit: bool,
@@ -119,6 +130,10 @@ pub struct Change {
     /// Where it stands now (replaces what was there).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handoff: Option<String>,
+    /// A dated line added to its handoff log, beside the whole text: several writers each add
+    /// theirs, none overwrites another's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_add: Option<String>,
     /// Not asked about until this day (YYYY-MM-DD); null: asked about again when it needs it.
     #[serde(
         default,
@@ -163,6 +178,171 @@ pub(crate) mod double_option {
 pub enum Outcome {
     Done(Task),
     Proposed { inbox_id: String, why: String },
+}
+
+// ---------- the handoff log ----------
+
+/// One line of a task's handoff log.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffEntry {
+    pub id: i64,
+    pub at: String,
+    /// `you`, `assistant`, or `conduit` (a line Conduit noted itself)
+    pub by: String,
+    /// The session's project or client as it was then (`claude_code`, `Claude Code`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub who: Option<String>,
+    /// `note` (written), `interrupted`, `compact`, `cleared` or `ended` (noted by Conduit)
+    pub kind: String,
+    pub text: String,
+}
+
+/// The kinds a handoff line is.
+pub const HANDOFF_KINDS: &[&str] = &["note", "interrupted", "compact", "cleared", "ended"];
+
+/// How many of its latest lines a task carries (the rest: `handoff_lines` says how many).
+pub const HANDOFF_SHOWN: usize = 5;
+
+/// How many lines a task's log keeps: a long-running task does not grow without end.
+const HANDOFF_KEPT: i64 = 100;
+
+/// The latest `n` lines of task `id`'s log, newest first, and how many it holds.
+pub fn handoff_log_in(
+    c: &Connection,
+    id: &str,
+    n: usize,
+) -> rusqlite::Result<(Vec<HandoffEntry>, i64)> {
+    let total: i64 = c
+        .prepare_cached("SELECT count(*) FROM task_handoffs WHERE task_id = ?1")?
+        .query_row([id], |r| r.get(0))?;
+    if total == 0 {
+        return Ok((vec![], 0));
+    }
+    let rows = c
+        .prepare_cached(
+            "SELECT id, at, by, who, kind, text FROM task_handoffs WHERE task_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?
+        .query_map(params![id, n as i64], |r| {
+            Ok(HandoffEntry {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                by: r.get(2)?,
+                who: r.get(3)?,
+                kind: r.get(4)?,
+                text: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((rows, total))
+}
+
+/// The latest `n` lines of a task's log (T12 or its id), newest first, and how many it holds.
+pub fn handoff_log(id: &str, n: usize) -> Result<(Vec<HandoffEntry>, i64), String> {
+    let id = &db::canon("tasks", 'T', id)?;
+    db::with(|c| handoff_log_in(c, id, n))
+}
+
+/// Add a line to task `id`'s log in one statement (no read before the write, so two writers at
+/// once both land), dropping the oldest past [`HANDOFF_KEPT`]. A line someone wrote (`note`)
+/// counts as the handoff being brought up to date; one Conduit noted does not, so a task left
+/// alone is still raised as having a stale handoff.
+pub(crate) fn add_handoff_in(
+    c: &Connection,
+    id: &str,
+    kind: &str,
+    text: &str,
+    by: &str,
+    session: Option<&str>,
+) -> rusqlite::Result<i64> {
+    let at = now();
+    // what the session goes by, kept with the line: the session may be deleted later
+    let who: Option<String> = match session {
+        Some(s) => c
+            .query_row(
+                "SELECT coalesce(nullif(project, ''), client) FROM sessions WHERE id = ?1",
+                [s],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .map(|w| super::sessions::client_name(&w).to_string())
+            .filter(|w| !w.is_empty()),
+        None => None,
+    };
+    c.execute(
+        "INSERT INTO task_handoffs (task_id, at, by, who, kind, text, session_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![id, at, by, who, kind, text.trim(), session],
+    )?;
+    let line = c.last_insert_rowid();
+    c.execute(
+        "DELETE FROM task_handoffs WHERE task_id = ?1 AND id <= (SELECT id FROM task_handoffs WHERE task_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+        params![id, HANDOFF_KEPT],
+    )?;
+    if kind == "note" {
+        c.execute(
+            "UPDATE tasks SET handoff_at = ?1, handoff_by = ?2 WHERE id = ?3",
+            params![at, by, id],
+        )?;
+    }
+    Ok(line)
+}
+
+/// Add a line Conduit noted itself (`kind`: interrupted, compact, cleared, ended) to task `id`.
+pub(crate) fn note_handoff_in(
+    c: &Connection,
+    id: &str,
+    kind: &str,
+    text: &str,
+    session: Option<&str>,
+) -> rusqlite::Result<()> {
+    add_handoff_in(c, id, kind, text, "conduit", session).map(|_| ())
+}
+
+/// What a handoff says comes next: the rest of its first line with a "Next:" (or 下一步：) at its
+/// start or after a sentence ("Done: the schema. Next: run it"), without the label.
+fn labelled_next(handoff: &str) -> Option<String> {
+    static LABEL: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[\s.;,。；，])(?:next(?:\s+step)?|下一步)\s*[:：]\s*")
+            .expect("compiles")
+    });
+    handoff.lines().map(bare_line).find_map(|l| {
+        let m = LABEL.find(&l)?;
+        let step = l[m.end()..].trim();
+        (!step.is_empty()).then(|| super::clip(step, 160))
+    })
+}
+
+/// A handoff line without its Markdown dress (a bullet, a heading's #, bold).
+fn bare_line(l: &str) -> String {
+    l.trim()
+        .trim_start_matches(['#', '-', '*', '>', ' '])
+        .replace("**", "")
+}
+
+/// The next step a handoff names: its line saying "Next" (or 下一步), else its first line.
+pub fn next_step(handoff: &str) -> Option<String> {
+    labelled_next(handoff).or_else(|| {
+        handoff
+            .lines()
+            .map(bare_line)
+            .find(|l| !l.trim().is_empty())
+            .map(|l| super::clip(&l, 160))
+    })
+}
+
+/// The next step of a task: a "Next" in the lines written since its whole handoff (newest
+/// first), else its whole handoff's, else the newest such line's first line.
+fn next_of(handoff: &str, set_at: Option<&str>, log: &[HandoffEntry]) -> Option<String> {
+    let newer: Vec<&HandoffEntry> = log
+        .iter()
+        .filter(|e| e.kind == "note" && set_at.is_none_or(|s| e.at.as_str() > s))
+        .collect();
+    newer
+        .iter()
+        .find_map(|e| labelled_next(&e.text))
+        .or_else(|| next_step(handoff))
+        .or_else(|| newer.first().and_then(|e| next_step(&e.text)))
 }
 
 // ---------- reading ----------
@@ -217,6 +397,10 @@ fn task_from_row(c: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Task> {
     let (sub_total, sub_open): (i64, i64) = c
         .prepare_cached("SELECT count(*), coalesce(sum(status NOT IN ('done','wont_do')), 0) FROM tasks WHERE parent_id = ?1")?
         .query_row([&id], |x| Ok((x.get(0)?, x.get(1)?)))?;
+    let handoff: String = r.get("handoff")?;
+    let handoff_set_at: Option<String> = r.get("handoff_set_at")?;
+    let (handoff_log, handoff_lines) = handoff_log_in(c, &id, HANDOFF_SHOWN)?;
+    let next = next_of(&handoff, handoff_set_at.as_deref(), &handoff_log);
     Ok(Task {
         short: format!("T{}", r.get::<_, Option<i64>>("ref")?.unwrap_or(0)),
         id,
@@ -232,9 +416,13 @@ fn task_from_row(c: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Task> {
         due: r.get("due")?,
         resolution: r.get("resolution")?,
         resolution_by: r.get("resolution_by")?,
-        handoff: r.get("handoff")?,
+        handoff,
         handoff_at: r.get("handoff_at")?,
         handoff_by: r.get("handoff_by")?,
+        handoff_log,
+        handoff_lines,
+        next,
+        handoff_set_at,
         snooze_until: r.get("snooze_until")?,
         ai_may_edit: r.get::<_, i64>("ai_may_edit")? != 0,
         tags,
@@ -284,28 +472,83 @@ pub struct Filter {
 }
 
 /// Words as an FTS5 query: each a quoted prefix, all required. Quoting means nothing the user
-/// types is read as FTS5 syntax.
+/// types is read as FTS5 syntax. A word with Chinese, Japanese or Korean in it is left to
+/// [`cjk_words`]: FTS5 reads a whole CJK run as one word, so only its start could be found.
 pub fn fts_query(words: &str) -> Option<String> {
     let parts: Vec<String> = words
         .split_whitespace()
         // a word with no letter or digit (a dash between words) matches nothing: left out
         .filter(|w| w.chars().any(char::is_alphanumeric))
+        .filter(|w| !w.chars().any(super::alike::is_cjk))
         .map(|w| w.replace('"', "\"\""))
         .map(|w| format!("\"{w}\"*"))
         .collect();
     (!parts.is_empty()).then(|| parts.join(" AND "))
 }
 
+/// The words of a search with Chinese, Japanese or Korean in them, lower-cased in every script:
+/// each is looked for as a substring of the text (`支付` finds `检查支付回调`), all required. The
+/// punctuation in such a word parts it, as a space would (`“支付”` is `支付`, `支付，回调` is `支付`
+/// and `回调`): written without spaces, CJK text puts its punctuation where Latin puts a space. A
+/// plain scan rather than a custom index, so the store needs nothing only Conduit has (see
+/// migration 15).
+pub fn cjk_words(words: &str) -> Vec<String> {
+    words
+        .split_whitespace()
+        .filter(|w| w.chars().any(super::alike::is_cjk))
+        .flat_map(|w| w.split(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// The SQL that requires each of [`cjk_words`] in one of `columns` (one `?` per word), and its
+/// arguments: the columns joined with a line break, so a word is never found across two of them.
+pub fn cjk_filter(words: &str, columns: &[&str]) -> Option<(String, Vec<String>)> {
+    let words = cjk_words(words);
+    if words.is_empty() {
+        return None;
+    }
+    let text = columns
+        .iter()
+        .map(|c| format!("coalesce({c}, '')"))
+        .collect::<Vec<_>>()
+        .join(" || char(10) || ");
+    // a word with no letter that has a case (Chinese alone) is looked for as it is: folding
+    // every row's text costs most of the scan, and only Latin, Greek, full-width letters need it
+    let cond = words
+        .iter()
+        .map(|w| {
+            if w.chars().any(|c| c.is_lowercase() || c.is_uppercase()) {
+                format!("instr(conduit_fold({text}), ?) > 0")
+            } else {
+                format!("instr({text}, ?) > 0")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    Some((cond, words))
+}
+
 /// Tasks, most urgent first: open work by priority and due date, then the rest by last change.
 pub fn list(f: &Filter) -> Result<Vec<Task>, String> {
+    list_counted(f).map(|(tasks, _)| tasks)
+}
+
+/// [`list`], and how many tasks the filter matches in all, so a list cut at its limit can say so.
+pub fn list_counted(f: &Filter) -> Result<(Vec<Task>, usize), String> {
     db::with(|c| {
-        let mut sql = String::from("SELECT t.* FROM tasks t");
+        let mut sql = String::from("SELECT t.id FROM tasks t");
         let mut args: Vec<rusqlite::types::Value> = vec![];
         let mut wh: Vec<String> = vec![];
         if let Some(q) = fts_query(&f.q) {
             sql.push_str(" JOIN tasks_fts ON tasks_fts.rowid = t.rowid");
             wh.push("tasks_fts MATCH ?".into());
             args.push(q.into());
+        }
+        if let Some((cond, words)) = cjk_filter(&f.q, &["t.title", "t.details", "t.resolution"]) {
+            wh.push(cond);
+            args.extend(words.into_iter().map(Into::into));
         }
         let statuses: Vec<&str> = f
             .status
@@ -351,14 +594,18 @@ pub fn list(f: &Filter) -> Result<Vec<Task>, String> {
              CASE WHEN t.status IN ('done','wont_do') OR t.due IS NULL THEN 1 ELSE 0 END, t.due, \
              CASE WHEN t.status IN ('done','wont_do') THEN t.closed_at END DESC, t.ref",
         );
-        sql.push_str(&format!(" LIMIT {}", f.limit.unwrap_or(1000).min(5000)));
+        // every match's id is counted (cheap); only those within the limit are read whole
         let mut st = c.prepare(&sql)?;
         let ids: Vec<String> = st
             .query_map(rusqlite::params_from_iter(args), |r| r.get("id"))?
             .collect::<rusqlite::Result<_>>()?;
-        ids.iter()
+        let total = ids.len();
+        let tasks = ids
+            .iter()
+            .take(f.limit.unwrap_or(1000).min(5000))
             .filter_map(|id| get_in(c, id).transpose())
-            .collect()
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((tasks, total))
     })
 }
 
@@ -373,7 +620,7 @@ pub fn topics() -> Result<Vec<Value>, String> {
                     (SELECT count(*) FROM summaries s WHERE s.scope = 'topic' AND s.scope_ref = p.id) \
              FROM topics p ORDER BY p.name COLLATE NOCASE",
         )?;
-        // what each holds besides tasks, so one with memory or notes only reads as such
+        // what each holds besides tasks, so one with notes only reads as such
         let rows = st
             .query_map([], |r| Ok(json!({ "name": r.get::<_, String>(0)?, "open": r.get::<_, i64>(1)?, "total": r.get::<_, i64>(2)?, "knowledge": r.get::<_, i64>(3)?, "notes": r.get::<_, i64>(4)?, "summaries": r.get::<_, i64>(5)? })))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -420,6 +667,21 @@ fn clean_tags(tags: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// `ch` with an empty date read as no date: `due: ""` clears the due date as `null` does (a
+/// cleared date field sends either), and so does `snoozeUntil: ""`.
+fn cleared(ch: &Change) -> Change {
+    let none_if_empty = |d: &Option<Option<String>>| match d {
+        Some(Some(s)) if s.trim().is_empty() => Some(None),
+        Some(Some(s)) => Some(Some(s.trim().to_string())),
+        other => other.clone(),
+    };
+    Change {
+        due: none_if_empty(&ch.due),
+        snooze_until: none_if_empty(&ch.snooze_until),
+        ..ch.clone()
+    }
+}
+
 fn check(ch: &Change) -> Result<(), String> {
     let long = |v: &Option<String>, max: usize, what: &str| match v {
         Some(s) if s.chars().count() > max => Err(format!("{what} is at most {max} characters")),
@@ -430,6 +692,7 @@ fn check(ch: &Change) -> Result<(), String> {
     long(&ch.resolution, MAX_DETAILS, "the resolution")?;
     long(&ch.blocked_reason, MAX_TEXT, "the reason it is blocked")?;
     long(&ch.handoff, MAX_DETAILS, "the handoff")?;
+    long(&ch.handoff_add, MAX_TEXT, "a handoff line")?;
     long(&ch.topic, 80, "a topic's name")?;
     if ch.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
         return Err("a task needs a title".into());
@@ -450,6 +713,13 @@ fn check(ch: &Change) -> Result<(), String> {
     if let Some(Some(d)) = &ch.snooze_until {
         if chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_err() {
             return Err("a snooze is until a day written YYYY-MM-DD".into());
+        }
+        // a day gone by would put nothing off: said, not kept as if it did
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        if d.as_str() < today.as_str() {
+            return Err(format!(
+                "a snooze is until today ({today}) or a later day, not one gone by"
+            ));
         }
     }
     if let Some(t) = &ch.tags {
@@ -481,6 +751,32 @@ fn check(ch: &Change) -> Result<(), String> {
     Ok(())
 }
 
+/// Every text of a change, for the secret check: what the assistant writes into a task is shown
+/// in Tasks and read by every later session.
+fn texts(ch: &Change) -> Vec<&str> {
+    let mut out: Vec<&str> = [
+        &ch.title,
+        &ch.details,
+        &ch.blocked_reason,
+        &ch.resolution,
+        &ch.handoff,
+        &ch.handoff_add,
+    ]
+    .into_iter()
+    .flatten()
+    .map(String::as_str)
+    .collect();
+    out.extend(ch.tags.iter().flatten().map(String::as_str));
+    out.extend(ch.steps.iter().flatten().map(|s| s.text.as_str()));
+    out.extend(
+        ch.links
+            .iter()
+            .flatten()
+            .flat_map(|l| [l.target.as_str(), l.label.as_str()]),
+    );
+    out
+}
+
 /// Whether the user did it: themselves, or by approving the assistant's proposal.
 fn by_user(who: &Option<String>) -> bool {
     who.as_deref()
@@ -493,6 +789,7 @@ fn needs_approval(t: &Task, ch: &Change) -> Option<String> {
     // task allows, so a session may end at any time
     let only_handoff = Change {
         handoff: None,
+        handoff_add: None,
         snooze_until: None,
         ..ch.clone()
     } == Change::default();
@@ -840,10 +1137,18 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
     if let Some(h) = &ch.handoff {
         if *h != before.handoff {
             tx.execute(
-                "UPDATE tasks SET handoff = ?1, handoff_at = ?2, handoff_by = ?3 WHERE id = ?4",
+                "UPDATE tasks SET handoff = ?1, handoff_at = ?2, handoff_by = ?3, handoff_set_at = ?2 WHERE id = ?4",
                 params![h, at, by, id],
             )?;
         }
+    }
+    // a line of its own beside the whole text, by the session writing it
+    if let Some(line) = ch.handoff_add.as_deref().filter(|l| !l.trim().is_empty()) {
+        let session = match super::current() {
+            Actor::Assistant { session, .. } => session,
+            Actor::You => None,
+        };
+        add_handoff_in(&tx, id, "note", line, by, session.as_deref())?;
     }
     if let Some(m) = ch.ai_may_edit {
         if m != before.ai_may_edit {
@@ -965,7 +1270,9 @@ pub fn create(ch: &Change, by: &Actor) -> Result<Task, String> {
 /// one like it is to be changed (task_update), not added again, unless `allow_new` says this is
 /// a different thing.
 pub fn create_as(ch: &Change, by: &Actor, allow_new: bool) -> Result<Task, String> {
+    let ch = &cleared(ch);
     check(ch)?;
+    super::refuse_secret(texts(ch), by)?;
     let ch = &with_parent_id(ch)?;
     if ch.title.as_deref().map(str::trim).unwrap_or("").is_empty() {
         return Err("a task needs a title".into());
@@ -1056,7 +1363,9 @@ pub fn create_as(ch: &Change, by: &Actor, allow_new: bool) -> Result<Task, Strin
 pub fn update(id: &str, ch: &Change, by: &Actor) -> Result<Outcome, String> {
     // T12 as the user (and the assistant) says it
     let id = &db::canon("tasks", 'T', id)?;
+    let ch = &cleared(ch);
     check(ch)?;
+    super::refuse_secret(texts(ch), by)?;
     let ch = &with_parent_id(ch)?;
     // what the task allows is read and acted on under one lock: a lock the user sets meanwhile
     // is not slipped past
@@ -1076,6 +1385,13 @@ pub fn update(id: &str, ch: &Change, by: &Actor) -> Result<Outcome, String> {
             let resolution = ch.resolution.as_deref().unwrap_or(&t.resolution);
             if closing && resolution.trim().is_empty() {
                 return Ok(Err("closing a task needs its resolution: how it was solved, or why it will not be done".into()));
+            }
+            // blocked says by what, or the user cannot tell what would unblock it
+            let reason = ch.blocked_reason.as_deref().unwrap_or(&t.blocked_reason);
+            if ch.status.as_deref() == Some("blocked") && reason.trim().is_empty() {
+                return Ok(Err(
+                    "a blocked task says by what: give blockedReason with the status".into(),
+                ));
             }
             // the user is asked in the panel; the assistant closes the parts first
             let open = if closing {
@@ -1118,6 +1434,7 @@ pub fn update(id: &str, ch: &Change, by: &Actor) -> Result<Outcome, String> {
 pub fn apply_approved(id: &str, ch: &Change) -> Result<Task, String> {
     // T12 as the user (and the assistant) says it
     let id = &db::canon("tasks", 'T', id)?;
+    let ch = &cleared(ch);
     check(ch)?;
     let ch = &with_parent_id(ch)?;
     let t = db::with(|c| {
@@ -1321,7 +1638,7 @@ pub fn trim_closed(days: i64) -> Result<usize, String> {
 const TOPIC_TAKEN: &str = "there is a topic named";
 
 /// Rename topic `old` to `new`. `new` naming another topic: refused, unless `merge`, when `old`'s
-/// tasks, memory, notes, instructions and agents' links go to it, its summaries too when
+/// tasks, notes, instructions and agents' links go to it, its summaries too when
 /// `keep_summaries` (else they go: they told of `old`, and the newest would read as the merged
 /// topic's), and `old` goes.
 fn rename_topic(old: &str, new: &str, merge: bool, keep_summaries: bool) -> Result<(), String> {
@@ -1421,7 +1738,6 @@ fn rename_topic(old: &str, new: &str, merge: bool, keep_summaries: bool) -> Resu
     for kind in [
         "topics",
         "tasks",
-        "memory",
         "notes",
         "rules",
         "summaries",
@@ -1472,9 +1788,9 @@ pub(crate) fn rename_in_agents(
     Ok(())
 }
 
-/// Delete a topic with what is its own (its memory, instructions and summaries); its tasks stay,
-/// with no topic, and agents no longer list it (so a new topic of that name is not taken for it).
-fn delete_topic(name: &str) -> Result<(), String> {
+/// Delete a topic with what is its own (its instructions and summaries); its tasks and notes
+/// stay, with no topic, and agents no longer list it (so a new topic of that name is not taken for it).
+pub(crate) fn delete_topic(name: &str) -> Result<(), String> {
     db::with(|c| {
         let tx = c.transaction()?;
         let id: Option<String> = tx
@@ -1494,20 +1810,21 @@ fn delete_topic(name: &str) -> Result<(), String> {
                 [&id],
             )?;
         }
+        // a session named by this topic goes by the next one it worked on, or by its work
+        tx.execute(
+            "UPDATE sessions SET first_topic_id = (SELECT k.topic_id FROM calls k JOIN topics p ON p.id = k.topic_id WHERE k.session_id = sessions.id AND k.topic_id != ?1 ORDER BY k.id LIMIT 1) WHERE first_topic_id = ?1",
+            [&id],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET topic = NULL WHERE topic = ?1 COLLATE NOCASE",
+            [name],
+        )?;
         tx.execute("DELETE FROM topics WHERE id = ?1", [&id])?;
         rename_in_agents(&tx, "topics", name, None)?;
         tx.commit()?;
         Ok(Ok(()))
     })??;
-    for kind in [
-        "topics",
-        "tasks",
-        "memory",
-        "notes",
-        "rules",
-        "summaries",
-        "agents",
-    ] {
+    for kind in ["topics", "tasks", "notes", "rules", "summaries", "agents"] {
         changed(kind);
     }
     Ok(())
@@ -1643,6 +1960,7 @@ pub fn routes() -> Router {
             "/:id/history",
             routing::get(history_route).delete(delete_history_route),
         )
+        .route("/:id/handoffs", routing::get(handoffs_route))
 }
 
 fn answer<T: Serialize>(r: Result<T, String>) -> Json<Value> {
@@ -1654,6 +1972,10 @@ fn answer<T: Serialize>(r: Result<T, String>) -> Json<Value> {
 
 async fn list_route(Query(f): Query<Filter>) -> Json<Value> {
     answer(list(&f))
+}
+/// Every line a task's handoff log keeps, newest first (the page shows the latest few).
+async fn handoffs_route(Path(id): Path<String>) -> Json<Value> {
+    answer(handoff_log(&id, HANDOFF_KEPT as usize).map(|(lines, _)| lines))
 }
 async fn get_route(Path(id): Path<String>) -> Json<Value> {
     answer(get(&id).and_then(|t| t.ok_or_else(|| format!("there is no task {id}"))))
@@ -1889,6 +2211,143 @@ pub(crate) mod tests {
             update(&t.id, &ch(json!({ "handoff": "x", "title": "y" })), &ai).unwrap(),
             Outcome::Proposed { .. }
         ));
+    }
+
+    // two sessions handing off the same task at once: with the whole text, the later write put
+    // back the other's handoff without its line; each now adds its own and both land
+    #[test]
+    fn writers_adding_to_one_handoff_at_once_all_land_and_the_whole_text_stays() {
+        let _g = fresh();
+        let t = create(
+            &ch(json!({ "title": "shared", "aiMayEdit": false })),
+            &Actor::You,
+        )
+        .unwrap();
+        update(
+            &t.id,
+            &ch(json!({ "handoff": "Done: schema\nNext: wire it" })),
+            &Actor::You,
+        )
+        .unwrap();
+        let writers: Vec<_> = (0..8)
+            .map(|w| {
+                let id = t.id.clone();
+                std::thread::spawn(move || {
+                    for i in 0..10 {
+                        let me = Actor::Assistant {
+                            session: None,
+                            agent: None,
+                        };
+                        let line = format!("writer {w} step {i}");
+                        let r = update(&id, &ch(json!({ "handoffAdd": line })), &me).unwrap();
+                        // a line is the assistant's to write on a locked task too
+                        assert!(matches!(r, Outcome::Done(_)), "{r:?}");
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let (log, total) = handoff_log(&t.id, 200).unwrap();
+        assert_eq!(total, 80);
+        for w in 0..8 {
+            for i in 0..10 {
+                let line = format!("writer {w} step {i}");
+                assert!(log.iter().any(|e| e.text == line), "{line} lost");
+            }
+        }
+        let now = get(&t.id).unwrap().unwrap();
+        assert_eq!(
+            now.handoff, "Done: schema\nNext: wire it",
+            "the whole text is left as it was"
+        );
+        assert_eq!(now.handoff_log.len(), HANDOFF_SHOWN);
+        assert_eq!(now.handoff_lines, 80);
+        assert_eq!(now.handoff_by.as_deref(), Some("assistant"));
+        // newest first
+        assert!(now.handoff_log[0].id > now.handoff_log[1].id);
+    }
+
+    #[test]
+    fn the_next_step_comes_from_the_newest_of_the_whole_handoff_and_the_lines_since() {
+        let _g = fresh();
+        let t = create(&ch(json!({ "title": "next" })), &Actor::You).unwrap();
+        let next = || get(&t.id).unwrap().unwrap().next;
+        assert_eq!(next(), None);
+        update(
+            &t.id,
+            &ch(json!({ "handoff": "Done: a\nNext: b" })),
+            &Actor::You,
+        )
+        .unwrap();
+        assert_eq!(next().as_deref(), Some("b"));
+        // a line without a Next keeps the whole text's
+        update(
+            &t.id,
+            &ch(json!({ "handoffAdd": "Looked at the logs" })),
+            &Actor::You,
+        )
+        .unwrap();
+        assert_eq!(next().as_deref(), Some("b"));
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        update(
+            &t.id,
+            &ch(json!({ "handoffAdd": "Done: b\nNext: c" })),
+            &Actor::You,
+        )
+        .unwrap();
+        assert_eq!(next().as_deref(), Some("c"));
+        // the whole text written after the lines: it is newer
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        update(&t.id, &ch(json!({ "handoff": "Next: d" })), &Actor::You).unwrap();
+        assert_eq!(next().as_deref(), Some("d"));
+        // a line Conduit noted (a session cut off) says no next step
+        db::with(|c| note_handoff_in(c, &t.id, "interrupted", "Interrupted at … while get", None))
+            .unwrap();
+        assert_eq!(next().as_deref(), Some("d"));
+        // no whole text: the newest line's first line
+        let u = create(&ch(json!({ "title": "lines only" })), &Actor::You).unwrap();
+        update(
+            &u.id,
+            &ch(json!({ "handoffAdd": "Ran the migration" })),
+            &Actor::You,
+        )
+        .unwrap();
+        assert_eq!(
+            get(&u.id).unwrap().unwrap().next.as_deref(),
+            Some("Ran the migration")
+        );
+    }
+
+    #[test]
+    fn a_handoff_log_keeps_its_latest_lines_and_goes_with_its_task() {
+        let _g = fresh();
+        let t = create(&ch(json!({ "title": "long" })), &Actor::You).unwrap();
+        db::with(|c| {
+            for i in 0..(HANDOFF_KEPT + 7) {
+                add_handoff_in(c, &t.id, "note", &format!("line {i}"), "you", None)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let (log, total) = handoff_log(&t.id, 500).unwrap();
+        assert_eq!(total, HANDOFF_KEPT);
+        assert_eq!(log[0].text, format!("line {}", HANDOFF_KEPT + 6));
+        assert_eq!(log.last().unwrap().text, "line 7");
+        // a secret is refused in a line as in the whole text
+        let ai = Actor::assistant();
+        assert!(update(
+            &t.id,
+            &ch(json!({ "handoffAdd": "token: ghp_0123456789abcdefghijklmnopqrstuvwxyzAB" })),
+            &ai
+        )
+        .is_err());
+        delete(&t.id, false).unwrap();
+        let left: i64 =
+            db::with(|c| c.query_row("SELECT count(*) FROM task_handoffs", [], |r| r.get(0)))
+                .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]
@@ -2337,6 +2796,106 @@ pub(crate) mod tests {
         })
         .unwrap();
         assert_eq!(open.len(), 3);
+    }
+
+    #[test]
+    fn chinese_is_found_by_any_two_characters_side_by_side_in_tasks_notes_and_skills() {
+        // a CJK run was one word to FTS5, so only its start was found ("检查", not "支付")
+        let _g = fresh();
+        let t = create(&ch(json!({ "title": "检查支付回调 签名" })), &Actor::You).unwrap();
+        for q in [
+            "检查",
+            "支付",
+            "回调",
+            "付回调",
+            "支付回调",
+            "签名",
+            "回调 签名",
+        ] {
+            let found = list(&Filter {
+                q: q.into(),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(found.len(), 1, "{q}");
+            assert_eq!(found[0].id, t.id);
+        }
+        // pairs side by side, not anywhere: "检付" is not in the text
+        assert!(list(&Filter {
+            q: "检付".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty());
+        let n = super::super::notes::create(
+            &serde_json::from_value(json!({ "title": "检查支付回调 签名" })).unwrap(),
+            &Actor::You,
+        )
+        .unwrap()
+        .done()
+        .unwrap();
+        let notes = super::super::notes::list(&super::super::notes::Filter {
+            q: "回调".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, n.id);
+        super::super::agents::save_skill(
+            None,
+            &serde_json::from_value(
+                json!({ "name": "check-callbacks", "description": "核对支付回调的签名" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::super::agents::search_skills("回调").unwrap().len(),
+            1
+        );
+    }
+
+    // `lower()` in SQLite folds ASCII alone, so a CJK word with `É` or a full-width `Ａ` in it
+    // never found itself; a rare character (extension B), half-width katakana or Hangul jamo went
+    // to the word index, where only a run's start is found; and punctuation stuck to a word
+    #[test]
+    fn a_cjk_search_folds_every_script_finds_rare_characters_and_parts_at_punctuation() {
+        let _g = fresh();
+        let t = create(
+            &ch(json!({ "title": "ÉCOLE支付 ＡＰＩ网关 𠀀𠀁𠀂 ｶﾀｶﾅ表記 ᄀᄁᄂ" })),
+            &Actor::You,
+        )
+        .unwrap();
+        for q in [
+            "ÉCOLE支付",
+            "école支付",
+            "ＡＰＩ网关",
+            "ａｐｉ网关",
+            "𠀁",
+            "ﾀｶ",
+            "ᄁ",
+            "“支付”",
+            "支付，网关",
+            "「网关」",
+        ] {
+            let found = list(&Filter {
+                q: q.into(),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(found.len(), 1, "{q}");
+            assert_eq!(found[0].id, t.id);
+        }
+        assert_eq!(
+            cjk_words("“支付”，回调 支付-v2"),
+            ["支付", "回调", "支付", "v2"]
+        );
+        assert!(list(&Filter {
+            q: "支付，退款".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty());
     }
 
     #[test]

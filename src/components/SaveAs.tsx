@@ -14,6 +14,7 @@ export function SaveAs({
   label = 'Save',
   placeholder = 'Name to save as',
   suggested = '',
+  startOpen = false,
   canSave,
   onSave,
   onMessage,
@@ -22,6 +23,8 @@ export function SaveAs({
   placeholder?: string;
   /** Prefilled name, for re-saving something already named. */
   suggested?: string;
+  /** Open with the name field showing, when naming is the very next step (a first environment). */
+  startOpen?: boolean;
   /** Return a reason saving is not possible yet, or null when it is. */
   canSave?: () => string | null;
   /**
@@ -29,10 +32,11 @@ export function SaveAs({
    * message and leave the name field open, e.g. when the name is taken.
    */
   onSave: (name: string) => string | void | { keepOpen: string };
-  /** Where to report the reason, the confirmation, and a missing name. */
-  onMessage?: (message: string) => void;
+  /** Where to report the reason, the confirmation, and a missing name; `bad` for what stopped
+   *  the save (a reason, a taken name), so it shows in the error colour. */
+  onMessage?: (message: string, bad?: boolean) => void;
 }) {
-  const [naming, setNaming] = useState(false);
+  const [naming, setNaming] = useState(startOpen);
   const [name, setName] = useState(suggested);
   const field = useRef<HTMLInputElement>(null);
 
@@ -42,16 +46,16 @@ export function SaveAs({
 
   const begin = () => {
     const reason = canSave?.();
-    if (reason) return onMessage?.(reason);
+    if (reason) return onMessage?.(reason, true);
     setName(suggested);
     setNaming(true);
   };
 
   const commit = () => {
     const trimmed = name.trim();
-    if (!trimmed) return onMessage?.('Type a name to save it under');
+    if (!trimmed) return onMessage?.('Type a name to save it under', true);
     const confirmation = onSave(trimmed);
-    if (typeof confirmation === 'object') return onMessage?.(confirmation.keepOpen);
+    if (typeof confirmation === 'object') return onMessage?.(confirmation.keepOpen, true);
     setNaming(false);
     setName('');
     if (confirmation) onMessage?.(confirmation);

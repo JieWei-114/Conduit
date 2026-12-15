@@ -683,6 +683,27 @@ fn terminate(pgid: i32) {
     }
 }
 
+/// A process group another part of Conduit started (an MCP server checked from the AI panel):
+/// kept with the commands' groups, so quitting Conduit ends it too, and ended with everything in
+/// it when dropped.
+pub(crate) struct GroupGuard(i32);
+
+impl GroupGuard {
+    pub(crate) fn track(pgid: i32) -> Self {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(pgid);
+        GroupGuard(pgid)
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        LIVE.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+        terminate(self.0);
+    }
+}
+
 /// End every command still running: Conduit is quitting, and its commands would outlive it.
 pub fn stop_all() {
     let groups: Vec<i32> = LIVE

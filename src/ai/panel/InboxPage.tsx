@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { goTo } from '../../lib/nav';
-import { NOTE_KINDS, PRIORITIES, REVIEW_KINDS, byWord, call, openAiPage, when, type InboxItem } from './api';
+import { NOTE_KINDS, PRIORITIES, REVIEW_KINDS, STATUSES, byWord, call, clientName, openAiPage, when, type InboxItem } from './api';
 import { Blank, ErrorLine, Markdown, Prose, useLoad, useResetWhenGone } from './ui';
 
 /** What the user is asked: questions from the assistant, proposals for changes it may not make
@@ -9,7 +9,7 @@ import { Blank, ErrorLine, Markdown, Prose, useLoad, useResetWhenGone } from './
 export default function InboxPage() {
   const [show, setShow] = useState<'open' | 'handled'>('open');
   const [many, setMany] = useState<string | null>(null);
-  // proposals come with what they would change as it is now: a change to a task or a memory
+  // proposals come with what they would change as it is now: a change to a task or a note
   // reloads the list, once for all of them
   const { value, error, reload, setError } = useLoad(() => call<InboxItem[]>('GET', `/inbox?show=${show}`), ['inbox', 'tasks', 'notes'], [show]);
   const items = value ?? [];
@@ -36,7 +36,7 @@ export default function InboxPage() {
   }, [shown]);
   const flat = groups.flatMap(([, its]) => its);
   const open = show === 'open' ? flat.filter((it) => it.status === 'open') : [];
-  // picked to decide together (a migration's many memories, many task changes)
+  // picked to decide together (many knowledge notes, many task changes)
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [why, setWhy] = useState('');
   const chosen = open.filter((it) => picked.has(it.id));
@@ -232,7 +232,7 @@ export default function InboxPage() {
                         {it.from?.topic && groups.length === 1 && <span className="chip">{it.from.topic}</span>}
                         {it.from?.client && (
                           <span className="chip chip-faint" title="The session that asked">
-                            {[it.from.client, it.from.project].filter(Boolean).join(' · ')}
+                            {[it.from.project, it.from.client && clientName(it.from.client)].filter(Boolean).join(' · ')}
                           </span>
                         )}
                       </div>
@@ -276,7 +276,8 @@ function Question({ it, onAnswer }: { it: InboxItem; onAnswer: (picked: number[]
   const multiple = !!it.body.multiple;
   const [picked, setPicked] = useState<number[]>(it.body.recommended != null ? [it.body.recommended] : []);
   const [text, setText] = useState('');
-  const toggle = (i: number) => setPicked((p) => (multiple ? (p.includes(i) ? p.filter((x) => x !== i) : [...p, i]) : [i]));
+  // several picked are kept in the options' order, as they read, not the order clicked
+  const toggle = (i: number) => setPicked((p) => (multiple ? (p.includes(i) ? p.filter((x) => x !== i) : [...p, i].sort((a, b) => a - b)) : [i]));
   return (
     <div className="inbox-body">
       <Prose text={it.body.question ?? ''} />
@@ -328,7 +329,28 @@ const LABELS: Record<string, string> = {
   body: 'Text',
   kind: 'Kind',
   hidden: 'Kept from the AI',
+  answer: 'Answer',
+  standards: 'Standards',
+  snoozeUntil: 'Not raised until',
+  parent: 'Part of',
+  name: 'Name',
+  description: 'What it does',
 };
+
+/** A field's name as the panel shows it: its label, else its key in words ("blockedReason" →
+ *  "Blocked reason"), so every row reads in the same sentence case. */
+const labelOf = (k: string) => LABELS[k] ?? (k.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().replace(/^./, (c) => c.toUpperCase()) || k);
+
+/** A value as the panel shows it, on both sides of the diff: a priority's name, a status's,
+ *  a kind's, Yes or No, "none" for nothing set. */
+function human(k: string, v: unknown, type: string): string {
+  if (k === 'priority' && v != null && v !== '') return PRIORITIES[Number(v)] ?? shown(v);
+  if (k === 'status' && typeof v === 'string') return STATUSES.find((x) => x.id === v)?.label ?? v;
+  if (k === 'kind' && type.startsWith('note.') && typeof v === 'string') return NOTE_KINDS.find((x) => x.id === v)?.label ?? v;
+  if (typeof v === 'boolean') return v ? 'Yes' : 'No';
+  const text = shown(v);
+  return text === '' ? 'none' : text;
+}
 
 /** The fields written at length (in Markdown): shown formatted. */
 const LONG = ['details', 'body', 'resolution', 'answer', 'blockedReason', 'standards'];
@@ -354,7 +376,7 @@ function Proposal({ it, onApprove, onReject, onDismiss }: { it: InboxItem; onApp
   const type: string = it.body.type ?? '';
   const change: Record<string, unknown> = it.body.change ?? it.body.draft ?? {};
   const proposedOver: Record<string, unknown> = it.body.before ?? {};
-  // what it is now: the task or memory may have changed since the assistant proposed this
+  // what it is now: the task or note may have changed since the assistant proposed this
   const now = it.now;
   const gone = it.gone;
   const before: Record<string, unknown> = now ?? proposedOver;
@@ -363,7 +385,7 @@ function Proposal({ it, onApprove, onReject, onDismiss }: { it: InboxItem; onApp
   const [editing, setEditing] = useState(false);
   const [why, setWhy] = useState('');
   const [rejecting, setRejecting] = useState(false);
-  // kinds memory had, as Notes keeps them
+  // the kinds of what was memory before it became Notes, as Notes keeps them
   const asNow = (k: string) => (k === 'fact' || k === 'reference' ? 'knowledge' : k === 'decision' ? 'note' : k);
   const [review, setReview] = useState<any[]>(() => (it.body.items ?? []).map((x: any) => ({ ...x, kind: asNow(x.kind), keep: true })));
 
@@ -379,7 +401,7 @@ function Proposal({ it, onApprove, onReject, onDismiss }: { it: InboxItem; onApp
   const rows: [string, unknown][] = Object.entries(change);
   const editable = ['title', 'details', 'resolution', 'blockedReason', 'body', 'topic', 'tags', 'due', 'kind', 'priority'];
   const field = (k: string, v: unknown) => {
-    const label = `${LABELS[k] ?? k}, as you would have it`;
+    const label = `${labelOf(k)}, as you would have it`;
     const set = (x: string) => setEdit((e) => ({ ...e, [k]: x }));
     if (k === 'kind' && type.startsWith('note.'))
       return (
@@ -448,9 +470,9 @@ function Proposal({ it, onApprove, onReject, onDismiss }: { it: InboxItem; onApp
             {rows
               .map(([k, v]) => (
                 <tr key={k}>
-                  <td>{LABELS[k] ?? k}</td>
-                  {!creates && <td className="diff-before">{LONG.includes(k) ? <Markdown text={shown(before[k])} /> : shown(before[k])}</td>}
-                  <td className="diff-after">{editing && editable.includes(k) ? field(k, v) : k === 'priority' ? (PRIORITIES[Number(v)] ?? shown(v)) : k === 'kind' && type.startsWith('note.') ? (NOTE_KINDS.find((x) => x.id === v)?.label ?? shown(v)) : LONG.includes(k) ? <Markdown text={shown(v)} /> : shown(v)}</td>
+                  <td>{labelOf(k)}</td>
+                  {!creates && <td className="diff-before">{LONG.includes(k) && shown(before[k]) ? <Markdown text={shown(before[k])} /> : <span className={shown(before[k]) === '' ? 'faint' : ''}>{human(k, before[k], type)}</span>}</td>}
+                  <td className="diff-after">{editing && editable.includes(k) ? field(k, v) : LONG.includes(k) && shown(v) ? <Markdown text={shown(v)} /> : <span className={shown(v) === '' ? 'faint' : ''}>{human(k, v, type)}</span>}</td>
                 </tr>
               ))}
           </tbody>

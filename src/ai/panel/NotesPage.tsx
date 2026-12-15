@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useArmedConfirm } from '../../hooks/useArmedConfirm';
+import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { NOTE_KINDS, byWord, call, openAiPage, when, type Note, type NoteKind, type Topic } from './api';
 import { TopicTools } from './TopicTools';
 import { Blank, ByMark, ErrorLine, MarkdownField, RefChip, useDraft, useLoad, useResetWhenGone, useSaver } from './ui';
@@ -105,11 +105,13 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
     }
   };
 
-  // questions: the open ones, then those answered, under their own heads
+  // questions: the open ones, then those answered, then those the assistant took back, under
+  // their own heads
   const open = view.kind === 'question' ? list.filter((n) => n.status === 'open') : [];
   const answered = view.kind === 'question' ? list.filter((n) => n.status === 'answered') : [];
+  const withdrawn = view.kind === 'question' ? list.filter((n) => n.status === 'withdrawn') : [];
   const row = (n: Note) => (
-    <li key={n.id} className={`task-row ${n.id === selected ? 'active' : ''} ${n.status === 'answered' ? 'note-done' : ''}`}>
+    <li key={n.id} className={`task-row ${n.id === selected ? 'active' : ''} ${n.status === 'answered' || n.status === 'withdrawn' ? 'note-done' : ''}`}>
       <button type="button" className="task-row-main" aria-current={n.id === selected || undefined} onClick={() => setSelected(n.id)}>
         <span className="task-row-title">
           <span className="ref-no">{n.ref}</span>
@@ -203,6 +205,8 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
             <ul className="tasks-rows">{open.map(row)}</ul>
             {answered.length > 0 && <div className="tasks-group-head">Answered · {answered.length}</div>}
             <ul className="tasks-rows">{answered.map(row)}</ul>
+            {withdrawn.length > 0 && <div className="tasks-group-head">Withdrawn · {withdrawn.length}</div>}
+            <ul className="tasks-rows">{withdrawn.map(row)}</ul>
           </>
         ) : (
           <ul className="tasks-rows">{list.map(row)}</ul>
@@ -287,6 +291,7 @@ function NoteDetail({ n: kept, hidden, topics, onBack }: { n: Note; hidden: bool
         <button
           type="button"
           className={`btn-ghost btn-sm btn-danger ${del.showsArmed('d') ? 'btn-on' : ''}`}
+          onBlur={del.disarm}
           onClick={async () => {
             if (!del.isArmed('d')) return del.arm('d');
             try {
@@ -297,7 +302,7 @@ function NoteDetail({ n: kept, hidden, topics, onBack }: { n: Note; hidden: bool
             }
           }}
         >
-          {del.showsArmed('d') ? 'Click again to delete' : 'Delete'}
+          {del.showsArmed('d') ? confirmLabel('delete it') : 'Delete'}
         </button>
       </div>
       {toInstructions && (
@@ -369,14 +374,22 @@ function NoteDetail({ n: kept, hidden, topics, onBack }: { n: Note; hidden: bool
             <label htmlFor="note-answer" className="m-0">
               Answer
             </label>
-            {n.status === 'answered' ? <span className="note-kind note-answered">Answered</span> : <span className="note-kind note-open">{n.asked ? 'Waiting for you' : 'Open'}</span>}
+            {n.status === 'answered' ? (
+              <span className="note-kind note-answered">Answered</span>
+            ) : n.status === 'withdrawn' ? (
+              <span className="note-kind note-answered" title="The assistant took the question back: no answer is needed">
+                Withdrawn
+              </span>
+            ) : (
+              <span className="note-kind note-open">{n.asked ? 'Waiting for you' : 'Open'}</span>
+            )}
             {n.status === 'answered' && n.answeredBy && (
               <span className="faint">
                 by {byWord(n.answeredBy)} {n.answeredAt && when(n.answeredAt)}
               </span>
             )}
             <span className="grow" />
-            {n.status === 'answered' && (
+            {(n.status === 'answered' || n.status === 'withdrawn') && (
               <button type="button" className="btn-ghost btn-sm" title="Open again: its answer stays, as a draft" onClick={() => void save({ status: 'open' })}>
                 Open again
               </button>
@@ -400,11 +413,29 @@ function NoteDetail({ n: kept, hidden, topics, onBack }: { n: Note; hidden: bool
 
 const NOT_SAME = 'conduit.notes.notSame.v1';
 
-/** Notes of this tab that may say the same: merged with a click (the one kept is the newer, its
- *  text first), or set aside as different (remembered on this device). */
+/** A merge the user can take back, as the server keeps it. */
+interface MergeRecord {
+  id: string;
+  at: string;
+  into: { short: string; title: string; kind: string };
+  notes: { short: string; title: string; kind: string }[];
+}
+
+/** Notes of this tab that may say the same, in groups where each is like every other: the user
+ *  ticks those that go into the one kept (the newest unless another is picked; its text first,
+ *  the others' added below), or sets the group aside as different (remembered on this device,
+ *  until another note joins it). Merged notes are kept, and Merged recently takes a merge back. */
 function Duplicates({ kind, onMerged, onError }: { kind: NoteKind; onMerged: (id: string) => void; onError: (e: string) => void }) {
-  const pairs = useLoad(() => call<{ a: Note; b: Note }[]>('GET', '/notes/duplicates'), ['notes']).value ?? [];
+  const groups = useLoad(() => call<Note[][]>('GET', '/notes/duplicates'), ['notes']).value ?? [];
+  const merges = useLoad(() => call<MergeRecord[]>('GET', '/notes/merges'), ['notes']).value ?? [];
   const [open, setOpen] = useState(false);
+  const [showMerged, setShowMerged] = useState(false);
+  const [busy, setBusy] = useState('');
+  const [said, setSaid] = useState('');
+  // what an undo said belongs to the tab it was done in
+  useEffect(() => setSaid(''), [kind]);
+  const [kept, setKept] = useState<Record<string, string>>({});
+  const [ticked, setTicked] = useState<Record<string, string[]>>({});
   const [apart, setApart] = useState<string[]>(() => {
     try {
       return JSON.parse(localStorage.getItem(NOT_SAME) ?? '[]');
@@ -412,11 +443,13 @@ function Duplicates({ kind, onMerged, onError }: { kind: NoteKind; onMerged: (id
       return [];
     }
   });
-  const key = (p: { a: Note; b: Note }) => `${p.a.id}|${p.b.id}`;
-  const shown = pairs.filter((p) => p.a.kind === kind && !apart.includes(key(p)));
-  if (!shown.length) return null;
-  const setAside = (p: { a: Note; b: Note }) => {
-    const next = [...apart, key(p)];
+  // oldest first, as the server gives them: a group of two keeps the key a pair had before
+  const key = (g: Note[]) => g.map((n) => n.id).join('|');
+  const shown = groups.filter((g) => g[0]?.kind === kind && !apart.includes(key(g)));
+  const recent = merges.filter((m) => (m.notes[0]?.kind ?? m.into.kind) === kind);
+  if (!shown.length && !recent.length && !said) return null;
+  const setAside = (g: Note[]) => {
+    const next = [...apart, key(g)];
     setApart(next);
     try {
       localStorage.setItem(NOT_SAME, JSON.stringify(next));
@@ -424,43 +457,118 @@ function Duplicates({ kind, onMerged, onError }: { kind: NoteKind; onMerged: (id
       /* set aside for this visit */
     }
   };
-  const merge = async (p: { a: Note; b: Note }) => {
+  // the note kept in each group (the newest unless the user picks another) and those ticked to
+  // go into it: nothing is ticked until the user ticks it
+  const keptOf = (g: Note[]) => g.find((n) => n.id === kept[key(g)]) ?? g[g.length - 1];
+  const tickedOf = (g: Note[]) => (ticked[key(g)] ?? []).filter((id) => id !== keptOf(g).id && g.some((n) => n.id === id));
+  const tick = (g: Note[], id: string, on: boolean) => {
+    const now = (ticked[key(g)] ?? []).filter((t) => t !== id);
+    setTicked({ ...ticked, [key(g)]: on ? [...now, id] : now });
+  };
+  const merge = async (g: Note[]) => {
+    const into = keptOf(g);
+    setBusy(key(g));
+    setSaid('');
     try {
-      const kept = await call<Note>('POST', '/notes/merge', { from: p.a.id, into: p.b.id });
-      onMerged(kept.id);
+      await call<{ note: Note; merge: string }>('POST', '/notes/merge', { from: tickedOf(g), into: into.id });
+      onMerged(into.id);
     } catch (e) {
       onError((e as Error).message);
+    } finally {
+      setBusy('');
     }
   };
+  const undo = async (m: MergeRecord) => {
+    setBusy(m.id);
+    setSaid('');
+    try {
+      const r = await call<{ restored: Note[]; into: Note | null; whole: boolean }>('POST', `/notes/merges/${encodeURIComponent(m.id)}/undo`, {});
+      const back = r.restored.map((n) => n.ref).join(', ');
+      // the note kept was changed since: the notes are back, but their text could not be told apart there
+      setSaid(r.whole ? `${back} ${r.restored.length > 1 ? 'are' : 'is'} back.` : `${back} ${r.restored.length > 1 ? 'are' : 'is'} back; ${m.into.short} was changed since, so the text it took in is still there too.`);
+      if (r.restored[0]) onMerged(r.restored[0].id);
+    } catch (e) {
+      onError((e as Error).message);
+    } finally {
+      setBusy('');
+    }
+  };
+  const notes = shown.reduce((sum, g) => sum + g.length, 0);
   return (
-    <div className="status warn notes-dups">
-      <span className="grow">
-        {shown.length === 1 ? '1 pair' : `${shown.length} pairs`} may say the same thing.
-      </span>
-      <button type="button" className="btn-secondary btn-sm" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-        {open ? 'Hide' : 'Review'}
-      </button>
-      {open && (
-        <ul className="notes-dup-list">
-          {shown.map((p) => (
-            <li key={key(p)}>
-              <span className="grow">
-                <span className="ref-no">{p.a.ref}</span>
-                {p.a.title}
-                <br />
-                <span className="ref-no">{p.b.ref}</span>
-                {p.b.title}
-              </span>
-              <button type="button" className="btn-primary btn-sm" title={`${p.a.ref} is added to ${p.b.ref}, then goes`} onClick={() => void merge(p)}>
-                Merge into {p.b.ref}
-              </button>
-              <button type="button" className="btn-ghost btn-sm" onClick={() => setAside(p)}>
-                Not the same
-              </button>
-            </li>
-          ))}
-        </ul>
+    <>
+      {shown.length > 0 && (
+        <div className="status warn notes-dups">
+          <span className="grow">
+            {shown.length === 1 ? `${notes} notes` : `${shown.length} groups of notes`} may say the same thing.
+          </span>
+          <button type="button" className="btn-secondary btn-sm" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+            {open ? 'Hide' : 'Review'}
+          </button>
+          {open && (
+            <ul className="notes-dup-list">
+              {shown.map((g) => {
+                const into = keptOf(g);
+                const chosen = tickedOf(g);
+                return (
+                  <li key={key(g)}>
+                    <div className="notes-dup-rows grow">
+                      {g.map((n) => {
+                        const keep = n.id === into.id;
+                        return (
+                          <div key={n.id} className="notes-dup-row">
+                            <label className="notes-dup-pick">
+                              <input type="checkbox" aria-label={`Merge ${n.ref}`} disabled={keep} checked={!keep && chosen.includes(n.id)} onChange={(e) => tick(g, n.id, e.target.checked)} />
+                              <span className="ref-no">{n.ref}</span>
+                              <span className="notes-dup-title">
+                                {n.title}
+                                {n.body.trim() && <span className="faint notes-dup-body">{n.body.trim().slice(0, 140)}</span>}
+                              </span>
+                            </label>
+                            <label className="notes-dup-keep faint">
+                              <input type="radio" name={`keep-${key(g)}`} aria-label={`Keep ${n.ref}`} checked={keep} onChange={() => setKept({ ...kept, [key(g)]: n.id })} />
+                              Keep
+                            </label>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <button type="button" className="btn-primary btn-sm" disabled={busy === key(g) || chosen.length === 0} title={chosen.length ? `The ticked notes are added to ${into.ref} and leave the list; Merged recently takes it back` : 'Tick the notes that say the same as the one kept'} onClick={() => void merge(g)}>
+                      {chosen.length ? `Merge ${chosen.length} into ${into.ref}` : `Tick notes to merge into ${into.ref}`}
+                    </button>
+                    <button type="button" className="btn-ghost btn-sm" onClick={() => setAside(g)}>
+                      Not the same
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
       )}
-    </div>
+      {(recent.length > 0 || said) && (
+        <div className="notes-merged faint">
+          {recent.length > 0 && (
+            <button type="button" className="btn-ghost btn-sm" aria-expanded={showMerged} onClick={() => setShowMerged((o) => !o)}>
+              Merged recently · {recent.length}
+            </button>
+          )}
+          {said && <span role="status">{said}</span>}
+          {showMerged && recent.length > 0 && (
+            <ul className="notes-dup-list">
+              {recent.map((m) => (
+                <li key={m.id}>
+                  <span className="grow">
+                    {m.notes.map((n) => n.short).join(', ')} into {m.into.short} “{m.into.title}” · {when(m.at)}
+                  </span>
+                  <button type="button" className="btn-secondary btn-sm" disabled={busy === m.id} onClick={() => void undo(m)}>
+                    Undo
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </>
   );
 }

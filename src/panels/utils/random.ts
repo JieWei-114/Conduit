@@ -6,7 +6,18 @@ export type RandomFormat = 'hex' | 'base64' | 'base64url' | 'password' | 'passwo
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
 const SYMBOLS = '!#$%&()*+,-./:;<=>?@[]^_{|}~';
 
-const MAX_RANDOM = 4096;
+export const MAX_RANDOM = 4096;
+
+/** Why `size` (as typed) cannot be generated, or '' when it can. */
+export function sizeProblem(size: string, chars: boolean): string {
+  const n = Number(size);
+  const what = chars ? 'characters' : 'bytes';
+  if (!size.trim()) return `Enter how many ${what}, from 1 to ${MAX_RANDOM}.`;
+  // digits only: `1e3` or `16.5` is not read as a number it does not look like
+  if (!/^\d+$/.test(size.trim())) return `${size.trim()} is not a whole number of ${what}: from 1 to ${MAX_RANDOM}.`;
+  if (!Number.isInteger(n) || n < 1 || n > MAX_RANDOM) return `${size.trim()} ${what} is out of range: from 1 to ${MAX_RANDOM}.`;
+  return '';
+}
 
 /** `n` random bytes, from the browser's cryptographic generator (or `fill`, for tests). */
 function bytes(n: number, fill: (b: Uint8Array) => void): Uint8Array {

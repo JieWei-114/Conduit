@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useFlash } from '../../hooks/useFlash';
 import { SaveAs } from '../../components/SaveAs';
+import { onOpenItem } from '../../lib/nav';
+import { ConfirmButton } from '../../components/ConfirmButton';
 import { ConnPill, Empty, FeedRow, LongField, MOD, PanelHead, ReqTabs, Section, usePersist } from '../../components/ui';
 import { EXAMPLES } from '../../lib/examples';
 import { OutcomeView, type Outcome } from '../../components/AttemptLog';
@@ -13,6 +15,7 @@ import type { AttemptLog } from '../../lib/types';
 import { aiSecrets, preparedVars, reportAiResult, secretRefs, useAiHeld, useAiPrepare, type AiTag, type PreparedVars } from '../../ai/assistant';
 import { AiNote } from '../../ai/AiNote';
 import { addFlags, tabScope, useFlagGuard, useFlagTabs } from '../../ai/AiFlags';
+import { streamFetch } from '../../lib/streams';
 
 const LS_TABS = 'conduit.ws.tabs.v1';
 const LS_FORM = 'conduit.ws.form.v1'; // legacy single-form (migrated)
@@ -115,19 +118,26 @@ function loadJson<T>(key: string, fb: T): T {
 function hydrate(f: Partial<WsForm>): WsForm {
   return { ...DEFAULTS, ...f, auth: { ...AUTH_DEFAULTS, ...(f.auth ?? {}) }, vars: { ...NO_REQUEST_VARS, ...(f.vars ?? {}) } };
 }
-function loadTabs(): { tabs: WTab[]; activeId: number } {
+/** The tabs as the draft kept them; `clean`: those that held nothing of their own when it was
+ *  written (as added, opened or saved), so opening a saved connection after a reload may replace
+ *  them; `links`: the saved connection each tab was opened from or saved as, by tab. */
+function loadTabs(): { tabs: WTab[]; activeId: number; clean: number[]; links: Record<number, string> } {
   try {
     const raw = JSON.parse(localStorage.getItem(LS_TABS) ?? 'null');
     if (raw && Array.isArray(raw.tabs) && raw.tabs.length) {
-      const tabs: WTab[] = raw.tabs.map((t: any, i: number) => ({ id: t.id ?? i + 1, form: hydrate(t.form ?? {}) }));
+      const tabs: WTab[] = raw.tabs.map((t: any, i: number) => ({ id: t.id ?? i + 1, form: hydrate(t.form ?? {}), ai: t.ai }));
       const activeId = tabs.some((t) => t.id === raw.activeId) ? raw.activeId : tabs[0].id;
-      return { tabs, activeId };
+      const clean = raw.tabs.filter((t: any) => t.clean === true).map((t: any, i: number) => t.id ?? i + 1);
+      const links: Record<number, string> = Object.fromEntries(
+        raw.tabs.flatMap((t: any, i: number) => (typeof t.saved === 'string' && t.saved ? [[t.id ?? i + 1, t.saved]] : [])),
+      );
+      return { tabs, activeId, clean, links };
     }
   } catch {
     /* fall through */
   }
   const old = loadJson<Partial<WsForm>>(LS_FORM, {});
-  return { tabs: [{ id: 1, form: hydrate(old) }], activeId: 1 };
+  return { tabs: [{ id: 1, form: hydrate(old) }], activeId: 1, clean: [], links: {} };
 }
 
 /** The header lines as an object, or which lines cannot be one (no `name:` part). */
@@ -264,7 +274,7 @@ function proxyOptions(f: WsForm): Record<string, string> {
 }
 
 export default function WsPanel() {
-  const init = useRef<{ tabs: WTab[]; activeId: number } | null>(null);
+  const init = useRef<ReturnType<typeof loadTabs> | null>(null);
   if (!init.current) init.current = loadTabs();
   const [tabs, setTabs] = useState<WTab[]>(init.current.tabs);
   const [activeId, setActiveId] = useState<number>(init.current.activeId);
@@ -283,7 +293,38 @@ export default function WsPanel() {
   const envs = useEnvs();
 
   const [saved, setSaved] = useState<{ name: string; form: WsForm }[]>(() => loadJson(LS_SAVED, []));
-  const [picked, setPicked] = useState('');
+  // which saved connection each tab was opened from or saved as (per tab, as in gRPC; kept with
+  // the draft, so a reload keeps it): the Save box offers that name and saves over it without
+  // asking while it is as this tab last saw it; any other existing name, or that one saved from
+  // another tab since, asks first, so a tab never silently replaces what another tab saved
+  const [savedOf, setSavedOf] = useState<Record<number, string>>(() =>
+    Object.fromEntries(Object.entries(init.current!.links).filter(([, name]) => saved.some((s) => s.name === name))),
+  );
+  const picked = savedOf[active.id] ?? '';
+  /** each linked tab's saved connection as it last saw it */
+  const linkedAs = useRef<Record<number, string> | null>(null);
+  if (!linkedAs.current)
+    linkedAs.current = Object.fromEntries(
+      Object.entries(savedOf).map(([id, name]) => [id, JSON.stringify(hydrate(saved.find((s) => s.name === name)!.form))]),
+    );
+  const linkSaved = (id: number, name: string, as?: WsForm) => {
+    if (name && as) linkedAs.current![id] = JSON.stringify(hydrate(as));
+    else delete linkedAs.current![id];
+    setSavedOf((m) => {
+      const c = { ...m };
+      if (name) c[id] = name;
+      else delete c[id];
+      return c;
+    });
+  };
+  // each tab's form as it was added, opened or saved (in memory, and across a reload for the tabs
+  // the draft says were clean): a tab that differs, or has no such form, has changes of its own,
+  // which opening a saved connection must not replace
+  const bases = useRef<Record<number, string> | null>(null);
+  if (!bases.current)
+    bases.current = Object.fromEntries(
+      init.current.tabs.filter((t) => init.current!.clean.includes(t.id)).map((t) => [t.id, JSON.stringify(t.form)]),
+    );
 
   // per-tab runtime (memory only)
   const [msgsMap, setMsgsMap] = useState<Record<number, Feed>>({});
@@ -307,8 +348,21 @@ export default function WsPanel() {
     setTabs((ts) => ts.map((t) => (t.id === active.id ? { ...t, form: u(t.form) } : t)));
   const set = <K extends keyof WsForm>(k: K, v: WsForm[K]) => setForm((f) => ({ ...f, [k]: v }));
 
-  const persisted = useMemo(() => ({ tabs, activeId }), [tabs, activeId]);
-  usePersist(LS_TABS, persisted, () => JSON.stringify({ tabs: tabs.map((t) => ({ id: t.id, form: unsaved(t.form) })), activeId }));
+  // which tabs hold nothing of their own changes on a Save or an open too: kept with them
+  const cleanIds = tabs.filter((t) => JSON.stringify(t.form) === bases.current![t.id]).map((t) => t.id).join(',');
+  const persisted = useMemo(() => ({ tabs, activeId, cleanIds, savedOf }), [tabs, activeId, cleanIds, savedOf]);
+  usePersist(LS_TABS, persisted, () =>
+    JSON.stringify({
+      tabs: tabs.map((t) => ({
+        id: t.id,
+        form: unsaved(t.form),
+        ai: t.ai,
+        ...(JSON.stringify(t.form) === bases.current![t.id] ? { clean: true } : {}),
+        ...(savedOf[t.id] ? { saved: savedOf[t.id] } : {}),
+      })),
+      activeId,
+    }),
+  );
 
   // Messages are gathered and drawn together: a stream of hundreds a second would otherwise
   // rebuild the feed once per message.
@@ -473,7 +527,7 @@ export default function WsPanel() {
       const headers = sendHeaders(f, lastId != null ? { 'Last-Event-ID': lastId } : {});
       let r: Response;
       try {
-        r = await fetch('/api/sse/proxy', {
+        r = await streamFetch('/api/sse/proxy', {
           method: 'POST',
           signal: ac.signal,
           headers: { 'content-type': 'application/json' },
@@ -784,7 +838,10 @@ export default function WsPanel() {
     }
   };
 
-  const [flashMsg, flash] = useFlash();
+  const [flashMsg, flash, flashBad] = useFlash();
+  // a name the user was told already exists, in the tab they were told in; saving it again there
+  // replaces that connection
+  const [replacing, setReplacing] = useState<{ tab: number; name: string } | null>(null);
 
   // ── tabs ─────────────────────────────────────────────────────────────────
   const tabLabel = (t: WTab) => {
@@ -805,9 +862,40 @@ export default function WsPanel() {
     const id = Math.max(0, ...tabs.map((t) => t.id)) + 1;
     // the same connection: everything but what is typed to send
     const { sioEvent: _e, sioPayload: _p, ...conn } = active.form;
-    setTabs((ts) => [...ts, { id, form: hydrate(conn) }]);
+    const next = hydrate(conn);
+    bases.current![id] = JSON.stringify(next);
+    setTabs((ts) => [...ts, { id, form: next }]);
     setActiveId(id);
   };
+  /**
+   * A saved connection put in place (picked here or from ⌘K): in this tab while it is not
+   * connected and holds nothing of its own, else in a new tab, so neither unsaved changes, a live
+   * connection nor the assistant's prepared one are replaced.
+   */
+  const openSaved = (name: string) => {
+    const s = saved.find((x) => x.name === name);
+    if (!s) return;
+    const next = hydrate(s.form);
+    const connected = !editable;
+    const changed = JSON.stringify(active.form) !== bases.current![active.id];
+    let id = active.id;
+    if (active.ai || connected || changed) {
+      aiNextId.current = Math.max(aiNextId.current, ...tabs.map((t) => t.id)) + 1;
+      id = aiNextId.current;
+      setTabs((ts) => [...ts, { id, form: next }]);
+      setActiveId(id);
+      flash(
+        active.ai
+          ? "Opened in a new tab: this one holds the assistant's connection"
+          : connected
+            ? 'Opened in a new tab: this one is connected'
+            : 'Opened in a new tab: this one has changes of its own',
+      );
+    } else setTabs((ts) => ts.map((t) => (t.id === id ? { id, form: next } : t)));
+    bases.current![id] = JSON.stringify(next);
+    linkSaved(id, name, next);
+  };
+  useEffect(() => onOpenItem('ws', openSaved));
   const aiNextId = useRef(0);
   // what the assistant prepares opens as a tab of its own, its first message ready to send
   useAiPrepare(
@@ -932,6 +1020,8 @@ export default function WsPanel() {
     setOutboxMap(drop);
     setPausedMap(drop);
     delete sentRef.current[id];
+    delete bases.current![id];
+    linkSaved(id, '');
     if (id === activeId) setActiveId(next[Math.max(0, idx - 1)].id);
   };
 
@@ -949,6 +1039,11 @@ export default function WsPanel() {
   // past the cap, the paused top is gone from the list: more came in than are kept
   const newWhilePaused = paused ? msgs.filter((m) => m.id > (paused[0]?.id ?? -1)).length : 0;
   const newLabel = paused && paused.length && !msgs.some((m) => m.id === paused[0].id) ? `${newWhilePaused}+` : `${newWhilePaused}`;
+  // while paused the screen keeps messages the feed may have dropped since: those are counted
+  // apart, so "dropped" never names a message still shown
+  const oldestKept = msgs.length ? msgs[msgs.length - 1].id : Infinity;
+  const goneWhilePaused = paused ? paused.filter((m) => m.id < oldestKept).length : 0;
+  const droppedBefore = feed.dropped - goneWhilePaused;
   const filter = filterMap[active.id] ?? '';
   const fq = filter.trim().toLowerCase();
   const shown = fq
@@ -1056,12 +1151,11 @@ export default function WsPanel() {
             <select
               value={picked}
               aria-label="Saved connections"
-              disabled={!editable}
-              title={editable ? undefined : 'Disconnect first: this tab is connected with the form as it is'}
+              title={editable ? undefined : 'Opens in a new tab: this one is connected with the form as it is'}
               onChange={(e) => {
-                setPicked(e.target.value);
-                const s = saved.find((x) => x.name === e.target.value);
-                if (s) setForm(() => hydrate(s.form));
+                setReplacing(null);
+                if (e.target.value) openSaved(e.target.value);
+                else linkSaved(active.id, '');
               }}
             >
               <option value="">{saved.length ? 'Open a saved connection…' : 'No saved connections yet'}</option>
@@ -1072,27 +1166,66 @@ export default function WsPanel() {
               ))}
             </select>
             <SaveAs
+              key={`save-${active.id}-${picked}`}
+              suggested={picked}
               canSave={() => (form.url.trim() ? null : 'Enter a URL first')}
               onSave={(name) => {
+                // the connection this tab opened is saved over without asking; another one's name asks once more
+                const confirmed = replacing?.tab === active.id && replacing.name === name;
+                const there = saved.find((x) => x.name === name);
+                if (there && !confirmed) {
+                  if (name !== picked) {
+                    setReplacing({ tab: active.id, name });
+                    return { keepOpen: `"${name}" already exists. Press Save again to replace it.` };
+                  }
+                  if (JSON.stringify(hydrate(there.form)) !== linkedAs.current![active.id]) {
+                    setReplacing({ tab: active.id, name });
+                    return { keepOpen: `"${name}" was saved from another tab since this one opened it. Press Save again to replace it.` };
+                  }
+                }
+                setReplacing(null);
                 persistSaved([...saved.filter((s) => s.name !== name), { name, form }]);
-                setPicked(name);
+                bases.current![active.id] = JSON.stringify(form);
+                linkSaved(active.id, name, form);
                 return `Saved "${name}"`;
               }}
               onMessage={flash}
             />
-            <button
-              className="btn-secondary btn-danger"
+            {picked && (
+              <SaveAs
+                key={`rename-${active.id}-${picked}`}
+                label="Rename"
+                placeholder="New name"
+                suggested={picked}
+                onSave={(name) => {
+                  if (name === picked) return;
+                  if (saved.some((x) => x.name === name)) return { keepOpen: `"${name}" already exists: choose another name.` };
+                  persistSaved(saved.map((x) => (x.name === picked ? { ...x, name } : x)));
+                  // every tab that opened it follows the new name
+                  setSavedOf((m) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, v === picked ? name : v])));
+                  return `Renamed "${picked}" to "${name}"`;
+                }}
+                onMessage={flash}
+              />
+            )}
+            <ConfirmButton
+              action="delete"
               title="Delete the selected saved connection"
               disabled={!picked}
-              onClick={() => {
+              onConfirm={() => {
                 persistSaved(saved.filter((s) => s.name !== picked));
-                setPicked('');
+                flash(`Deleted "${picked}"`);
+                setSavedOf((m) => Object.fromEntries(Object.entries(m).filter(([, v]) => v !== picked)));
               }}
             >
               Delete
-            </button>
+            </ConfirmButton>
           </div>
-          {flashMsg && <div className="toast">{flashMsg}</div>}
+          {flashMsg && (
+            <div className={`toast ${flashBad ? 'toast-bad' : ''}`} role={flashBad ? 'alert' : 'status'}>
+              {flashMsg}
+            </div>
+          )}
 
           <Section title="Connection" actions={<ConnPill state={pillState} text={connText} />}>
             <div className="row row-tight">
@@ -1120,41 +1253,14 @@ export default function WsPanel() {
                 onChange={(v) => set('url', v)}
                 onEnter={() => connect(active.id)}
               />
-              {live ? (
-                <button className="btn-secondary btn-on" onClick={() => disconnect(active.id)}>
-                  Disconnect
-                </button>
-              ) : connState === 'connecting' ? (
-                <>
-                  <button className="btn-primary" disabled>
-                    Connecting…
-                  </button>
-                  <button className="btn-ghost" title="Stop waiting for the server" onClick={() => disconnect(active.id)}>
-                    Cancel
-                  </button>
-                </>
-              ) : (
-                <button className="btn-primary" disabled={!!blocked} title={blocked ?? undefined} onClick={() => connect(active.id)}>
-                  Connect
-                </button>
-              )}
             </div>
-            {/* the fields to fill are listed once, at the top; here only once Connect has been pressed */}
-            {guard.armed && guard.pending.length && editable ? (
-              <div className="hint text-bad" role="status">
-                Still to fill: {guard.pending.map((f) => f.field).join(', ')}. Press Connect again to connect anyway.
-              </div>
-            ) : (
-              <div className="hint">
-                {blocked && editable
-                  ? blocked
-                  : sse
-                    ? 'An http:// or https:// endpoint that streams text/event-stream. Enter connects.'
-                    : sio
-                      ? 'The server root, e.g. http://localhost:3000. The handshake path below is added for you.'
-                      : 'A ws:// or wss:// URL. Enter connects; fields lock while connected.'}
-              </div>
-            )}
+            <div className="hint">
+              {sse
+                ? 'An http:// or https:// endpoint that streams text/event-stream. Enter connects.'
+                : sio
+                  ? 'The server root, e.g. http://localhost:3000. The handshake path below is added for you.'
+                  : 'A ws:// or wss:// URL. Enter connects; fields lock while connected.'}
+            </div>
             {connState === 'idle' && st.msg && <div className="hint">Last connection: {st.msg}</div>}
             {connState === 'error' && <OutcomeView o={st.outcome} secrets={secrets} />}
             {connState === 'error' && st.response?.body && (
@@ -1298,6 +1404,42 @@ export default function WsPanel() {
               </label>
             </div>
           </Section>
+
+          {/* Connect sits where Send does in HTTP and gRPC: the bar at the foot of the form */}
+          <div className="action-bar">
+            {live ? (
+              <button className="btn-secondary btn-on" onClick={() => disconnect(active.id)}>
+                Disconnect
+              </button>
+            ) : connState === 'connecting' ? (
+              <>
+                <button className="btn-primary" disabled>
+                  Connecting…
+                </button>
+                <button className="btn-secondary" title="Stop waiting for the server" onClick={() => disconnect(active.id)}>
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button className="btn-primary" disabled={!!blocked} title={blocked ?? undefined} onClick={() => connect(active.id)}>
+                Connect
+              </button>
+            )}
+            {/* the fields to fill are listed once, at the top; here only once Connect has been pressed */}
+            {guard.armed && guard.pending.length && editable ? (
+              <span className="hint text-bad" role="status">
+                Still to fill: {guard.pending.map((f) => f.field).join(', ')}. Press Connect again to connect anyway.
+              </span>
+            ) : blocked && editable ? (
+              <span className={`hint ${form.url.trim() ? 'text-bad' : ''}`}>{blocked}</span>
+            ) : live ? (
+              <span className="hint">Connected: fields stay locked until you disconnect.</span>
+            ) : (
+              <span className="hint">
+                <kbd>Enter</kbd> in the URL also connects
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="right">
@@ -1476,9 +1618,15 @@ export default function WsPanel() {
                 </button>
               </div>
             )}
-            {feed.dropped > 0 && (
+            {droppedBefore > 0 && (
               <div className="hint mt-0">
-                {feed.dropped} older {feed.dropped === 1 ? 'message was' : 'messages were'} dropped: a tab keeps the latest {MAX_MSGS}.
+                {droppedBefore} older {droppedBefore === 1 ? 'message was' : 'messages were'} dropped: a tab keeps the latest {MAX_MSGS}.
+              </div>
+            )}
+            {goneWhilePaused > 0 && (
+              <div className="hint mt-0 text-warn">
+                {goneWhilePaused} of the messages held on screen {goneWhilePaused === 1 ? 'has' : 'have'} since left the feed, which keeps the
+                latest {MAX_MSGS}: after Resume {goneWhilePaused === 1 ? 'it is' : 'they are'} gone.
               </div>
             )}
             {msgs.length === 0 && connState !== 'live' && (

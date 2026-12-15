@@ -142,7 +142,7 @@ pub(super) fn headers_json(h: &HeaderMap) -> Map<String, Value> {
         let v = String::from_utf8_lossy(v.as_bytes()).to_string();
         match out.get_mut(k.as_str()) {
             Some(Value::String(prev)) => {
-                prev.push_str(", ");
+                prev.push_str(super::http::repeat_separator(k.as_str()));
                 prev.push_str(&v);
             }
             _ => {
@@ -696,6 +696,10 @@ mod tests {
         let mut h = HeaderMap::new();
         h.append("set-cookie", "a=1".parse().unwrap());
         h.append("set-cookie", "b=2".parse().unwrap());
-        assert_eq!(headers_json(&h)["set-cookie"], json!("a=1, b=2"));
+        // a cookie's Expires has a comma of its own: one cookie per line
+        assert_eq!(headers_json(&h)["set-cookie"], json!("a=1\nb=2"));
+        h.append("vary", "accept".parse().unwrap());
+        h.append("vary", "origin".parse().unwrap());
+        assert_eq!(headers_json(&h)["vary"], json!("accept, origin"));
     }
 }

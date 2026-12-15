@@ -1,7 +1,7 @@
 //! What an AI assistant does through Conduit beyond the AI panel: requests it prepares in a
 //! panel for the user to send, the results of those requests once sent, and the saved
-//! connections it may read through. The window listens on `/api/ai/events` for what to open
-//! and for the activity it shows; it reports each result back on `/api/ai/result`, with its
+//! connections it may read through. The window listens on `/api/ai/events` for what to open;
+//! it reports each result back on `/api/ai/result`, with its
 //! secret values already masked (only the window knows which values are secret).
 
 use std::collections::{HashMap, VecDeque};
@@ -16,15 +16,13 @@ use axum::{
 };
 use futures_util::Stream;
 use once_cell::sync::Lazy;
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Notify};
 use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 
 use super::mask::{credential_variable, mask_for_ai, masker, scrub_shown, Masker};
-
-/// Entries the activity list keeps; older ones drop off.
-const ACTIVITY_MAX: usize = 100;
 
 /// Results kept for the assistant to read; the oldest go first.
 const RESULTS_MAX: usize = 50;
@@ -189,8 +187,6 @@ static EVENTS: Lazy<broadcast::Sender<Value>> = Lazy::new(|| broadcast::channel(
 /// Open event streams: zero means no window is there to show anything.
 static WINDOWS: AtomicUsize = AtomicUsize::new(0);
 
-static ACTIVITY: Lazy<Mutex<VecDeque<Value>>> = Lazy::new(|| Mutex::new(VecDeque::new()));
-
 static RESULTS: Lazy<Mutex<Results>> = Lazy::new(|| Mutex::new(Results::default()));
 
 static RESULT_IN: Lazy<Notify> = Lazy::new(Notify::new);
@@ -219,29 +215,12 @@ pub fn routes() -> Router {
         .route("/events", get(events))
         .route("/result", post(result))
         .route("/take", post(take_route))
-        .route("/activity", get(activity))
 }
 
-/// Add an entry to what the assistant did, shown in the window. `what` names the tool, `summary`
-/// says what it did in a line, `detail` holds what was sent (a query, a request) for the window
-/// to open again.
-pub fn record(what: &str, summary: &str, ok: bool, detail: Value) {
+/// Say what the tool call in progress did, in a line: the call's summary in its session and in
+/// Activity (`panel::summarize`).
+pub fn record(summary: &str) {
     super::panel::summarize(summary);
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
-    let entry = json!({
-        "id": SEQ.fetch_add(1, Ordering::Relaxed),
-        "at": chrono::Utc::now().to_rfc3339(),
-        "what": what,
-        "summary": summary,
-        "ok": ok,
-        "detail": detail,
-    });
-    {
-        let mut a = ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
-        a.push_front(entry.clone());
-        a.truncate(ACTIVITY_MAX);
-    }
-    let _ = EVENTS.send(json!({ "type": "activity", "entry": entry }));
 }
 
 /// Ask the window to open `data` in the `target` panel, as a new tab marked as the assistant's.
@@ -251,6 +230,14 @@ pub fn prepare(target: &str, data: Value) -> Result<String, String> {
         return Err("Conduit's window is not open, so there is nowhere to prepare this. Ask the user to open Conduit.".into());
     }
     let id = uuid::Uuid::new_v4().to_string();
+    {
+        let mut ids = ISSUED.lock().unwrap_or_else(|e| e.into_inner());
+        if ids.len() >= ISSUED_MAX {
+            ids.pop_front();
+        }
+        ids.push_back(id.clone());
+    }
+    keep_issued(&id);
     let event = json!({ "type": "prepare", "target": target, "id": id, "data": data });
     {
         let mut u = UNTAKEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -262,6 +249,76 @@ pub fn prepare(target: &str, data: Value) -> Result<String, String> {
     }
     let _ = EVENTS.send(event);
     Ok(id)
+}
+
+/// The ids `prepare` gave since this Conduit started, newest last. Every id given is also kept
+/// in the store ([`keep_issued`]), so one from before a restart is still known.
+static ISSUED: Lazy<Mutex<VecDeque<String>>> = Lazy::new(|| Mutex::new(VecDeque::new()));
+
+/// How many ids are remembered, here and in the store.
+const ISSUED_MAX: usize = 2000;
+
+/// Keep `id` in the store, the latest [`ISSUED_MAX`] only: the window (a browser tab, a panel
+/// that keeps its tabs) can hold a prepared item across a restart and send it after.
+fn keep_issued(id: &str) {
+    let kept = super::panel::db::with(|c| {
+        c.execute(
+            "INSERT OR IGNORE INTO prepared (id, at, pid) VALUES (?1, ?2, ?3)",
+            rusqlite::params![id, super::panel::db::now(), std::process::id()],
+        )?;
+        c.execute(
+            "DELETE FROM prepared WHERE rowid <= (SELECT max(rowid) FROM prepared) - ?1",
+            [ISSUED_MAX as i64],
+        )
+    });
+    if let Err(e) = kept {
+        eprintln!("ai: prepared item {id} was not remembered past a restart ({e})");
+    }
+}
+
+/// Whether `id` is one `prepare` gave: this run, or before a restart (as the store keeps).
+pub fn issued(id: &str) -> Issued {
+    if ISSUED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|x| x == id)
+    {
+        return Issued::ThisRun;
+    }
+    let found = super::panel::db::with(|c| {
+        let pid: Option<Option<u32>> = c
+            .query_row("SELECT pid FROM prepared WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?;
+        Ok(match pid {
+            None => Issued::Never,
+            Some(Some(p)) if super::panel::sessions::other_conduit_running(c, p)? => {
+                Issued::Elsewhere
+            }
+            Some(_) => Issued::BeforeRestart,
+        })
+    });
+    found.unwrap_or_else(|e| {
+        // the store cannot say: not refused as a typo on that account, nor said to be from
+        // before a restart
+        eprintln!("ai: whether {id} was prepared could not be read ({e})");
+        Issued::Unknown
+    })
+}
+
+/// Where an id read_result is given came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Issued {
+    ThisRun,
+    /// before Conduit last started: the window may hold it still, or may have lost it
+    BeforeRestart,
+    /// by another Conduit running on the same store now (a development server beside the app):
+    /// its window sends it, and only it hears the response
+    Elsewhere,
+    /// the store could not be read to tell
+    Unknown,
+    /// never given: a typo, a task's number
+    Never,
 }
 
 /// Whether this is the first window to take the prepared item `id` (and so the one to open it).
@@ -359,11 +416,6 @@ async fn events() -> Sse<impl Stream<Item = Result<Event, std::convert::Infallib
     Sse::new(stream).keep_alive(crate::server::keep_alive())
 }
 
-async fn activity() -> Json<Value> {
-    let a = ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
-    Json(json!({ "ok": true, "entries": a.iter().collect::<Vec<_>>() }))
-}
-
 #[derive(Deserialize)]
 struct ResultIn {
     id: String,
@@ -446,7 +498,18 @@ pub(super) fn saved(key: &str) -> Option<Value> {
 
 /// The saved connections under `key` (a list of objects, each with a `name`).
 fn saved_list(key: &str) -> Vec<Value> {
-    match saved(key) {
+    crate::server::store::saved_now()
+        .map(|all| list_in(&all, key))
+        .unwrap_or_default()
+}
+
+/// The list of objects with a `name` that the saved data `all` holds under `key` (JSON text).
+fn list_in(all: &Value, key: &str) -> Vec<Value> {
+    let parsed = all
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|t| serde_json::from_str(t).ok());
+    match parsed {
         Some(Value::Array(a)) => a.into_iter().filter(|c| c["name"].is_string()).collect(),
         _ => Vec::new(),
     }
@@ -605,8 +668,11 @@ fn shown_value(v: &Value, secrets: &Masker) -> Option<Value> {
 /// What the assistant may read, panel by panel: how many are saved, and how many of those it may
 /// read (the overview says when it may read nothing at all).
 pub fn readable_counts() -> Value {
+    // the window asks for this with every status: one read of the file, and no secret is needed
+    // to count (a name and the box are never one), so the keychain is not asked
+    let saved = crate::server::store::saved_as_kept().unwrap_or(Value::Null);
     let count = |keys: &[&str]| {
-        let all: Vec<Value> = keys.iter().flat_map(|k| saved_list(k)).collect();
+        let all: Vec<Value> = keys.iter().flat_map(|k| list_in(&saved, k)).collect();
         json!({ "saved": all.len(), "readable": all.iter().filter(|c| c["aiRead"] == true).count() })
     };
     json!({
@@ -725,6 +791,24 @@ mod tests {
     static WINDOW_TESTS: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn saved_connections_are_counted_from_the_file_as_kept_with_their_secrets_still_markers() {
+        // Arrange: the data file's form, a password a keychain marker; one entry has no name
+        let conns = json!([
+            { "name": "prod", "url": "redis://:@@conduit-keychain:abc@@@h", "aiRead": true },
+            { "name": "dev", "aiRead": false },
+            { "url": "redis://nameless" },
+        ]);
+        let all = json!({ REDIS_CONNS: conns.to_string(), DB_CONNS: "not json" });
+        // Act
+        let redis = list_in(&all, REDIS_CONNS);
+        // Assert: the named ones, as saved; text that is not a list, and a key not there, are none
+        assert_eq!(redis.len(), 2);
+        assert_eq!(redis[0]["aiRead"], true);
+        assert!(list_in(&all, DB_CONNS).is_empty());
+        assert!(list_in(&all, KAFKA_CONNS).is_empty());
+    }
+
+    #[test]
     fn a_name_in_another_case_finds_a_connection_only_when_it_is_the_only_one() {
         let list = |names: &[&str]| {
             names
@@ -745,6 +829,53 @@ mod tests {
             "two to guess between"
         );
         assert!(named(list(&["prod"]), "dev").is_none());
+    }
+
+    // read_result refused a valid id at once after a restart ("there is no prepared item"),
+    // though the window still held the tab and could send it
+    #[test]
+    fn a_prepared_id_is_still_known_after_a_restart() {
+        let _g = crate::server::ai::panel::tasks::tests::fresh();
+        // given before this run: in the store only, as after a restart
+        keep_issued("before-restart");
+        assert_eq!(issued("before-restart"), Issued::BeforeRestart);
+        assert_eq!(issued("T12"), Issued::Never);
+        // only the latest are kept
+        for i in 0..ISSUED_MAX + 5 {
+            keep_issued(&format!("id-{i}"));
+        }
+        assert_eq!(issued("before-restart"), Issued::Never);
+        assert_eq!(issued("id-4"), Issued::Never);
+        assert_eq!(
+            issued(&format!("id-{}", ISSUED_MAX + 4)),
+            Issued::BeforeRestart
+        );
+        // prepared by another Conduit on the same store: one still running (its process there,
+        // its sessions seen lately) is where the response goes; a pid alone, with no such
+        // Conduit, is from before a restart
+        let now = crate::server::ai::panel::db::now();
+        crate::server::ai::panel::db::with(|c| {
+            c.execute(
+                "INSERT INTO prepared (id, at, pid) VALUES ('other', ?1, 1)",
+                [&now],
+            )
+        })
+        .unwrap();
+        assert_eq!(issued("other"), Issued::BeforeRestart);
+        crate::server::ai::panel::db::with(|c| {
+            c.execute(
+                "INSERT INTO sessions (id, started_at, owner_pid, owner_seen) VALUES ('dev-serve', ?1, 1, ?1)",
+                [&now],
+            )
+        })
+        .unwrap();
+        assert_eq!(issued("other"), Issued::Elsewhere);
+        // given this run
+        let _w = WINDOW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        WINDOWS.fetch_add(1, Ordering::SeqCst);
+        let id = prepare("http", json!({})).unwrap();
+        WINDOWS.fetch_sub(1, Ordering::SeqCst);
+        assert_eq!(issued(&id), Issued::ThisRun);
     }
 
     #[test]

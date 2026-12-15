@@ -77,8 +77,10 @@ struct DbPrepareArgs {
 struct RedisPrepareArgs {
     /// A saved Redis connection's name (connections lists them).
     connection: String,
-    /// Commands, one per line (e.g. SET order:1 paid), quoted as in redis-cli. One that deletes, takes out, blocks, runs a script or reconfigures asks the user twice; SET and the like run on one click.
-    commands: String,
+    /// Commands, one per line (SET order:1 paid) quoted as in redis-cli (a quote left open is refused, as redis-cli does), or a list of them, each a line or its words. One that deletes, takes out, blocks, runs a script or reconfigures asks the user twice; SET and the like run on one click.
+    #[serde(alias = "command")]
+    #[schemars(extend("aliases" = ["command"]))]
+    commands: RedisLines,
     /// One short line for the user: what these commands are for.
     note: Option<String>,
 }
@@ -95,8 +97,167 @@ struct DbReadArgs {
 struct RedisReadArgs {
     /// A saved Redis connection's name, from `connections`; it must allow you to read.
     connection: String,
-    /// The command and its arguments, one per item: ["GET","user:1"], ["SCAN","0","MATCH","u:*"]. Reading commands only.
-    command: Vec<String>,
+    /// The command: its words, one per item (["GET","user:1"], ["SCAN","0","MATCH","u:*"]), or one line quoted as in redis-cli. Reading commands only.
+    command: RedisWords,
+}
+
+/// One Redis command as the assistant may give it, in redis_read and redis_prepare alike.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+enum RedisWords {
+    /// The command as one line, quoted as in redis-cli: SET "a key" 1.
+    Line(String),
+    /// The command and its arguments, one per item.
+    Words(Vec<String>),
+}
+
+/// The commands redis_prepare opens: lines of text, or a list of commands.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+enum RedisLines {
+    /// One command per line.
+    Text(String),
+    /// One command per item, each a line or its words.
+    List(Vec<RedisWords>),
+}
+
+impl RedisWords {
+    /// Its words, a line split as redis-cli splits it.
+    fn words(&self) -> Result<Vec<String>, String> {
+        match self {
+            RedisWords::Line(l) => redis_words(l),
+            RedisWords::Words(w) => Ok(w.clone()),
+        }
+    }
+
+    /// It as one line of the Commands box, words quoted where redis-cli needs them.
+    fn line(&self) -> String {
+        match self {
+            RedisWords::Line(l) => l.trim().to_string(),
+            RedisWords::Words(w) => w
+                .iter()
+                .map(|x| {
+                    if !x.is_empty()
+                        && !x.contains(|c: char| c.is_whitespace() || "\"'\\".contains(c))
+                    {
+                        x.clone()
+                    } else {
+                        let escaped: String = x
+                            .chars()
+                            .map(|c| match c {
+                                '"' => "\\\"".into(),
+                                '\\' => "\\\\".into(),
+                                '\n' => "\\n".into(),
+                                '\r' => "\\r".into(),
+                                '\t' => "\\t".into(),
+                                c => c.to_string(),
+                            })
+                            .collect();
+                        format!("\"{escaped}\"")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
+}
+
+impl RedisLines {
+    /// The Commands box's text: one command per line.
+    fn text(&self) -> String {
+        match self {
+            RedisLines::Text(t) => t.clone(),
+            RedisLines::List(l) => l
+                .iter()
+                .map(RedisWords::line)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+}
+
+/// A line's words as redis-cli reads them, exactly as the Commands box splits them (`splitArgs`
+/// in `redisArgs.ts`), so a line means the same command to the assistant as to the user: spaces
+/// separate words and quotes group them, anywhere in a word. In "…" a backslash escapes (\" \\
+/// \n \r \t \b \a, \xHH a byte; any other character, a bad \x included, stands for itself);
+/// in '…' only \' does. A quote never closed, or a closing quote with more right after it, is
+/// refused as redis-cli refuses it, so nothing is sent cut short.
+fn redis_words(line: &str) -> Result<Vec<String>, String> {
+    let c: Vec<char> = line.chars().collect();
+    let n = c.len();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < n {
+        while i < n && c[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let mut word = String::new();
+        while i < n && !c[i].is_whitespace() {
+            let q = c[i];
+            if q != '"' && q != '\'' {
+                word.push(q);
+                i += 1;
+                continue;
+            }
+            let opened = i;
+            i += 1;
+            while i < n && c[i] != q {
+                let next = c.get(i + 1).copied();
+                match (c[i], next) {
+                    ('\\', Some('\'')) if q == '\'' => {
+                        word.push('\'');
+                        i += 2;
+                    }
+                    ('\\', Some(e)) if q == '"' => {
+                        let hex: String = c[(i + 2).min(n)..(i + 4).min(n)].iter().collect();
+                        match u8::from_str_radix(&hex, 16) {
+                            Ok(b)
+                                if e == 'x'
+                                    && hex.len() == 2
+                                    && hex.chars().all(|h| h.is_ascii_hexdigit()) =>
+                            {
+                                word.push(char::from(b));
+                                i += 4;
+                            }
+                            _ => {
+                                word.push(match e {
+                                    'n' => '\n',
+                                    'r' => '\r',
+                                    't' => '\t',
+                                    'b' => '\u{8}',
+                                    'a' => '\u{7}',
+                                    o => o,
+                                });
+                                i += 2;
+                            }
+                        }
+                    }
+                    (o, _) => {
+                        word.push(o);
+                        i += 1;
+                    }
+                }
+            }
+            if i >= n {
+                let kind = if q == '"' { "double" } else { "single" };
+                return Err(format!(
+                    "the {kind} quote at column {} is never closed in {line:?}",
+                    opened + 1
+                ));
+            }
+            i += 1; // the closing quote
+            if i < n && !c[i].is_whitespace() {
+                return Err(format!(
+                    "the closing quote at column {i} must be followed by a space in {line:?}"
+                ));
+            }
+        }
+        out.push(word);
+    }
+    Ok(out)
 }
 
 /// The value a prepared message carries, and whether it is base64: text, bytes as base64, or
@@ -187,7 +348,6 @@ impl Conduit {
         &self,
         Parameters(a): Parameters<TopicsReadArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let detail = json!({ "system": a.system, "connection": a.connection });
         let (key, what) = match a.system.as_str() {
             "kafka" => (assistant::KAFKA_CONNS, "Kafka"),
             "pulsar" => (assistant::PULSAR_CONNS, "Pulsar"),
@@ -195,13 +355,12 @@ impl Conduit {
                 return refused(
                     "broker_topics",
                     format!("system {other:?}: kafka or pulsar"),
-                    detail,
                 )
             }
         };
         let conn = match assistant::readable(key, what, &a.connection) {
             Ok(c) => c,
-            Err(e) => return refused("broker_topics", e, detail),
+            Err(e) => return refused("broker_topics", e),
         };
         let topics = if a.system == "kafka" {
             crate::server::data::kafka::topics_of(conn).await
@@ -226,16 +385,11 @@ impl Conduit {
             Ok(t) => {
                 let total = t.len();
                 let shown = pick_topics(t, a.contains.as_deref(), a.internal == Some(true));
-                assistant::record(
-                    "broker_topics",
-                    &format!(
-                        "Listed {} of {}",
-                        counted(shown.len(), "topic"),
-                        a.connection
-                    ),
-                    true,
-                    detail,
-                );
+                assistant::record(&format!(
+                    "Listed {} of {}",
+                    counted(shown.len(), "topic"),
+                    a.connection
+                ));
                 let mut out = json!({ "topics": shown, "total": total });
                 if shown.len() == BROKER_TOPICS_MAX {
                     out["note"] = json!(format!(
@@ -244,7 +398,7 @@ impl Conduit {
                 }
                 result(Ok(for_ai(out)))
             }
-            Err(e) => refused("broker_topics", e, detail),
+            Err(e) => refused("broker_topics", e),
         }
     }
 
@@ -255,7 +409,6 @@ impl Conduit {
         &self,
         Parameters(a): Parameters<ProducePrepareArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let detail = json!({ "system": a.system, "connection": a.connection, "topic": a.topic });
         let key = match a.system.as_str() {
             "kafka" => assistant::KAFKA_CONNS,
             "pulsar" => assistant::PULSAR_CONNS,
@@ -263,7 +416,6 @@ impl Conduit {
                 return refused(
                     "produce_prepare",
                     format!("system {other:?}: kafka or pulsar"),
-                    detail,
                 )
             }
         };
@@ -274,13 +426,12 @@ impl Conduit {
                     "there is no saved {} connection named {} (connections lists them)",
                     a.system, a.connection
                 ),
-                detail,
             );
         };
         let (value, base64) =
             match prepared_value(&a.system, a.value, a.value_base64, a.deliver_after_ms) {
                 Ok(v) => v,
-                Err(e) => return refused("produce_prepare", e, detail),
+                Err(e) => return refused("produce_prepare", e),
             };
         let data = json!({
             "connection": connection,
@@ -294,17 +445,12 @@ impl Conduit {
         });
         match assistant::prepare(&a.system, data.clone()) {
             Ok(id) => {
-                assistant::record(
-                    "produce_prepare",
-                    &format!("Prepared a message to {}", a.topic),
-                    true,
-                    data,
-                );
+                assistant::record(&format!("Prepared a message to {}", a.topic));
                 result(Ok(
                     json!({ "id": id, "status": format!("opened in the {} panel; the user checks it and presses Publish", if a.system == "kafka" { "Kafka" } else { "Pulsar" }) }),
                 ))
             }
-            Err(e) => refused("produce_prepare", e, data),
+            Err(e) => refused("produce_prepare", e),
         }
     }
 
@@ -315,7 +461,6 @@ impl Conduit {
         &self,
         Parameters(a): Parameters<DbPrepareArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let detail = json!({ "connection": a.connection });
         let Some((name, read)) = assistant::saved_entry(assistant::DB_CONNS, &a.connection) else {
             return refused(
                 "db_prepare",
@@ -323,26 +468,20 @@ impl Conduit {
                     "there is no saved database connection named {} (connections lists them)",
                     a.connection
                 ),
-                detail,
             );
         };
         if a.query.trim().is_empty() {
-            return refused("db_prepare", "give the query".into(), detail);
+            return refused("db_prepare", "give the query".into());
         }
         let data = json!({ "connection": name, "query": a.query, "aiRead": read, "note": a.note });
         match assistant::prepare("db", data.clone()) {
             Ok(id) => {
-                assistant::record(
-                    "db_prepare",
-                    &format!("Prepared a query on {name}"),
-                    true,
-                    detail,
-                );
+                assistant::record(&format!("Prepared a query on {name}"));
                 result(Ok(
                     json!({ "id": id, "status": "opened in the DB panel; the user checks it and presses Run" }),
                 ))
             }
-            Err(e) => refused("db_prepare", e, data),
+            Err(e) => refused("db_prepare", e),
         }
     }
 
@@ -353,7 +492,6 @@ impl Conduit {
         &self,
         Parameters(a): Parameters<RedisPrepareArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let detail = json!({ "connection": a.connection });
         let Some((name, read)) = assistant::saved_entry(assistant::REDIS_CONNS, &a.connection)
         else {
             return refused(
@@ -362,33 +500,28 @@ impl Conduit {
                     "there is no saved Redis connection named {} (connections lists them)",
                     a.connection
                 ),
-                detail,
             );
         };
-        if a.commands.trim().is_empty() {
-            return refused("redis_prepare", "give at least one command".into(), detail);
+        let commands = a.commands.text();
+        if commands.trim().is_empty() {
+            return refused("redis_prepare", "give at least one command".into());
         }
         let data =
-            json!({ "connection": name, "commands": a.commands, "aiRead": read, "note": a.note });
+            json!({ "connection": name, "commands": commands, "aiRead": read, "note": a.note });
         match assistant::prepare("redis", data.clone()) {
             Ok(id) => {
-                assistant::record(
-                    "redis_prepare",
-                    &format!(
-                        "Prepared {} on {name}",
-                        counted(
-                            a.commands.lines().filter(|l| !l.trim().is_empty()).count(),
-                            "Redis command"
-                        )
-                    ),
-                    true,
-                    detail,
-                );
+                assistant::record(&format!(
+                    "Prepared {} on {name}",
+                    counted(
+                        commands.lines().filter(|l| !l.trim().is_empty()).count(),
+                        "Redis command"
+                    )
+                ));
                 result(Ok(
                     json!({ "id": id, "status": "opened in the Redis panel, Commands; the user checks them and presses Run" }),
                 ))
             }
-            Err(e) => refused("redis_prepare", e, data),
+            Err(e) => refused("redis_prepare", e),
         }
     }
 
@@ -401,18 +534,18 @@ impl Conduit {
     ) -> Result<CallToolResult, McpError> {
         let conn = match assistant::readable(assistant::DB_CONNS, "database", &a.connection) {
             Ok(c) => c,
-            Err(e) => {
-                return refused(
-                    "db_read",
-                    e,
-                    json!({ "connection": a.connection, "query": a.query }),
-                )
-            }
+            Err(e) => return refused("db_read", e),
         };
         let driver = conn["driver"].as_str().unwrap_or_default().to_string();
         let url = conn["url"].as_str().unwrap_or_default().trim().to_string();
-        let Json(out) =
-            crate::server::data::db::run_query(driver.clone(), url, a.query.clone(), true).await;
+        let Json(out) = crate::server::data::db::run_query(
+            driver.clone(),
+            url,
+            a.query.clone(),
+            true,
+            crate::server::data::db::QUERY_TIMEOUT,
+        )
+        .await;
         let ok = out["ok"] == true;
         let summary = if ok {
             format!(
@@ -427,12 +560,7 @@ impl Conduit {
                 out["error"].as_str().unwrap_or("error")
             )
         };
-        assistant::record(
-            "db_read",
-            &summary,
-            ok,
-            json!({ "connection": a.connection, "query": a.query }),
-        );
+        assistant::record(&summary);
         let out = for_ai(db_for_ai(out));
         if ok {
             result(Ok(out))
@@ -448,29 +576,24 @@ impl Conduit {
         &self,
         Parameters(a): Parameters<RedisReadArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let detail = json!({ "connection": a.connection, "command": a.command });
+        let command = match a.command.words() {
+            Ok(w) if !w.is_empty() => w,
+            Ok(_) => return refused("redis_read", "give a command".into()),
+            Err(e) => return refused("redis_read", e),
+        };
         let conn = match assistant::readable(assistant::REDIS_CONNS, "Redis", &a.connection) {
             Ok(c) => c,
-            Err(e) => return refused("redis_read", e, detail),
+            Err(e) => return refused("redis_read", e),
         };
         let Some(url) = conn["url"].as_str().map(str::to_string) else {
-            return refused(
-                "redis_read",
-                format!(
+            return refused("redis_read", format!(
                     "the Redis connection \"{}\" was saved by an older Conduit; ask the user to open it and save it again",
                     a.connection
-                ),
-                detail,
-            );
+                ));
         };
-        let Json(out) = crate::server::data::redis::read_command(url, a.command.clone()).await;
+        let Json(out) = crate::server::data::redis::read_command(url, command.clone()).await;
         let ok = out["ok"] == true;
-        let shown = a
-            .command
-            .first()
-            .cloned()
-            .unwrap_or_default()
-            .to_uppercase();
+        let shown = command.first().cloned().unwrap_or_default().to_uppercase();
         let summary = if ok {
             format!("Ran {shown} on {}", a.connection)
         } else {
@@ -480,12 +603,7 @@ impl Conduit {
                 out["error"].as_str().unwrap_or("error")
             )
         };
-        assistant::record(
-            "redis_read",
-            &summary,
-            ok,
-            json!({ "connection": a.connection, "command": a.command }),
-        );
+        assistant::record(&summary);
         let out = for_ai(out);
         if ok {
             result(Ok(out))
@@ -497,6 +615,30 @@ impl Conduit {
 
 #[cfg(test)]
 mod tests {
+
+    // redis_read took only a list and redis_prepare only a text: a line given to one or words to
+    // the other must mean the same command
+    #[test]
+    fn a_redis_command_reads_the_same_as_a_line_or_as_words() {
+        use super::{redis_words, RedisLines, RedisWords};
+        assert_eq!(
+            redis_words(r#"SET "a key" 'it\'s' "x\"y\n""#).unwrap(),
+            ["SET", "a key", "it's", "x\"y\n"]
+        );
+        assert!(redis_words(r#"GET "open"#).is_err());
+        // the same words as the Commands box (and redis-cli): a bad \x stands for itself, a short
+        // one keeps the closing quote, a quote may start mid-word, a quote closed mid-word is refused
+        assert_eq!(redis_words(r#"GET "\xZZ""#).unwrap(), ["GET", "xZZ"]);
+        assert_eq!(redis_words(r#"GET "\x4""#).unwrap(), ["GET", "x4"]);
+        assert_eq!(redis_words(r#"GET "\x41\b""#).unwrap(), ["GET", "A\u{8}"]);
+        assert_eq!(redis_words(r#"GET a"b c""#).unwrap(), ["GET", "ab c"]);
+        assert_eq!(redis_words(r"GET 'a\b'").unwrap(), ["GET", r"a\b"]);
+        assert!(redis_words(r#"GET "a"b"#).is_err());
+        let words = RedisWords::Words(vec!["SET".into(), "a key".into(), "x\"y".into()]);
+        assert_eq!(redis_words(&words.line()).unwrap(), words.words().unwrap());
+        let list = RedisLines::List(vec![RedisWords::Line("GET a".into()), words]);
+        assert_eq!(list.text(), "GET a\nSET \"a key\" \"x\\\"y\"");
+    }
 
     #[test]
     fn a_prepared_message_is_text_bytes_or_a_kafka_tombstone() {

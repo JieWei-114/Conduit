@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useFlags } from '../ai/AiFlags';
 import { SaveAs } from './SaveAs';
-import { useArmedConfirm } from '../hooks/useArmedConfirm';
+import { confirmLabel, useArmedConfirm } from '../hooks/useArmedConfirm';
 import { useDialog } from '../hooks/useDialog';
 import { LongField } from './ui';
 import { VarList } from './VarList';
@@ -345,8 +345,8 @@ function EnvDialog({ onClose, onMessage }: { onClose: () => void; onMessage: (m:
           </button>
         </div>
         <div className="hint m-0">
-          Named sets of values, e.g. dev and prod, shared by HTTP, gRPC and WS/SSE. Kept in conduit-data.json with their
-          secrets.
+          Named sets of values, e.g. dev and prod, shared by HTTP, gRPC and WS/SSE. Kept with Conduit's data; a value
+          marked secret is kept in the macOS Keychain, not in the data file.
         </div>
 
         <div className="inline mt-3">
@@ -365,9 +365,11 @@ function EnvDialog({ onClose, onMessage }: { onClose: () => void; onMessage: (m:
             ))}
           </div>
           <span className="spacer" />
+          {/* with none yet, naming the first is the only thing to do: the field is open already */}
           <SaveAs
             label="Add environment"
             placeholder="e.g. staging"
+            startOpen={!envs.envs.length}
             onSave={(name) => {
               if (envs.envs.some((e) => e.name === name)) return { keepOpen: `"${name}" already exists — choose another name` };
               const base = env?.vars.map((v) => ({ ...v })) ?? [];
@@ -401,7 +403,7 @@ function EnvDialog({ onClose, onMessage }: { onClose: () => void; onMessage: (m:
                 onMouseLeave={del.disarm}
                 onBlur={del.disarm}
               >
-                {del.showsArmed(env.name) ? 'Click again to delete' : 'Delete'}
+                {del.showsArmed(env.name) ? confirmLabel('delete') : 'Delete'}
               </button>
             </div>
             <VarList

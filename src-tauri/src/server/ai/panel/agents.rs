@@ -233,7 +233,7 @@ pub fn add_standards_in(
     Ok(Ok(()))
 }
 
-/// Delete an agent with what is its own (its memory, instructions and summaries); its tokens
+/// Delete an agent with what is its own (its instructions and summaries); its tokens
 /// are revoked, so none outlives it as a token for every tool.
 pub fn delete_agent(id: &str) -> Result<(), String> {
     let n = db::with(|c| {
@@ -257,7 +257,7 @@ pub fn delete_agent(id: &str) -> Result<(), String> {
     if n == 0 {
         return Err("there is no such agent".into());
     }
-    for kind in ["agents", "memory", "rules", "summaries"] {
+    for kind in ["agents", "rules", "summaries"] {
         changed(kind);
     }
     Ok(())
@@ -372,13 +372,34 @@ fn delete_skill(id: &str) -> Result<(), String> {
 }
 
 pub fn search_skills(q: &str) -> Result<Vec<Skill>, String> {
-    let Some(q) = super::tasks::fts_query(q) else {
+    let fts = super::tasks::fts_query(q);
+    let cjk = super::tasks::cjk_filter(q, &["s.name", "s.description", "s.body"]);
+    if fts.is_none() && cjk.is_none() {
         return skills();
-    };
+    }
+    // best match first when FTS5 can rank; by name when only CJK words were given
+    let mut sql = String::from("SELECT s.* FROM skills s");
+    let mut wh: Vec<String> = vec![];
+    let mut args: Vec<String> = vec![];
+    if let Some(q) = &fts {
+        sql.push_str(" JOIN skills_fts f ON f.rowid = s.rowid");
+        wh.push("skills_fts MATCH ?".into());
+        args.push(q.clone());
+    }
+    if let Some((cond, words)) = cjk {
+        wh.push(cond);
+        args.extend(words);
+    }
+    sql.push_str(&format!(" WHERE {}", wh.join(" AND ")));
+    sql.push_str(if fts.is_some() {
+        " ORDER BY rank LIMIT 50"
+    } else {
+        " ORDER BY s.name COLLATE NOCASE LIMIT 50"
+    });
     db::with(|c| {
-        let mut st = c.prepare("SELECT s.* FROM skills s JOIN skills_fts f ON f.rowid = s.rowid WHERE skills_fts MATCH ?1 ORDER BY rank LIMIT 50")?;
+        let mut st = c.prepare(&sql)?;
         let rows = st
-            .query_map([q], skill_row)?
+            .query_map(rusqlite::params_from_iter(args.iter()), skill_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     })
@@ -456,7 +477,7 @@ fn as_claude_agent(a: &Agent) -> String {
             a.skills.join(", ")
         ));
     }
-    out.push_str(&format!("When Conduit is connected, call `agent_get` with \"{}\" first: it has this agent's current definition and memory.\n", a.name));
+    out.push_str(&format!("When Conduit is connected, call `agent_get` with \"{}\" first: it has this agent's current definition and your instructions for it.\n", a.name));
     out
 }
 

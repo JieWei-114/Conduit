@@ -66,12 +66,10 @@ impl Conduit {
         let timeout = Duration::from_secs(a.timeout_seconds.unwrap_or(60).clamp(1, WAIT_MAX));
         let look_back = Duration::from_secs(a.look_back_seconds.unwrap_or(0).min(3600));
         let contains = a.contains.clone().filter(|c| !c.is_empty());
-        let detail = json!({ "source": a.source, "connection": a.connection, "topic": a.topic, "contains": contains, "timeoutSeconds": timeout.as_secs() });
         let Ok(_slot) = WATCHES.try_acquire() else {
             return refused(
                 "watch",
                 "four waits are already running; wait for one to end".into(),
-                detail,
             );
         };
         let need = |v: &Option<String>, what: &str| {
@@ -85,7 +83,7 @@ impl Conduit {
         {
             "webhook" => {
                 if let Err(e) = assistant::webhook_readable() {
-                    return refused("watch", e, detail);
+                    return refused("watch", e);
                 }
                 (
                     "webhook".into(),
@@ -100,11 +98,11 @@ impl Conduit {
             "ci" => {
                 let name = match need(&a.connection, "connection (the CI source's name)") {
                     Ok(n) => n,
-                    Err(e) => return refused("watch", e, detail),
+                    Err(e) => return refused("watch", e),
                 };
                 let saved = match assistant::readable(assistant::CI_SOURCES, "CI", &name) {
                     Ok(s) => s,
-                    Err(e) => return refused("watch", e, detail),
+                    Err(e) => return refused("watch", e),
                 };
                 let timeout =
                     Duration::from_secs(a.timeout_seconds.unwrap_or(300).clamp(1, DEPLOY_WAIT_MAX));
@@ -124,7 +122,6 @@ impl Conduit {
                         return refused(
                             "watch",
                             format!("{id} is not a pipeline change that deploy_prepare gave you"),
-                            detail,
                         );
                     };
                     let answer = assistant::result_of(&id, timeout).await;
@@ -137,12 +134,7 @@ impl Conduit {
                             Some(v) if v["sent"] != true => "the user did not confirm the change, so nothing runs",
                             Some(_) => "the change was confirmed but the provider did not take it (see `answer`)",
                         };
-                        assistant::record(
-                            "watch",
-                            &format!("Waited for {name}: {status}"),
-                            false,
-                            detail,
-                        );
+                        assistant::record(&format!("Waited for {name}: {status}"));
                         return result(Ok(for_ai(
                             json!({ "ended": false, "made": false, "status": status, "answer": answer }),
                         )));
@@ -160,7 +152,7 @@ impl Conduit {
                 let (pipeline, run) =
                     match (need(&pipeline_from, "pipeline"), need(&run_from, "run")) {
                         (Ok(p), Ok(r)) => (p, r),
-                        (Err(e), _) | (_, Err(e)) => return refused("watch", e, detail),
+                        (Err(e), _) | (_, Err(e)) => return refused("watch", e),
                     };
                 // a run's status every 10 s (well inside the providers' rate limits), the first
                 // look sooner; a failed look is tried again until the end
@@ -210,16 +202,11 @@ impl Conduit {
                                 timeout.as_secs()
                             )
                         };
-                        assistant::record("watch", &said, ended, detail);
+                        assistant::record(&said);
                         result(Ok(json!({ "ended": ended, "status": status })))
                     }
                     Err(e) => {
-                        assistant::record(
-                            "watch",
-                            &format!("Could not watch run {run} of {name}: {e}"),
-                            false,
-                            detail,
-                        );
+                        assistant::record(&format!("Could not watch run {run} of {name}: {e}"));
                         result(Err(e))
                     }
                 };
@@ -227,14 +214,14 @@ impl Conduit {
             "rollout" => {
                 let name = match need(&a.connection, "connection (the Deploy target's name)") {
                     Ok(n) => n,
-                    Err(e) => return refused("watch", e, detail),
+                    Err(e) => return refused("watch", e),
                 };
                 let t: crate::server::operate::kube::Target =
                     match assistant::readable(assistant::DEPLOY_TARGETS, "Deploy", &name)
                         .and_then(|s| serde_json::from_value(s).map_err(|e| e.to_string()))
                     {
                         Ok(t) => t,
-                        Err(e) => return refused("watch", e, detail),
+                        Err(e) => return refused("watch", e),
                     };
                 let timeout =
                     Duration::from_secs(a.timeout_seconds.unwrap_or(300).clamp(1, DEPLOY_WAIT_MAX));
@@ -253,12 +240,7 @@ impl Conduit {
                             Some(v) if v["sent"] != true => "the user did not confirm the change, so nothing rolls out",
                             Some(_) => "the change was confirmed but the cluster did not take it (see `answer`)",
                         };
-                        assistant::record(
-                            "watch",
-                            &format!("Waited for {name}: {status}"),
-                            false,
-                            detail,
-                        );
+                        assistant::record(&format!("Waited for {name}: {status}"));
                         return result(Ok(for_ai(
                             json!({ "ended": false, "made": false, "status": status, "answer": answer }),
                         )));
@@ -276,13 +258,9 @@ impl Conduit {
                             }
                         }
                         None => {
-                            return refused(
-                                "watch",
-                                format!(
+                            return refused("watch", format!(
                                     "{id} is not a change to a Deployment that deploy_prepare gave you"
-                                ),
-                                detail,
-                            );
+                                ));
                         }
                     }
                 }
@@ -311,7 +289,7 @@ impl Conduit {
                                 timeout.as_secs()
                             ),
                         };
-                        assistant::record("watch", &said, how == Waited::Ended, detail);
+                        assistant::record(&said);
                         let mut out = json!({ "ended": how == Waited::Ended, "stuck": how == Waited::Stuck, "paused": how == Waited::Paused, "state": state, "rollout": last });
                         if let Some(n) = unsure {
                             out["note"] = json!(n);
@@ -320,12 +298,7 @@ impl Conduit {
                     }
                     Err(e) => {
                         let e = crate::server::operate::kube::without_kubeconfig_path(&t, &e);
-                        assistant::record(
-                            "watch",
-                            &format!("Could not watch {name}: {e}"),
-                            false,
-                            detail,
-                        );
+                        assistant::record(&format!("Could not watch {name}: {e}"));
                         result(Err(e))
                     }
                 };
@@ -333,12 +306,12 @@ impl Conduit {
             "metric" => {
                 let name = match need(&a.connection, "connection (the Metrics source's name)") {
                     Ok(n) => n,
-                    Err(e) => return refused("watch", e, detail),
+                    Err(e) => return refused("watch", e),
                 };
                 let source = match assistant::readable(assistant::METRICS_SOURCES, "Metrics", &name)
                 {
                     Ok(s) => s,
-                    Err(e) => return refused("watch", e, detail),
+                    Err(e) => return refused("watch", e),
                 };
                 let line = match (a.above, a.below) {
                     (Some(x), Some(y)) => format!("above {x} or below {y}"),
@@ -359,35 +332,20 @@ impl Conduit {
                 .await;
                 return match out {
                     Ok((Some(hit), _)) => {
-                        assistant::record(
-                            "watch",
-                            &format!("{what} on {name} went {line}"),
-                            true,
-                            detail,
-                        );
+                        assistant::record(&format!("{what} on {name} went {line}"));
                         result(Ok(for_ai(json!({ "found": true, "crossed": hit }))))
                     }
                     Ok((None, last)) => {
-                        assistant::record(
-                            "watch",
-                            &format!(
-                                "Waited {}s for {what} on {name} to go {line}: it did not",
-                                timeout.as_secs()
-                            ),
-                            false,
-                            detail,
-                        );
+                        assistant::record(&format!(
+                            "Waited {}s for {what} on {name} to go {line}: it did not",
+                            timeout.as_secs()
+                        ));
                         result(Ok(for_ai(
                             json!({ "found": false, "last": last, "status": format!("not {line} within {}s", timeout.as_secs()) }),
                         )))
                     }
                     Err(e) => {
-                        assistant::record(
-                            "watch",
-                            &format!("Could not watch {name}: {e}"),
-                            false,
-                            detail,
-                        );
+                        assistant::record(&format!("Could not watch {name}: {e}"));
                         result(Err(source_error(&e, &source, &name)))
                     }
                 };
@@ -395,11 +353,11 @@ impl Conduit {
             "log" => {
                 let name = match need(&a.connection, "connection (the Logs source's name)") {
                     Ok(n) => n,
-                    Err(e) => return refused("watch", e, detail),
+                    Err(e) => return refused("watch", e),
                 };
                 let source = match assistant::readable(assistant::LOG_SOURCES, "Logs", &name) {
                     Ok(s) => s,
-                    Err(e) => return refused("watch", e, detail),
+                    Err(e) => return refused("watch", e),
                 };
                 (
                     name,
@@ -421,11 +379,11 @@ impl Conduit {
                 let (name, topic) =
                     match (need(&a.connection, "connection"), need(&a.topic, "topic")) {
                         (Ok(n), Ok(t)) => (n, t),
-                        (Err(e), _) | (_, Err(e)) => return refused("watch", e, detail),
+                        (Err(e), _) | (_, Err(e)) => return refused("watch", e),
                     };
                 let conn = match assistant::readable(key, what, &name) {
                     Ok(c) => c,
-                    Err(e) => return refused("watch", e, detail),
+                    Err(e) => return refused("watch", e),
                 };
                 let out = if a.source == "kafka" {
                     crate::server::data::kafka::wait_record(
@@ -453,7 +411,6 @@ impl Conduit {
                     format!(
                     "unknown source {other}: webhook, kafka, pulsar, log, metric, rollout or ci"
                 ),
-                    detail,
                 )
             }
         };
@@ -463,37 +420,22 @@ impl Conduit {
             .unwrap_or_default();
         match outcome {
             Ok((Some(found), others)) => {
-                assistant::record(
-                    "watch",
-                    &format!("Got a message{filter} from {label}"),
-                    true,
-                    detail,
-                );
+                assistant::record(&format!("Got a message{filter} from {label}"));
                 result(Ok(for_ai(
                     json!({ "found": true, "message": found, "othersSkipped": others }),
                 )))
             }
             Ok((None, others)) => {
-                assistant::record(
-                    "watch",
-                    &format!(
-                        "Waited {}s for a message{filter} from {label}: none came",
-                        timeout.as_secs()
-                    ),
-                    false,
-                    detail,
-                );
+                assistant::record(&format!(
+                    "Waited {}s for a message{filter} from {label}: none came",
+                    timeout.as_secs()
+                ));
                 result(Ok(
                     json!({ "found": false, "othersSkipped": others, "status": format!("nothing{filter} within {}s", timeout.as_secs()) }),
                 ))
             }
             Err(e) => {
-                assistant::record(
-                    "watch",
-                    &format!("Could not watch {label}: {e}"),
-                    false,
-                    detail,
-                );
+                assistant::record(&format!("Could not watch {label}: {e}"));
                 result(Err(e))
             }
         }

@@ -183,19 +183,22 @@ export async function startConduit({ files = {}, env = {} } = {}) {
         await s.close();
       }
     },
-    /** A session of several calls, as one assistant connection. */
-    async mcpSession({ token, client = 'e2e' } = {}) {
+    /** A session of several calls, as one assistant connection: `client` and `version` as its
+     *  clientInfo says them; `pid`, the client process its headers helper names (sent on every
+     *  request, as Claude Code's `headersHelper` does). */
+    async mcpSession({ token, client = 'e2e', version = '1', pid } = {}) {
       const tok = token ?? (await c.token());
       const h = {
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',
         authorization: `Bearer ${tok}`,
         host: `localhost:${port}`,
+        ...(pid ? { 'x-conduit-client-pid': String(pid) } : {}),
       };
       const init = await fetch(base + '/mcp', {
         method: 'POST',
         headers: h,
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: client, version: '1' } } }),
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: client, version } } }),
       });
       const sid = init.headers.get('mcp-session-id');
       const initBody = await init.text();
@@ -240,8 +243,9 @@ export async function startConduit({ files = {}, env = {} } = {}) {
       };
     },
 
-    /** A browser page logged in as the window, on `tab` when given. */
-    async page(browser, { tab, width = 1280, height = 860 } = {}) {
+    /** A browser page logged in as the window, on `tab` when given; `watch(page)` runs before it
+     *  loads (to listen from its first request on). */
+    async page(browser, { tab, width = 1280, height = 860, watch } = {}) {
       const ctx = await browser.newContext({ viewport: { width, height } });
       await ctx.addCookies([{ name: 'conduit_session', value: session, domain: 'localhost', path: '/' }]);
       const page = await ctx.newPage();
@@ -255,8 +259,10 @@ export async function startConduit({ files = {}, env = {} } = {}) {
       // sees what the store had to say (a file moved aside, for one).
       await ctx.addInitScript(() => localStorage.setItem('conduit.welcomed.v1', '1'));
       // Ready once the window's event stream is open: until then the server counts no window,
-      // and the assistant's prepare tools refuse.
-      const events = page.waitForResponse((r) => r.url().endsWith('/api/ai/events'));
+      // and the assistant's prepare tools refuse. Streams ride the window's one WebSocket
+      // (`/api/streams`), so "open" is that channel's head coming back.
+      watch?.(page);
+      const events = streamOpened(page, '/api/ai/events');
       await page.goto(base + '/');
       await events;
       // a phone shows the panels as one menu
@@ -293,6 +299,34 @@ export async function startConduit({ files = {}, env = {} } = {}) {
     },
   };
   return c;
+}
+
+/** Resolves once the page's stream to `path` (on the `/api/streams` WebSocket) answers 200, with
+ *  the channel's number. Set up before the page opens the stream. */
+export function streamOpened(page, path) {
+  return new Promise((resolve) => {
+    page.on('websocket', (ws) => {
+      if (!ws.url().endsWith('/api/streams')) return;
+      const chans = new Set();
+      ws.on('framesent', (f) => {
+        try {
+          const m = JSON.parse(f.payload);
+          if (m.op === 'open' && m.path.split('?')[0] === path) chans.add(m.ch);
+        } catch {
+          /* not a control frame */
+        }
+      });
+      ws.on('framereceived', (f) => {
+        if (typeof f.payload !== 'string') return;
+        try {
+          const m = JSON.parse(f.payload);
+          if (m.t === 'head' && chans.has(m.ch) && m.status === 200) resolve(m.ch);
+        } catch {
+          /* not a control frame */
+        }
+      });
+    });
+  });
 }
 
 /** The one browser a test file shares. */

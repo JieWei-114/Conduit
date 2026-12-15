@@ -212,4 +212,75 @@ describe('WS/SSE', () => {
       await page.context().close();
     }
   });
+  it('keeps Connect in the bar under the form, asks before deleting a saved connection, and opens one from ⌘K', async () => {
+    const form = { mode: 'ws', url: `ws://127.0.0.1:${port()}/echo` };
+    await onWs({ ...tab(form), 'conduit.ws.saved.v1': [{ name: 'echo conn', form }, { name: 'other conn', form: { ...form, url: `ws://127.0.0.1:${port()}/other` } }] }, async (page, panel) => {
+      // Connect sits where HTTP and gRPC have Send: the action bar
+      await panel.locator('.action-bar').getByRole('button', { name: 'Connect', exact: true }).waitFor();
+      await panel.getByRole('combobox', { name: 'Saved connections' }).selectOption('echo conn');
+      await panel.getByRole('button', { name: 'Delete', exact: true }).click();
+      await panel.getByRole('button', { name: 'Click again to delete' }).waitFor();
+      assert.ok((await page.evaluate(() => localStorage.getItem('conduit.ws.saved.v1'))).includes('echo conn'), 'kept after one click');
+      await page.waitForTimeout(700);
+      await panel.getByRole('button', { name: 'Click again to delete' }).click();
+      assert.ok(!(await page.evaluate(() => localStorage.getItem('conduit.ws.saved.v1'))).includes('echo conn'));
+      // ⌘K finds a saved connection and opens it here: this tab holds nothing of its own
+      const tabs = page.getByRole('tablist', { name: 'Connections' }).getByRole('tab');
+      const before = await tabs.count();
+      await page.getByRole('button', { name: /Go to/ }).click();
+      await page.locator('.switcher-input').fill('other conn');
+      await page.keyboard.press('Enter');
+      await until(async () => (await panel.getByLabel('URL').inputValue()).endsWith('/other'), 'the connection opened');
+      assert.equal(await tabs.count(), before, 'opened in this tab');
+      // changed, the tab keeps its change: the next one opens beside it
+      await panel.getByLabel('URL').fill(`ws://127.0.0.1:${port()}/mine`);
+      await page.getByRole('button', { name: /Go to/ }).click();
+      await page.locator('.switcher-input').fill('other conn');
+      await page.keyboard.press('Enter');
+      await panel.getByText('Opened in a new tab: this one has changes of its own').waitFor();
+      assert.equal(await tabs.count(), before + 1);
+      assert.deepEqual(page.errors, []);
+    });
+  });
+
+  it('after a reload, keeps a tab with changes of its own and the saved connection each tab is', async () => {
+    const form = { mode: 'ws', url: `ws://127.0.0.1:${port()}/echo` };
+    const saved = [{ name: 'echo conn', form }, { name: 'other conn', form: { ...form, url: `ws://127.0.0.1:${port()}/other` } }];
+    // a tab restored from a draft that was never saved nor opened as it is: it has changes of its own
+    await onWs({ ...tab({ ...form, url: `ws://127.0.0.1:${port()}/mine` }), 'conduit.ws.saved.v1': saved }, async (page, panel) => {
+      const tabs = page.getByRole('tablist', { name: 'Connections' }).getByRole('tab');
+      const before = await tabs.count();
+      await panel.getByRole('combobox', { name: 'Saved connections' }).selectOption('echo conn');
+      await panel.getByText('Opened in a new tab: this one has changes of its own').waitFor();
+      assert.equal(await tabs.count(), before + 1);
+      // reloaded, the tab opened from "echo conn" is still it, and still holds nothing of its own
+      await page.waitForTimeout(1500); // the store is written a moment after
+      await page.reload();
+      await page.getByRole('tab', { name: 'WS/SSE', exact: true }).click();
+      await until(async () => (await panel.getByRole('combobox', { name: 'Saved connections' }).inputValue()) === 'echo conn', 'the link survived the reload');
+      await panel.getByRole('button', { name: 'Rename', exact: true }).waitFor();
+      await panel.getByRole('combobox', { name: 'Saved connections' }).selectOption('other conn');
+      await until(async () => (await panel.getByLabel('URL').inputValue()).endsWith('/other'), 'the connection opened');
+      assert.equal(await tabs.count(), before + 1, 'opened in place');
+      assert.deepEqual(page.errors, []);
+    });
+  });
+
+  it('never saves one tab over a connection another tab opened without asking', async () => {
+    const form = { mode: 'ws', url: `ws://127.0.0.1:${port()}/echo` };
+    await onWs({ ...tab(form), 'conduit.ws.saved.v1': [{ name: 'Feed', form }] }, async (page, panel) => {
+      const kept = async () => JSON.parse(await page.evaluate(() => localStorage.getItem('conduit.ws.saved.v1'))).map((x) => `${x.name} ${x.form.url}`);
+      await panel.getByRole('combobox', { name: 'Saved connections' }).selectOption('Feed');
+      await page.getByRole('button', { name: 'New tab with the same connection' }).click();
+      await panel.getByLabel('URL').fill(`ws://127.0.0.1:${port()}/other`);
+      await panel.getByRole('button', { name: 'Save', exact: true }).click();
+      const name = panel.getByPlaceholder('Name to save as');
+      assert.equal(await name.inputValue(), '', "the other tab's connection is not offered here");
+      await name.fill('Feed');
+      await name.press('Enter');
+      await panel.locator('.toast-bad', { hasText: '"Feed" already exists' }).waitFor();
+      assert.deepEqual(await kept(), [`Feed ws://127.0.0.1:${port()}/echo`], 'kept after one Enter');
+      assert.deepEqual(page.errors, []);
+    });
+  });
 });

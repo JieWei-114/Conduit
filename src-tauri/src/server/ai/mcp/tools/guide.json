@@ -9,6 +9,7 @@
   "shared": {
     "variables": {
       "title": "Variables (HTTP, gRPC and WS/SSE)",
+      "prepare": "What http_prepare, grpc_prepare and ws_prepare take for them: variables are this request's own (name: letters, digits, _ - .; over the environment's of the same name); a secret one (secret: true) gets no value from you and is marked for the user to fill. computed names a saved recipe (Utils) that works out a value before each send, such as a signature. extract (HTTP and gRPC only) saves a value of a successful response into the active environment: from json (a path such as data.token) or header (its name); one that takes a credential is always kept secret. environment names the environment the request is meant for; when another is active, it is marked for the user to switch.",
       "about": "{{name}} anywhere in a request (URL, headers, auth, body, metadata) is filled in just before it is sent. Values come from, in this order of strength: the request's own variables, computed values, then the active environment.",
       "fields": [
         {
@@ -162,13 +163,16 @@
       ],
       "actions": [
         "Send (Cancel while it runs)",
-        "Save, Delete (saved requests)",
-        "Import cURL (paste a curl command)",
-        "Copy as cURL (secrets masked), Copy with secrets",
-        "History: click an entry to restore it (in a new tab when this one has unsent changes); filter; ✕ deletes one"
+        "Save (each tab offers the saved request it opened and saves over it; any other existing name, also one another tab opened, asks again), Rename, Delete (asks twice) (saved requests)",
+        "Import cURL (paste a curl command; an Authorization header wins over -u, as in curl)",
+        "Copy as cURL (variables filled in, secrets masked), Copy with secrets (every variable filled in, as sent)",
+        "History: click an entry to restore it with its status, size, headers and Log (in a new tab when this one has unsent changes); filter; ✕ deletes one; Clear history (asks twice). History keeps a request body whole up to 1 MB (4 MB for all entries, counted as the data file stores them; past that the oldest are cut) and the first 20 000 characters of a response body. A cut request body is not sent nor saved until the whole body is back (pasted over all of it, or Clear body); an edit inside it keeps it cut",
+        "Close tab: a tab with changes not sent or saved asks twice",
+        "A compressed response (gzip, deflate, br, zstd) is shown decoded, with its size on the wire and decoded"
       ],
       "ai": [
-        "http_prepare: opens a new tab with method, URL, query, headers, body, body type, timeout, request variables, computed values, extract rules and the environment to use; fields you could not fill go in needs, marked red. The user presses Send; read_result gives you the response (secrets masked)."
+        "http_prepare: opens a new tab with method, URL, query, headers, body, body type, timeout, request variables, computed values, extract rules and the environment to use; fields you could not fill go in needs, marked red. The user presses Send; read_result gives you the response (secrets masked).",
+        "http_prepare fields: method is any method word (PURGE…), default GET. url is the whole http(s) address, or starts with a {{variable}} holding the base (an environment's, from connections); anything else is refused. headers is an object of name → value; a credential (Authorization, X-Api-Key, Cookie) goes in as {{token}}, never its value: a header, query, form field or body that holds a secret is refused. body is text (JSON is shown as JSON); body_type is json, text, form (fields in form, in order) or none, default from the body. query lists key/value pairs in order (or write them into the URL). timeout_ms defaults to 15000. note is one short line for the user; needs names each field you could not fill (as the tab shows it: URL, Body, a header's name) with a note, marked red."
       ],
       "user_only": [
         "Sending",
@@ -180,7 +184,7 @@
       "id": "grpc",
       "name": "gRPC",
       "purpose": "Call a gRPC method directly (gRPC or Connect) or through a gRPC-Web gateway, from server reflection or .proto files.",
-      "views": "Send via: Direct to host:port, or Through a gateway (which uses .proto files). Direct: methods from server reflection or from .proto files. Protocol (direct): gRPC or Connect. Encoding (gateway): Proto or JSON. The request body is JSON; with .proto files protobuf text also works. Server-streaming methods are read to the end; client streaming is not supported.",
+      "views": "Send via: Direct to host:port, or Through a gateway (which uses .proto files). Direct: methods from server reflection or from .proto files. Protocol (direct): gRPC or Connect. Encoding (gateway): Proto or JSON. The request body is JSON; with .proto files protobuf text also works. Server-streaming methods are read to the end, each message shown as it arrives; client and bidirectional streaming are not supported.",
       "fields": [
         {
           "name": "Saved requests",
@@ -313,12 +317,14 @@
         "Check (grpc.health.v1)",
         "Fill a template (proto mode)",
         "Send",
-        "Save, Delete (saved requests, targets, gateways, prefixes)",
+        "Save (saving another call's name asks again), Rename, Delete (asks twice) (saved requests); Save, Delete (asks twice) (targets, gateways, prefixes)",
         "Copy as grpcurl (direct), Copy as cURL script (gateway, protobuf text)",
-        "History: restore a call and its response, pin an entry to keep it"
+        "Response: Tree, Pretty, Raw, Log; a server stream shows each message as it arrives (the latest 50 while it runs; Cancel stops the call on the server; what came before a failure or Cancel stays shown)",
+        "History: restore a call and its response (echoed credential metadata masked), pin an entry to keep it"
       ],
       "ai": [
-        "grpc_prepare: opens a new tab with the target, method, metadata, body, TLS choices, timeout, request variables and environment; the user reflects (if needed) and sends; read_result gives you the response, or why it could not be sent (a method or file not found, a variable not filled)."
+        "grpc_prepare: opens a new tab with the target, method, metadata, body, TLS choices, timeout, request variables and environment; the user reflects (if needed) and sends; read_result gives you the response, or why it could not be sent (a method or file not found, a variable not filled).",
+        "grpc_prepare fields: source is reflection (ask the server for its methods; direct only) or proto (.proto files: root is the folder on this machine, proto the file relative to it). transport is direct (native gRPC to host and port; default) or gateway (gRPC-Web through base, the gateway's whole http(s) URL, with prefix put before /package.Service/Method; proto only). Direct: plaintext (no TLS) defaults to true as in the panel; skip_verify accepts any certificate (a self-signed dev server); authority is the host name to ask for (:authority, TLS name) when it differs from host; protocol is grpc (default) or connect. Gateway: encoding is proto (default) or json on the wire. method is package.Service/Method (Service/Method is found too; a bare name is refused). headers is the metadata, name → value, a secret as {{token}}. body is the request as JSON (proto3 JSON names), or protobuf text (name: \"value\") with .proto files. timeout_ms defaults to 15000; note and needs as for http_prepare; Variables as for http_prepare."
       ],
       "user_only": [
         "Reflect, Check and Send",
@@ -334,7 +340,7 @@
         {
           "name": "Saved connections",
           "kind": "select",
-          "meaning": "Open a saved connection (locked while connected)."
+          "meaning": "Open a saved connection: in this tab when it is not connected and has no changes of its own, else in a new tab (⌘K the same)."
         },
         {
           "name": "URL",
@@ -457,14 +463,15 @@
         "auth"
       ],
       "actions": [
-        "Connect, Disconnect, Cancel",
+        "Connect, Disconnect, Cancel (the bar under the form)",
         "Send",
-        "Save, Delete (saved connections)",
+        "Save (each tab offers the saved connection it opened and saves over it; any other existing name, also one another tab opened, asks again), Rename, Delete (asks twice) (saved connections)",
         "Pause, Resume (hold the feed still; messages keep arriving)",
         "Export JSON (messages, secrets masked), Clear"
       ],
       "ai": [
-        "ws_prepare: opens a new tab with the protocol, URL, headers, variables and the first message (WebSocket), event (Socket.IO) or method and body (SSE); the user connects and sends. read_result gives you the tab's state and the messages it received (masked)."
+        "ws_prepare: opens a new tab with the protocol, URL, headers, variables and the first message (WebSocket), event (Socket.IO) or method and body (SSE); the user connects and sends. read_result gives you the tab's state and the messages it received (masked).",
+        "ws_prepare fields: protocol is websocket (default), socketio or sse. url is ws:// or wss:// for WebSocket, the server's root (http(s)://host) for Socket.IO, the stream's http(s) URL for SSE, or starts with a {{variable}}. headers are sent with the handshake, a secret as {{token}}. WebSocket: subprotocols, comma-separated; message is the first frame, put in Message for the user to send. Socket.IO: path (default /socket.io), namespace (default /), query added to the handshake (room=1), auth (the CONNECT packet's JSON), event to emit and payload (its JSON argument). SSE: method GET (default) or POST and the like, with body (JSON is sent as JSON). Variables as for http_prepare, without extract (a stream has no single response); note and needs as for http_prepare."
       ],
       "user_only": [
         "Connecting and sending"
@@ -509,7 +516,7 @@
         {
           "name": "Path",
           "kind": "text",
-          "meaning": "A rule's path after the capture URL (/retry); ending in * it matches everything under it. The first matching rule answers.",
+          "meaning": "A rule's path after the capture URL (/retry); ending in * it matches everything under it. Matched against the path as it arrived, in one spelling: /订单 matches /%E8%AE%A2%E5%8D%95, and /a%2Fb is not under /a/*. The first matching rule answers.",
           "when": "a rule is added"
         },
         {
@@ -524,7 +531,7 @@
         "Save response (marked when changed and not saved), Undo changes",
         "Copy URL",
         "Clear (every captured call)",
-        "Per call: Details, Show secrets, Copy ▾ (body, as JSON, as cURL masked, cURL with secrets), Send to HTTP, Show all (a long body)"
+        "Per call: Details, Show secrets, Show long values (long query values and headers are cut on the card), Copy ▾ (body, as JSON, as cURL masked, cURL with secrets), Send to HTTP (a new HTTP tab with the call's values, credentials included, its path and query as they arrived, to the receiver's own address, marked to change), Show all (a long body). A gzip, deflate, br or zstd body is shown decoded; the path and query are shown decoded where that is not ambiguous (in the path an escaped /, ?, #, % or * stays escaped, in the query an escaped &, =, #, + or %); rules match the path decoded as shown, so a rule copied from the card matches"
       ],
       "ai": [
         "watch (source webhook): wait for a call, optionally one containing some text (anywhere in it, secrets masked); look_back_seconds returns the latest that came in that window. Needs AI can read on this panel.",
@@ -560,7 +567,12 @@
         {
           "name": "Query",
           "kind": "text",
-          "meaning": "SQL (on Postgres several statements run together; the last one's result shows), or for MongoDB a JSON {collection, filter, projection, sort, skip, limit}, {collection, pipeline} or {command}."
+          "meaning": "SQL (on Postgres and MySQL several statements run together; the last one's result shows, with how many ran, and a MySQL CALL shows its procedure's last rows (a result set of a CALL that ends the script stops at 500 rows; the procedure is not stopped and runs to its end, its later sets not shown); MySQL keeps what statements before a failing one wrote unless the script opened a transaction, which the failed Run rolls back (when the script's layout is not sure, neither is claimed); ClickHouse takes one per Run), or for MongoDB a JSON {collection, filter, projection, sort, skip, limit}, {collection, pipeline} or {command}. A write that returns no rows shows what it wrote (rows affected; for $out and $merge, where and how many documents)."
+        },
+        {
+          "name": "Timeout",
+          "kind": "number",
+          "meaning": "Seconds a Run may take before it is stopped, on the database too where it keeps a limit: 1 to 1800, 60 by default. db_read always gets 60."
         },
         {
           "name": "AI can read",
@@ -579,7 +591,7 @@
         "Run (a query that changes data asks twice), Cancel (asks the database to stop it)",
         "List tables (List collections); click one for its first rows; Columns (Fields) for its columns",
         "Save, Delete (asks twice)",
-        "Export CSV, Export JSON"
+        "Export CSV (UTF-8 with a byte order mark, so Excel reads it right), Export JSON"
       ],
       "ai": [
         "db_read: one read-only query on a saved connection marked AI can read (at most 100 rows as columns and row arrays, in a read-only transaction; MongoDB: reads only, stopped at 60 s).",
@@ -629,7 +641,7 @@
         {
           "name": "Commands",
           "kind": "text",
-          "meaning": "One command per line, quoted as in redis-cli (\\\" and \\' inside quotes). Each waits up to 30 s; SUBSCRIBE and MONITOR belong in Pub / Sub.",
+          "meaning": "One command per line, quoted as in redis-cli (\\\" and \\' inside quotes); a line redis-cli would refuse (a quote never closed) is named and nothing runs until it is fixed. Each waits up to 30 s; SUBSCRIBE and MONITOR belong in Pub / Sub.",
           "when": "Commands"
         },
         {
@@ -654,8 +666,8 @@
       "actions": [
         "Scan, Ping",
         "Export JSON (keys matching a pattern, under the key list)",
-        "Run (commands that delete, take out, block, run scripts or reconfigure ask twice; SET, HSET, INCR run on one click), Cancel",
-        "Set TTL, Delete key, Edit value (a string; keeps its TTL)",
+        "Run (commands that delete, take out, block, run scripts or reconfigure ask twice, naming the server; FLUSHALL names every database on it; SET, HSET, INCR run on one click), Cancel",
+        "Set TTL, Delete key, Edit value (a string; keeps its TTL), XADD (a new stream entry: id * or your own, field/value pairs)",
         "Publish, Connect (subscribe)",
         "Load server stats"
       ],
@@ -676,7 +688,7 @@
         {
           "name": "Brokers",
           "kind": "text",
-          "meaning": "host:port, comma-separated."
+          "meaning": "host:port, comma-separated; each may carry its listener's scheme (PLAINTEXT://a:9092,SSL://b:9093)."
         },
         {
           "name": "SASL user",
@@ -748,7 +760,7 @@
         {
           "name": "Headers",
           "kind": "text",
-          "meaning": "One name: value per line; a name may come twice.",
+          "meaning": "One name: value per line; a name may come twice. A line that is not one is flagged and blocks Publish.",
           "when": "Publish"
         },
         {
@@ -788,9 +800,15 @@
           "when": "Consume, Start at a time"
         },
         {
-          "name": "Offset",
+          "name": "Partition to start in",
           "kind": "number",
-          "meaning": "With Partition: the offset to start at in that one partition.",
+          "meaning": "The one partition read, from Offset to start at.",
+          "when": "Consume, Start at an offset"
+        },
+        {
+          "name": "Offset to start at",
+          "kind": "number",
+          "meaning": "The offset to start at in that one partition.",
           "when": "Consume, Start at an offset"
         },
         {
@@ -814,7 +832,7 @@
         {
           "name": "Filter records",
           "kind": "text",
-          "meaning": "Only what is shown changes.",
+          "meaning": "Only what is shown changes; with no match it says so.",
           "when": "records received"
         },
         {
@@ -832,9 +850,10 @@
       ],
       "actions": [
         "List topics",
-        "Connect (consume live), Disconnect, Cancel",
+        "Connect (consume live; each Connect starts a fresh feed), Disconnect, Cancel",
         "Publish (asks twice when the connection is not saved as it is and not on this machine, its name or brokers say production, or it is not the AI's connection), Cancel",
-        "Load groups, Lag (committed offset, end offset and lag per partition; never joins the group), Refresh",
+        "Load groups (a group with no live members lists the topics it committed on; past 20 such groups, or when its coordinator answers too slowly, it says to press Lag), Lag (committed offset, end offset and lag per partition; never joins the group), Refresh",
+        "Show all (a long value in full, in a dialog with Copy)",
         "Export JSON, Clear",
         "Delete (a saved connection; asks twice)"
       ],
@@ -857,7 +876,7 @@
         {
           "name": "Service URL",
           "kind": "text",
-          "meaning": "pulsar://host:6650 or pulsar+ssl://."
+          "meaning": "pulsar://host:6650 or pulsar+ssl://; anything else is refused before connecting."
         },
         {
           "name": "Auth",
@@ -941,7 +960,7 @@
         {
           "name": "Properties",
           "kind": "text",
-          "meaning": "One name: value per line.",
+          "meaning": "One name: value per line, each name once. A line that is not one is flagged and blocks Publish.",
           "when": "Publish"
         },
         {
@@ -1015,7 +1034,8 @@
         "Load tenants, List topics (a partitioned topic once, marked partitioned), Cancel",
         "Connect, Disconnect, Cancel",
         "Publish (asks twice when the connection is not saved as it is and not on this machine, its name or URL says production, or it is not the AI's connection), Cancel",
-        "Peek (a batch split into its messages; a partitioned topic read across its partitions)",
+        "Peek (a batch split into its messages, with their properties; a partitioned topic read across its partitions; fewer messages than asked: all there are, said so)",
+        "Show all (a long payload in full, in a dialog with Copy)",
         "Load subscriptions (Clear backlog, Delete: ask twice)",
         "Load stats (a partitioned topic: its partitions added together)",
         "Delete (a saved connection; asks twice)"
@@ -1063,7 +1083,7 @@
         {
           "name": "Deployment (or a pod below)",
           "kind": "text",
-          "meaning": "Every pod of it, each line marked with its pod.",
+          "meaning": "Every pod of it, each line shown with its pod (read apart from the line, so its JSON, level and time count).",
           "when": "Pod"
         },
         {
@@ -1099,7 +1119,7 @@
         {
           "name": "Times without a zone are in",
           "kind": "select",
-          "meaning": "The zone of times that name none (Local, UTC, UTC±hh:00).",
+          "meaning": "The zone of times that name none (Local, UTC, every UTC±hh:mm offset places keep, +05:30 and +05:45 included).",
           "when": "File, Command or Pod"
         },
         {
@@ -1336,7 +1356,7 @@
         {
           "name": "Left side",
           "kind": "select",
-          "meaning": "The source on the left of the diff.",
+          "meaning": "The source on the left of the diff, worked out on the values as read: a changed secret line counts as changed and is shown masked.",
           "when": "Text diff"
         },
         {
@@ -1392,7 +1412,7 @@
         {
           "name": "URLs",
           "kind": "text",
-          "meaning": "One http(s) URL per line.",
+          "meaning": "One http(s) URL per line, a note after it (from \" #\") left out; {{name}} takes a value from the active environment. Lines that are not http(s) URLs are listed as not checked, with why.",
           "when": "Health board"
         },
         {
@@ -1404,7 +1424,7 @@
       ],
       "actions": [
         "Check",
-        "Poll every 10 s (Health board, while shown)",
+        "Poll every 10 s, then Stop polling (Health board, while shown)",
         "Save, Delete (Health board)",
         "Export JSON"
       ],
@@ -1459,7 +1479,7 @@
       ],
       "actions": [
         "Follow, Follow this instead, Stop",
-        "Restart, Scale, Roll back to this, Pause, Resume (each confirmed)",
+        "Restart, Scale (a whole number 0 to 10 000; a large jump is warned), Roll back to this, Pause, Resume (each confirmed)",
         "Pipelines: Connect, Run…, Cancel, Re-run failed jobs, Re-run all (not GitLab), Open in GitHub"
       ],
       "ai": [
@@ -1563,7 +1583,7 @@
         "Timestamp: Unit (Auto, s, ms, µs, ns), Now (s), Now (ms); shows UTC, local with its offset, and how long ago",
         "Cron explainer: 5 fields, or 6 with seconds; @daily and the like; Next runs (Runs in local time / Runs in UTC)",
         "UUID v4: Generate",
-        "Random: Generate (Hex, Base64, Base64url, Password)"
+        "Random: Generate (Hex, Base64, Base64url, Password); 1 to 4096 bytes or characters, a size out of range said beside the field"
       ],
       "ai": [
         "utils_run: run steps here, without the user (base64, hex, URL, JSON, timestamps, UUID, hash, JWT decode, gzip: anything that needs no key); results come back to you.",
@@ -1579,15 +1599,18 @@
       "id": "ai",
       "name": "AI",
       "purpose": "Where the user steers you: overview, tasks (with sub-tasks), notes (knowledge, lessons, questions, notes), inbox, skills, agents, rules, sessions, activity, connecting.",
-      "views": "Overview, Inbox, Tasks, Notes (Knowledge, Lessons, Questions, Notes), Skills, Agents, Rules, Sessions, Activity, Connect.",
+      "views": "Overview, Inbox, Tasks, Notes (Knowledge, Lessons, Questions, Notes), Skills, Agents, Rules, MCP & plugins (Claude Code's MCP servers and plugins in a project: source, on or off, reachable; a check runs at once only what Claude Code would run itself, shows the user exactly what else it would run and asks first, and runs nothing a project in an untrusted folder defines), Sessions, Activity, Connect.",
       "fields": [],
       "actions": [],
       "ai": [
-        "briefing, get, ask, read_result, task_*, note_*, inbox_*, skill_*, agent_*, summary_*, session_review: each tool says what it does."
+        "briefing, get, ask, read_result, task_*, note_*, inbox_*, skill_*, agent_*, summary_*, session_review: each tool says what it does.",
+        "task_update / get: a task's Where it stands (Tasks) is its handoff and, under it, its handoff log, the lines sessions add (handoffAdd) and those Conduit adds when a session is cut off, compacted, cleared or ends (Cut off, Compacted…); get T12 gives the latest lines, section handoff up to 20.",
+        "briefing / task_update: the task a session is on (picked with briefing task or continue, else the last it started or handed off) shows under it in Sessions (On T12 …) and in its detail (On task)."
       ],
       "user_only": [
         "Approving proposals",
-        "Rules, tokens, pausing you"
+        "Rules, tokens, pausing you",
+        "Switching Claude Code's MCP servers and plugins on or off (MCP & plugins)"
       ]
     }
   ]

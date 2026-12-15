@@ -136,10 +136,10 @@ pub(super) fn for_ai(v: Value) -> Value {
 /// The longest `read_result` waits.
 pub(super) const WAIT_MAX: u64 = 300;
 
-/// A tool call refused before it did anything: shown in the window's list like any other, so an
-/// attempt is never invisible, then answered with why.
-pub(super) fn refused(tool: &str, why: String, detail: Value) -> Result<CallToolResult, McpError> {
-    assistant::record(tool, &format!("Refused {tool}: {why}"), false, detail);
+/// A tool call refused before it did anything: kept in its session and Activity like any other,
+/// so an attempt is never invisible, then answered with why.
+pub(super) fn refused(tool: &str, why: String) -> Result<CallToolResult, McpError> {
+    assistant::record(&format!("Refused {tool}: {why}"));
     result(Err(why))
 }
 
@@ -196,11 +196,7 @@ mod tests {
         assert!(!out.contains("ghp_SuperSecretToken123"), "{out}");
         assert!(out.contains("bad credentials"));
         let out = served(
-            refused(
-                "ci_read",
-                "the server said password=hunter2hunter2".into(),
-                json!({}),
-            ),
+            refused("ci_read", "the server said password=hunter2hunter2".into()),
             false,
         );
         assert!(!out.contains("hunter2hunter2"), "{out}");

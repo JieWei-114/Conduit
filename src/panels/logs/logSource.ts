@@ -22,3 +22,16 @@ export function slsWindowProblem(f: { slsMinutes: string; slsFrom: string; slsTo
   if (to - from > 7 * 86_400_000) return 'A query looks at most 7 days at once.';
   return null;
 }
+
+/** Whether a tab open before a reload starts again by itself. Only a file: reading it costs
+ *  nothing and reaches nobody. A command is not run again unasked, an SLS query is billed and
+ *  signs in through IDaaS, and a pod's log may be on a production cluster; those wait for Restart. */
+export function reopensByItself(kind: string): boolean {
+  return kind === 'file';
+}
+
+/** A command's parameters as kept in the browser for a reload: one whose name says it holds a
+ *  credential (`token`, `password`, `apiKey`…) is left out, so it is never written to disk. */
+export function keptParams(params: Record<string, string>, sensitive: (name: string) => boolean): Record<string, string> {
+  return Object.fromEntries(Object.entries(params ?? {}).filter(([k]) => !sensitive(k)));
+}

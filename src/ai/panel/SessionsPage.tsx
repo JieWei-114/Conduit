@@ -1,17 +1,52 @@
 import { useMemo, useState } from 'react';
-import { useArmedConfirm } from '../../hooks/useArmedConfirm';
+import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { downloadText } from '../../lib/share';
-import { call, dayOf, isIdle, madeWords, size, span, useMinute, when, type Call, type Session } from './api';
+import { STATUSES, call, clientName, closed, dayOf, isIdle, madeWords, openAiPage, size, span, useMinute, when, type Call, type Session } from './api';
 import { plural } from '../../lib/text';
 import { Blank, ErrorLine, useLoad } from './ui';
+
+type Show = 'calls' | 'working' | 'all';
+const SHOW_LS = 'conduit.ai.sessions.show.v1';
+
+/** A client opens a second connection beside the one it works in (to look at the tools) that
+ *  never calls one: such a session, started within this long of one of the same client that did
+ *  call, is the same conversation and not listed apart. */
+const PROBE_MS = 10_000;
+
+/** The sessions the list shows: with calls (the default; a session with none did nothing),
+ *  working now, or every one but the probes beside a session that worked. */
+export function shownSessions(list: Session[], show: Show, now: number): Session[] {
+  if (show === 'calls') return list.filter((s) => s.calls > 0);
+  if (show === 'working') return list.filter((s) => !s.endedAt && s.calls > 0 && !isIdle(s.lastAt, now));
+  return list.filter(
+    (s) => s.calls > 0 || !list.some((o) => o.calls > 0 && clientName(o.client) === clientName(s.client) && Math.abs(Date.parse(o.startedAt) - Date.parse(s.startedAt)) <= PROBE_MS),
+  );
+}
 
 /** Each connection of an assistant: who, as which agent, what it did, and how it ended. */
 export default function SessionsPage() {
   const { value, error } = useLoad(() => call<Session[]>('GET', '/sessions'), ['sessions', 'activity']);
   const [selected, setSelected] = useState<string | null>(null);
-  const list = value ?? [];
-  const current = list.find((s) => s.id === selected) ?? null;
+  const [show, setShowState] = useState<Show>(() => {
+    try {
+      const v = localStorage.getItem(SHOW_LS);
+      return v === 'working' || v === 'all' ? v : 'calls';
+    } catch {
+      return 'calls';
+    }
+  });
+  const setShow = (v: Show) => {
+    setShowState(v);
+    try {
+      localStorage.setItem(SHOW_LS, v);
+    } catch {
+      /* kept for this visit only */
+    }
+  };
   const minute = useMinute();
+  const all = value ?? [];
+  const list = shownSessions(all, show, minute);
+  const current = all.find((s) => s.id === selected) ?? null;
   // by the day each started, newest first (the server lists the open ones first)
   const days = useMemo(() => {
     const by = new Map<string, Session[]>();
@@ -25,8 +60,19 @@ export default function SessionsPage() {
     <div className={`split ${selected ? 'split-has-detail' : ''}`}>
       <div className="split-list">
         <ErrorLine error={error} />
-        {value && list.length === 0 ? (
+        {all.length > 0 && (
+          <div className="tasks-bar">
+            <select aria-label="Show sessions" value={show} onChange={(e) => setShow(e.target.value as Show)}>
+              <option value="calls">With calls ({shownSessions(all, 'calls', minute).length})</option>
+              <option value="working">Working now ({shownSessions(all, 'working', minute).length})</option>
+              <option value="all">Every session ({shownSessions(all, 'all', minute).length})</option>
+            </select>
+          </div>
+        )}
+        {value && all.length === 0 ? (
           <Blank title="No sessions yet">Each conversation an assistant has through Conduit is a session: where it worked, what it did, every call, and what it left.</Blank>
+        ) : value && list.length === 0 ? (
+          <Blank title={show === 'working' ? 'No session is working now' : 'No session made a call'}>{show === 'working' ? 'One shows here while its assistant calls Conduit.' : 'A connection that made no call is left out: show every session to see it.'}</Blank>
         ) : (
           days.map(([day, sessions]) => (
             <section key={day} className="tasks-group" aria-label={day}>
@@ -39,18 +85,22 @@ export default function SessionsPage() {
                   <li key={s.id} className={`task-row ${s.id === selected ? 'active' : ''}`}>
                     <button type="button" className="task-row-main" aria-current={s.id === selected || undefined} onClick={() => setSelected(s.id)}>
                       <span className="task-row-title session-row-title">
-                        <span className="grow">{title(s)}</span>
+                        <span className="grow">{s.name}</span>
                         <State s={s} minute={minute} />
                       </span>
                       <span className="task-row-meta session-meta">
-                        <span>{clientName(s.client)}</span>
-                        {s.topic && <span>{s.topic}</span>}
+                        {subtitle(s) && <span>{subtitle(s)}</span>}
                         {s.agent && <span>as {s.agent}</span>}
                         <span>{times(s)}</span>
                         <span>{plural(s.calls, 'call')}</span>
                         {s.failed > 0 && <span className="text-bad">{s.failed} failed</span>}
                         {s.rejected > 0 && <span className="text-warn">{s.rejected} rejected</span>}
                       </span>
+                      {s.task && (
+                        <span className="task-row-meta session-on" title={`The task it is on: ${s.task.ref} ${s.task.title}`}>
+                          On {s.task.ref} {s.task.title}
+                        </span>
+                      )}
                       {madeWords(s.made).length > 0 && <span className="task-row-meta session-made">Left {madeWords(s.made).join(' · ')}</span>}
                     </button>
                   </li>
@@ -65,16 +115,22 @@ export default function SessionsPage() {
   );
 }
 
-/** A session by what it worked on: its project, else its client. */
-const title = (s: Session) => s.project || clientName(s.client) || 'An assistant';
+/** Where it worked and with what, beside its name: its project and client (without the
+ *  version), each left out where the name already says it. */
+const subtitle = (s: Session) =>
+  [s.project, clientName(s.client)]
+    .filter((x): x is string => !!x && !s.name.toLowerCase().startsWith(x.toLowerCase()))
+    .join(' · ');
 
-/** The client without its version ("Claude Code"). */
-const clientName = (client: string) => client.replace(/\s+v?\d[\w.-]*$/, '') || client;
-
-/** When it ran: start to end with how long, or since when. */
-function times(s: Session): string {
+/** When it ran: from its start to its last call, with how long it was at work. One ended long
+ *  after its last call (closed when Conduit next started, or after hours idle) says when it
+ *  ended apart, so the hours it sat idle do not read as work. */
+export function times(s: Pick<Session, 'startedAt' | 'endedAt' | 'lastAt' | 'calls'>): string {
   const at = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  return s.endedAt ? `${at(s.startedAt)} – ${at(s.endedAt)} (${span(s.startedAt, s.endedAt)})` : `since ${at(s.startedAt)}`;
+  if (!s.endedAt) return s.calls > 0 ? `since ${at(s.startedAt)} · last call ${when(s.lastAt)}` : `since ${at(s.startedAt)}`;
+  if (s.calls === 0) return `${at(s.startedAt)}, no call`;
+  const worked = `${at(s.startedAt)} – ${at(s.lastAt)} (${span(s.startedAt, s.lastAt)})`;
+  return Date.parse(s.endedAt) - Date.parse(s.lastAt) > 30 * 60_000 ? `${worked} · ended ${dayOf(s.endedAt).toLowerCase() === 'today' ? '' : `${dayOf(s.endedAt)} `}${at(s.endedAt)}` : worked;
 }
 
 /** Working now, idle, or ended. */
@@ -118,7 +174,7 @@ function SessionDetail({ s, minute, onBack }: { s: Session; minute: number; onBa
           </button>
         )}
         {!s.endedAt && (
-          <button className="btn-secondary btn-sm" title="Its tools refuse from now on; its session memory goes" onClick={() => void call('POST', `/sessions/${s.id}/end`).catch((e) => setError((e as Error).message))}>
+          <button className="btn-secondary btn-sm" title="Its tools refuse from now on; its assistant starts a new session to go on" onClick={() => void call('POST', `/sessions/${s.id}/end`).catch((e) => setError((e as Error).message))}>
             End session
           </button>
         )}
@@ -136,6 +192,7 @@ function SessionDetail({ s, minute, onBack }: { s: Session; minute: number; onBa
         </button>
         <button
           className={`btn-ghost btn-sm btn-danger ${del.showsArmed('d') ? 'btn-on' : ''}`}
+          onBlur={del.disarm}
           onClick={async () => {
             if (!del.isArmed('d')) return del.arm('d');
             try {
@@ -146,17 +203,26 @@ function SessionDetail({ s, minute, onBack }: { s: Session; minute: number; onBa
             }
           }}
         >
-          {del.showsArmed('d') ? s.endedAt ? 'Click again to delete' : 'Click again: it ends, then goes' : 'Delete'}
+          {del.showsArmed('d') ? confirmLabel(s.endedAt ? 'delete it' : 'end and delete it') : 'Delete'}
         </button>
       </div>
+      {del.showsArmed('d') && (
+        <div className="status warn" role="status">
+          <span>
+            Deletes its {plural(s.calls, 'call')} from Activity.
+            {s.waiting > 0 && ` ${plural(s.waiting, 'question or proposal', 'questions or proposals')} it made still ${s.waiting === 1 ? 'waits' : 'wait'} in the inbox: you can still answer, but no assistant can read the answer once it is deleted.`}
+          </span>
+        </div>
+      )}
       <h2 className="session-title">
-        <span className="grow">{title(s)}</span>
+        <span className="grow">{s.name}</span>
         <State s={s} minute={minute} />
       </h2>
       <dl className="session-facts">
         <dt>Assistant</dt>
         <dd>
-          {s.client || 'unknown'}
+          {/* the version said as one, so "Claude Code 1" is not read as a session's number */}
+          {s.client ? (clientName(s.client) === s.client ? s.client : `${clientName(s.client)} (version ${s.client.slice(clientName(s.client).length).trim().replace(/^v/, '')})`) : 'unknown'}
           {s.agent && <> · as the {s.agent} agent</>}
           {s.token && <> · token {s.token}</>}
         </dd>
@@ -164,6 +230,18 @@ function SessionDetail({ s, minute, onBack }: { s: Session; minute: number; onBa
           <>
             <dt>Worked in</dt>
             <dd>{s.project}</dd>
+          </>
+        )}
+        {s.task && (
+          <>
+            <dt>On task</dt>
+            <dd>
+              {/* opens it in Tasks, where its handoff log says where this session left it */}
+              <button type="button" className="btn-link" title="Open it in Tasks" onClick={() => openAiPage('tasks', s.task!.id)}>
+                {s.task.ref} {s.task.title}
+              </button>
+              {closed(s.task.status) && <span className="faint"> · {STATUSES.find((x) => x.id === s.task!.status)?.label.toLowerCase()}</span>}
+            </dd>
           </>
         )}
         {s.topic && (

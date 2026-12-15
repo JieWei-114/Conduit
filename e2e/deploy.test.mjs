@@ -399,7 +399,9 @@ describe('Pipelines', () => {
     const prep = await c.mcp('deploy_prepare', { kind: 'ci', name: 'gh', action: 'trigger', pipeline: '7', ref: 'release', inputs: { environment: 'staging' }, note: 'redeploy staging' });
     assert.ok(prep.json?.id, prep.text);
     await dialog().waitFor({ timeout: 10000 });
-    assert.match(await dialog().textContent(), /Prepared by the AI assistant: redeploy staging.*release.*staging/s);
+    // its values stay hidden until the pipeline's inputs are read (see the next test): read after that
+    await dialog().getByText('Checking what the pipeline takes…').waitFor({ state: 'detached', timeout: 10000 });
+    assert.match(await dialog().textContent(), /Prepared by the AI assistant: redeploy staging.*release.*environmentstaging/s);
     const before = gh.dispatched.length;
     await dialog().getByRole('button', { name: 'Run it' }).click();
     const res = await c.mcp('read_result', { id: prep.json.id, wait_seconds: 20 });
@@ -554,6 +556,14 @@ describe('Kubernetes', { skip: !K8S && unproven('a rollout, its pods and events,
     await panel().locator('.pod-detail').getByRole('button', { name: 'Logs before the last restart' }).click();
     const logs = page.getByRole('tabpanel', { name: 'Logs' });
     await shows(logs.getByRole('log', { name: 'Log lines' }).getByText('ERROR cannot reach the database'), logs.locator('.right'), 20000);
+    // picked in the Logs form, the crash-looping Deployment does not read as only "ready, complete":
+    // a container ready between crashes once hid it there
+    await logs.getByRole('button', { name: 'Pod', exact: true }).click();
+    await logs.getByLabel('Kubeconfig').fill(K8S);
+    await logs.getByLabel('Context').selectOption('default');
+    await logs.getByLabel('Namespace').fill(ns);
+    await logs.getByLabel('Deployment (or a pod below)').fill('worker');
+    await logs.locator('.hint', { hasText: / ready · / }).getByText(/pods? (failing|crashed in the last few minutes)/).waitFor({ timeout: 30000 });
     await page.getByRole('tab', { name: 'Deploy', exact: true }).click();
   });
 
@@ -575,6 +585,17 @@ describe('Kubernetes', { skip: !K8S && unproven('a rollout, its pods and events,
     await card().getByText(/Restart web — sent to the cluster/).waitFor();
     assert.equal(revision(), before + 1);
     await card().getByText('complete').waitFor({ timeout: 120000 });
+    // a scale that is not a whole number is refused, not read as another one ("-1" once became 1)
+    await card().getByLabel('Pods').fill('-1');
+    assert.ok(await card().getByRole('button', { name: 'Scale' }).isDisabled());
+    await card().getByText('The number of pods cannot be negative.').waitFor();
+    // a large jump is allowed, with a warning, here and in the confirmation
+    await card().getByLabel('Pods').fill('1000');
+    await card().getByText(/adds 998 pods at once/).waitFor();
+    await card().getByRole('button', { name: 'Scale' }).click();
+    assert.match(await dialog().textContent(), /That adds 998 pods at once \(from 2 to 1000\)/);
+    await dialog().getByRole('button', { name: 'Cancel', exact: true }).click();
+    await dialog().waitFor({ state: 'detached' });
     // scale
     await card().getByLabel('Pods').fill('3');
     await card().getByRole('button', { name: 'Scale' }).click();
@@ -617,8 +638,14 @@ describe('Kubernetes', { skip: !K8S && unproven('a rollout, its pods and events,
     kc('rollout', 'status', 'deploy/web', '--timeout=180s');
     const after = kc('get', 'pods', '-l', 'app=web', '-o', 'jsonpath={.items[*].metadata.name}').split(' ').filter((n) => n && !before.includes(n));
     assert.ok(after.length > 0);
-    // nginx prints as it starts: a new pod's lines come in, marked with its name
-    await shows(logs.getByRole('log', { name: 'Log lines' }).getByText(new RegExp(`^${after[0]} \\|`)).first(), logs.locator('.right'), 30000);
+    // nginx prints as it starts: a new pod's lines come in, its name shown beside each
+    const row = logs.getByRole('log', { name: 'Log lines' }).locator('.log-row', { has: page.locator('.log-pod', { hasText: after[0] }) }).first();
+    await shows(row, logs.locator('.right'), 30000);
+    // read apart from its pod's name, the line's own level counts: nginx's `[notice]` is info (a
+    // `pod | ` in front of it once hid it, and every such line landed in "no level")
+    const notice = logs.getByRole('log', { name: 'Log lines' }).locator('.log-row', { has: page.locator('.log-pod', { hasText: after[0] }), hasText: '[notice]' }).first();
+    await notice.waitFor({ timeout: 30000 });
+    assert.equal(await notice.locator('.log-lv').textContent(), 'info');
     await page.getByRole('tab', { name: 'Deploy', exact: true }).click();
   });
 

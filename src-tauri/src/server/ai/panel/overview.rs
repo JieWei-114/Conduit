@@ -10,6 +10,11 @@ use serde_json::{json, Value};
 use super::db::{self, now};
 use super::{changed, Actor};
 
+/// Open work whose due day (`?1` is today) has gone by, and that the user has not put off with
+/// "Still on it" (snoozed until today or later).
+const OVERDUE: &str =
+    "status NOT IN ('done','wont_do') AND due < ?1 AND (snooze_until IS NULL OR snooze_until < ?1)";
+
 /// Where things stand: open work, what is blocked and why, what waits for the user, what is due,
 /// which sessions are connected, whether the assistant is paused, and whether usage is above its
 /// line.
@@ -39,18 +44,26 @@ pub fn status() -> Result<Value, String> {
             "open": count("SELECT count(*) FROM tasks WHERE status = 'open'")?,
             "inProgress": task(&format!("SELECT id, title, NULL, {topic}, ref, handoff FROM tasks t WHERE status = 'in_progress' ORDER BY priority DESC, updated_at DESC LIMIT 20"), &[])?,
             "blocked": task(&format!("SELECT id, title, blocked_reason, {topic}, ref, handoff FROM tasks t WHERE status = 'blocked' ORDER BY priority DESC LIMIT 20"), &[])?,
-            "overdue": task(&format!("SELECT id, title, due, {topic}, ref, handoff FROM tasks t WHERE status NOT IN ('done','wont_do') AND due < ?1 ORDER BY due LIMIT 20"), &[&today])?,
+            // one the user is still on ("Still on it") is not raised as overdue until that day
+            "overdue": task(&format!("SELECT id, title, due, {topic}, ref, handoff FROM tasks t WHERE {OVERDUE} ORDER BY due LIMIT 20"), &[&today])?,
             "dueSoon": task(&format!("SELECT id, title, due, {topic}, ref, handoff FROM tasks t WHERE status NOT IN ('done','wont_do') AND due >= ?1 AND due <= ?2 ORDER BY due LIMIT 20"), &[&today, &soon])?,
+            // the cards count them all; the lists above stop at 20
+            "counts": {
+                "inProgress": count("SELECT count(*) FROM tasks WHERE status = 'in_progress'")?,
+                "blocked": count("SELECT count(*) FROM tasks WHERE status = 'blocked'")?,
+                "overdue": c.query_row(&format!("SELECT count(*) FROM tasks t WHERE {OVERDUE}"), [&today], |r| r.get::<_, i64>(0))?,
+            },
             "inbox": count("SELECT count(*) FROM inbox WHERE status = 'open'")?,
             "blocking": count("SELECT count(*) FROM inbox WHERE status = 'open' AND blocking = 1")?,
             "openQuestions": count("SELECT count(*) FROM notes WHERE kind = 'question' AND answered_at IS NULL")?,
-            // what it may read, panel by panel (nothing at all: the overview says how to open some)
-            "readable": crate::server::ai::assistant::readable_counts(),
             "sessions": sessions,
             "doneThisWeek": count("SELECT count(*) FROM tasks WHERE status = 'done' AND closed_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')")?,
         }))
     })?;
     let mut v = v;
+    // what it may read, panel by panel (nothing at all: the overview says how to open some): read
+    // from the saved data, not the database, so not while holding it
+    v["readable"] = crate::server::ai::assistant::readable_counts();
     v["paused"] = super::rules::value("paused");
     v["usage"] = super::sessions::usage()
         .map(|u| json!({ "above": u["above"], "now": u["now"], "lines": u["lines"] }))
@@ -104,6 +117,7 @@ pub fn write(scope: &str, name: &str, body: &str, by: &Actor) -> Result<Summary,
     if body.trim().is_empty() || body.chars().count() > 40_000 {
         return Err("a summary is 1 to 40 000 characters".into());
     }
+    super::refuse_secret([body], by)?;
     let session = match by {
         Actor::Assistant { session, .. } => session.clone(),
         Actor::You => None,
@@ -256,6 +270,30 @@ mod tests {
         assert_eq!(s["overdue"][0]["title"], "late");
         assert_eq!(s["open"], 1);
         assert_eq!(s["paused"], false);
+        assert_eq!(s["counts"]["overdue"], 1);
+        assert_eq!(s["counts"]["blocked"], 1);
+    }
+
+    #[test]
+    fn a_task_the_user_is_still_on_leaves_the_overdue_card_until_that_day() {
+        let _g = fresh();
+        let late = super::super::tasks::create(
+            &serde_json::from_value(json!({ "title": "late", "due": "2020-01-01" })).unwrap(),
+            &Actor::You,
+        )
+        .unwrap();
+        let later = (chrono::Local::now().date_naive() + chrono::Duration::days(3))
+            .format("%Y-%m-%d")
+            .to_string();
+        super::super::tasks::update(
+            &late.id,
+            &serde_json::from_value(json!({ "snoozeUntil": later })).unwrap(),
+            &Actor::You,
+        )
+        .unwrap();
+        let s = status().unwrap();
+        assert_eq!(s["counts"]["overdue"], 0);
+        assert!(s["overdue"].as_array().unwrap().is_empty());
     }
 
     #[test]

@@ -93,11 +93,33 @@ describe('Config', () => {
     assert.match(text, /-DB_HOST=staging-db/);
     assert.match(text, /\+DB_HOST=prod-db/);
     assert.ok(!text.includes('secret-pw'), 'a secret shows in the diff');
+    // the changed password counts as changed though both sides read `DB_PASSWORD=•••` (diffed after
+    // masking, it showed as unchanged and the counts moved with Show secrets)
+    assert.equal(await diff.locator('.cfg-del').filter({ hasText: 'DB_PASSWORD' }).count(), 1);
+    assert.equal(await diff.locator('.cfg-add').filter({ hasText: 'DB_PASSWORD' }).count(), 1);
+    assert.equal(await diff.locator('.cfg-hidden-change').count(), 2);
+    const counts = () => panel().getByText(/\d+ removed · \d+ added/).textContent();
+    const masked = await counts();
     await panel().getByLabel('Show secrets').check();
     assert.match(await diff.textContent(), /prod-secret-pw/);
+    assert.equal(await counts(), masked, 'the counts changed with Show secrets');
     await panel().getByLabel('Show secrets').uncheck();
     await panel().getByRole('button', { name: 'Compare keys' }).click();
     assert.deepEqual(page.errors, []);
+  });
+
+  it('keeps a long value in its own column', async () => {
+    const long = join(dir, '.env.long');
+    writeFileSync(long, `DB_HOST=long-db\nPOOL_MAX=10\nBLOB=${'x'.repeat(600)}\n`);
+    await panel().getByLabel('Saved sources').selectOption('');
+    await panel().getByRole('button', { name: 'File', exact: true }).click();
+    await panel().getByLabel('File', { exact: true }).fill(long);
+    await panel().getByRole('button', { name: 'Add to comparison' }).click();
+    await table().getByText('long-db').waitFor();
+    // every source's column as wide as the others: the long one wraps, the rest are not squeezed
+    const widths = await table().locator('thead th').evaluateAll((ths) => ths.slice(1).map((th) => Math.round(th.getBoundingClientRect().width)));
+    assert.ok(Math.max(...widths) - Math.min(...widths) <= 2, `column widths ${widths.join(', ')}`);
+    await panel().getByRole('button', { name: /^Remove .*long/ }).click();
   });
 
   it('says why a file does not read', async () => {

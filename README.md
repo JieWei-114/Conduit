@@ -23,7 +23,7 @@ Postman for the things Postman is awkward at.
 | **Deploy** | Follow a Kubernetes rollout live (its pods, revisions and events, with the pods that keep failing called out) and restart, scale or roll it back; start and follow a GitHub Actions, GitLab CI or Jenkins pipeline, its jobs and live logs. Every change asks you first, in red for production; a pipeline that succeeds can hand over to the rollout it deploys. |
 | **Config** | Read settings from files (`.env`, `.properties`, YAML, JSON, TOML) or a registered command (`kubectl get configmap -o yaml`, `vault kv get -format=json`) and compare them key by key (missing keys, differing values) or line by line. Read only; values that look like secrets are masked until you show them. |
 | **Commands** | Shell commands you save with `{{parameters}}` and run here, once (exit code and output) or streamed line by line (`tail -f`, `kubectl logs -f`) until you stop it. Runs in your login shell; a value is always one quoted argument; a command that changes things asks before it runs. |
-| **AI** | Work with an AI assistant (Claude Code, Codex, Cursor or any MCP client) over Conduit's MCP endpoint, and steer it from one place: tasks by topic with priority and due dates, the assistant's memory, an inbox for its questions and the changes it may not make alone, specialist agents and skills, rules (pause, tools on and off, tokens), every session and call it made, and summaries of where work stands. The assistant prepares what changes anything (requests, queries, Redis commands, messages, the webhook's response, checks, recipes, deploys) in its panel for you to run, reads the results, and runs read-only queries and waits through what you mark **AI can read**. |
+| **AI** | Work with an AI assistant (Claude Code, Codex, Cursor or any MCP client) over Conduit's MCP endpoint, and steer it from one place: tasks by topic with priority and due dates, notes (what the assistant learned and its mistakes, kept as knowledge and lessons, and its open questions), an inbox for its questions and the changes it may not make alone, specialist agents and skills, rules (pause, tools on and off, tokens), every session and call it made, and summaries of where work stands. The assistant prepares what changes anything (requests, queries, Redis commands, messages, the webhook's response, checks, recipes, deploys) in its panel for you to run, reads the results, and runs read-only queries and waits through what you mark **AI can read**. |
 
 ## Download
 
@@ -34,9 +34,11 @@ A ready-made app for macOS 13 or later (Apple Silicon and Intel) is on the
 ## Quick start
 
 Conduit is a Tauri app: a Rust backend (all protocol clients built in) behind a
-React UI, in one native window. Rust stable and Node ≥ 18 with pnpm are required.
+React UI, in one native window. Rust stable and Node ≥ 20.11 with pnpm are required;
+`pnpm bundle` builds for both Mac architectures, so it also needs their Rust targets.
 
 ```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin   # once, for pnpm bundle
 pnpm install     # JS deps for the UI
 pnpm dev         # hot-reload dev — Tauri window + Vite UI, Rust API on :7788
 ```
@@ -51,7 +53,9 @@ folder; the gRPC panel holds its proto folder.
 | Webhook receiver port | port + 1 | Where webhook callers (or a tunnel) send |
 | Data folder | see [Your data](#your-data) | Where the three files below are kept; changing it moves them on restart, and a folder that already has them is refused |
 
-Changes apply on restart (**Restart now** on the page). When the port is taken
+Each field is checked as you type (a port from 1024 to 65535, the receiver's not the main one; a
+full path or `~/…`), and Save waits until all are right; **Back** (or Esc) returns to the panel
+you were in. Changes apply on restart (**Restart now** on the page). When the port is taken
 at start, the installed app's dialog offers a free one. The settings themselves
 are in `conduit-settings.json` in the app folder below. A data folder that
 already has Conduit's files is never overwritten: the page offers to use those
@@ -62,7 +66,9 @@ the installed app first, or give the installed app another port in its Settings.
 A development run restarts by stopping and starting it again. The backend alone
 runs as `cargo run --features devserve --bin serve -- [--port N] [--data DIR]
 [--print-session]`; `--print-session` prints the session key the API needs (set
-it as the `conduit_session` cookie on `localhost`).
+it as the `conduit_session` cookie on `localhost`), `--help` lists the options, and
+an unknown option, or a port outside 1024–65535 (the range Settings takes), stops it
+before it writes anything.
 
 ### Sandbox
 
@@ -122,14 +128,16 @@ The tab row keeps the panels in groups, a thin line between each: **Requests** (
 WS/SSE, Webhook), **Data** (DB, Redis), **Messaging** (Kafka, Pulsar), **Observe** (Logs,
 Metrics, Config, Diag), **Operate** (Deploy, Commands), **Tools** (Utils), and the AI panel.
 <kbd>⌘K</kbd> (or **Go to…**) finds by typing any panel, AI page, task or note (`T12`, `N3` go
-straight to it), saved HTTP request, Settings, **Reset data**, or item the assistant prepared;
+straight to it), skill or agent, saved HTTP request, gRPC call or target, WS/SSE connection, recipe
+or health board, Utils tool (JWT, Random…), Settings, **Reset data**, or item the assistant prepared;
 <kbd>⌘1</kbd> to <kbd>⌘0</kbd> open the first ten panels, in that order. On the tab row, the
 arrow keys move between panels, Home and End to its ends. A panel with nothing open lists what is saved
 there (sources, connections), each a click away. On a phone the panels are one
 **Panel** menu.
 
 The **gRPC, HTTP, DB, WS/SSE, Pulsar, and Kafka** panels use Chrome-style tabs
-(`+` / `✕` above the panel). Each tab is an independent request or connection;
+(`+` / `✕` above the panel; an HTTP tab with changes neither sent nor saved asks for a second click
+before it closes). Each tab is an independent request or connection;
 streaming tabs keep running in the background when you switch away. Request
 panels (HTTP/DB/gRPC) share history and saved items across tabs; streaming panels
 (WS/Pulsar/Kafka) keep a per-tab live feed.
@@ -144,15 +152,19 @@ Pick a transport under **Send via**:
   server. **Authority** names the host to ask for (`:authority` and the
   certificate's name) when it differs from the one dialled. **Protocol**: gRPC, or
   Connect (a JSON POST to `/<service>/<method>`). Unary and server-streaming calls
-  (every message read until the stream ends or the timeout); client and
-  bidirectional streaming are not supported. **Check** asks
+  (every message read until the stream ends or the timeout, each shown as it arrives, the latest
+  50 drawn while it runs; **Cancel** stops the call on the server at once, and what came before a
+  failure or Cancel stays shown under it); client
+  and bidirectional streaming are not supported, and Send says so under the form. **Check** asks
   `grpc.health.v1.Health/Check` whether the server, or one service, is `SERVING`.
 - **Through a gateway** posts gRPC-Web through your gateway (Envoy, APISIX) like a
   browser frontend, from `.proto` files: **Gateway base URL** + **Route prefix**
   build the **Full URL** (edit it to override). **Encoding**: Proto
   (`application/grpc-web+proto`) or JSON (`application/grpc-web+json`).
-  Server-streaming shows each message; gzip-compressed and `grpc-web-text`
-  answers are read too.
+  Server-streaming shows each message, and stops at 500 messages or 8 MB as a direct
+  stream does (a stream that ends right there ends with its status, not as cut short; one that
+  sends nothing more within 2 seconds, a quiet watch, ends there and says it was still open);
+  gzip-compressed and `grpc-web-text` answers are read too.
 
 Describe the call two ways (a gateway always uses `.proto` files):
 
@@ -166,14 +178,18 @@ Describe the call two ways (a gateway always uses `.proto` files):
 2. **From reflection** (Direct only) — **Reflect services** pulls the service and
    method list off the server (reflection must be enabled, e.g. `tonic-reflection`
    or gRPC-Java reflection), with the request's metadata and auth, and fills a JSON
-   template. A service whose descriptors fail is marked `(error)` with why.
+   template, its fields named as the response names them (proto3 JSON: `fString` for
+   `f_string`). A service whose descriptors fail is marked `(error)` with why.
 
-Plus saved targets, gateways and route prefixes; **Saved requests** (the whole
+Plus saved targets, gateways and route prefixes (targets also in ⌘K); **Saved requests** (the whole
 call, its auth included, so a credential survives a reload only when you save it;
-also in ⌘K); Metadata lines (the Auth box's authorization wins over a typed one),
-Variables and Auth; a per-tab Timeout; History that restores the whole call and
-its response, with pins; **Copy as grpcurl** for direct calls and **Copy as cURL
-script** (protoc + curl) for gateway calls.
+also in ⌘K; **Rename**; saving under another call's name asks once more); Metadata lines (the
+Auth box's authorization wins over a typed one; a header chip is not added twice, and a line
+that is not `name: value` is named as not sent), Variables and Auth; a per-tab Timeout; the
+response as a JSON tree, pretty, raw (each message of a stream apart) or its Log, as in HTTP;
+History that restores the whole call and its response (credential metadata a server echoes,
+such as `x-api-key`, masked), with pins; **Copy as grpcurl** for direct calls and **Copy as cURL
+script** (protoc + curl) for gateway calls. **Delete** asks for a second click.
 
 ### HTTP
 
@@ -181,22 +197,47 @@ Works against anything that speaks HTTP (REST, FastAPI/Flask/Express/Spring,
 GraphQL-over-HTTP, webhooks), proxied through the local server so CORS never gets
 in the way. Any method (pick one, or type PURGE, QUERY…); query-param table with
 live URL preview; Auth block shared with gRPC (it replaces an Authorization line in
-Headers); body as JSON/raw/form/multipart file upload/none (file content is not kept
-in drafts, History or saved requests: a reopened upload asks for the file again);
+Headers); body as JSON/text/form/multipart file upload/none (a text body goes as `text/plain`
+unless a Content-Type header says otherwise; file content is not kept in drafts, History or
+saved requests: a reopened upload asks for the file again);
 **Follow redirects** (on: the response says where it ended up) and **Skip certificate
-check**; import cURL (Chrome's `$'…'` quoting, `-XPOST`, `--json`, `-F`, `-G`,
-`--data-urlencode`, cookies; what curl would read from a file is named, not dropped)
-and copy as cURL; saved requests; response as a collapsible JSON tree (click a row to
-copy its path; 64-bit integers keep every digit), pretty, or raw; the first 2 MB of a
-body are read. Opening a saved request or a History entry uses a new tab when the
-current one has unsent changes or is the assistant's. History can be filtered, and an
-entry deleted. ⌘/Ctrl+Enter to send.
+check**; a URL without a scheme offers `http://` or `https://`; import cURL (Chrome's `$'…'`
+quoting, `-XPOST`, `--json`, `-F`, `-G`, `--data-urlencode`, cookies; an `Authorization` header
+wins over `-u`, as in curl; what curl would read from a file is named, not dropped) and copy as
+cURL (plain `{{variables}}` filled in and secret ones masked; **Copy with secrets** fills every
+variable as Send would); "Sends to" previews the URL with variables filled in, secret ones
+masked; saved requests (**Rename**; saving under another request's name asks once more;
+**Delete** asks for a second click); response as a collapsible JSON tree (click a row to copy its
+path; 64-bit integers keep every digit), pretty, raw, or its Log; a gzip, deflate, br or zstd
+answer is shown decoded, with its size on the wire and decoded (an empty one, as a HEAD gets,
+is not called broken; a `Content-Encoding` sent twice is undone twice); the first 2 MB of a body
+are read and shown, and the response comes then: what else is already there is counted for a
+moment so the size is the real one, else it is the length the server declared, or "over" what was
+counted; a connection that breaks after the part shown says so beside it. A JSON or text body is
+sent as `application/json` or `text/plain` unless Headers name a `Content-Type` (a
+`Content-Type:` line with no value sends none); a curl `-d` body that is not a form keeps the
+`application/x-www-form-urlencoded` curl sends. On a phone, Send scrolls to the response. Each
+tab remembers the saved request it opened or was saved as, after a reload too: Save offers that
+name and saves over it; any other existing name, or that one when another tab has saved it since,
+asks once more. Opening a saved
+request or a History entry uses a new tab when the current one has unsent changes or is the
+assistant's; a tab with nothing unsent closes without asking, after a reload too. History keeps a
+request body whole up to 1 MB (4 MB for all entries together, counted as the data file stores
+them: past that the oldest are cut) and the first 20 000 characters of a response body; the tabs'
+drafts keep their bodies within another 4 MB (the active tab's first), so the data file stays
+within what one save takes. A request body that was cut (in History, or a
+draft over 1 MB) is not sent nor saved until the whole body is back: pasted or typed over all of
+it, or cleared and written again (**Clear body**); an edit inside it keeps it cut. History
+restores an entry with its status, size, headers and Log; it can be filtered, an entry deleted,
+and **Clear history** asks for a second click. ⌘/Ctrl+Enter to send.
 
 ### DB
 
 Pick a driver, paste a connection URL, write a query, **Run** (⌘/Ctrl+Enter). A
-query that changes data (INSERT, UPDATE, DELETE, DDL, several statements, a
-locking or writing SELECT) asks for a second click that names the server. Integers
+query that changes data (INSERT, UPDATE, DELETE, DDL, several statements of which one writes, a
+locking or writing SELECT) asks for a second click that names the server; so does one it cannot
+tell only reads (an unknown first word such as a typo, `pg_sleep()`), and it says so instead of
+calling it a change. Integers
 beyond what a JavaScript number holds exactly (64-bit ids) and MySQL DECIMALs are
 shown as exact text, so no digit is lost; in MongoDB such an Int64 shows as
 `{"$numberLong":"…"}`, which a filter accepts as it is. The JSON export carries
@@ -209,27 +250,47 @@ MongoDB takes JSON — `{"collection":"users","filter":{},"projection":{},"sort"
 browses the schema: click a table for its first rows (the name quoted as the driver needs, so
 mixed case and odd characters work), or **Columns** for its columns, types, NULL, defaults and
 keys (MongoDB: **Fields**, read from the first 100 documents). Results render as a table or
-JSON, NULL shown apart from an empty string, with query history and CSV/JSON export. Capped at
-500 rows. Each Run opens its own connection, so `SET`, `BEGIN` and temporary tables last for
-that Run only; on Postgres several statements run together and the last one's result shows.
-**Cancel** asks the database to stop the statement (Postgres cancel, MySQL `KILL QUERY`,
-ClickHouse `KILL QUERY`); MongoDB stops a find or aggregate on its own within 60 s.
+JSON (a wide result scrolls sideways, each value on one line), NULL shown apart from an empty
+string, with query history and CSV/JSON export (the CSV starts with a UTF-8 byte order mark, so
+Excel shows Chinese and accents right). Capped at 500 rows. A write that returns no rows shows what
+it wrote: rows affected (ClickHouse's from its summary, which also counts rows its materialized
+views wrote), and for a MongoDB `$out` or `$merge` the collection and about how many documents it holds (MongoDB's
+estimate from the collection's metadata; if that count fails, the write is still reported, with
+why it could not be counted). Each Run
+opens its own connection, so `SET`, `BEGIN` and temporary tables last for that Run only; on
+Postgres and MySQL several statements run together and the last one's result shows, with how many
+ran (a MySQL `CALL` shows its procedure's last rows and counts as one). A cut result in the middle
+of a script is read to its end, since the statements after it run only then; the last one's stops
+at 500 rows, and so does a result set of a `CALL` that ends the script (its later sets are not
+shown; the procedure is not stopped: the rest of its output is read and dropped in the background,
+so it runs to its end, and the note says what it does after that point may land a moment later
+and an error there is not shown). MySQL commits each statement as it runs, so when one fails those before it stay
+written, unless the script opened a transaction: the failed Run closes its connection, which rolls
+that back. When Conduit cannot be sure how a script is laid out (a routine's body, `EXECUTE`), it
+says neither, and asks you to check the data before running it again. **Timeout** beside Run (1 to 1800 s, 60 by default) stops a Run that takes longer and
+has the database stop it too (MongoDB's `maxTimeMS`; elsewhere as Cancel does). **Cancel** asks
+the database to stop the statement (Postgres cancel, MySQL `KILL QUERY`, ClickHouse `KILL QUERY`); MongoDB stops a find or
+aggregate on its own once the timeout passes. Rows are not kept after Conduit restarts: a tab
+reopens with its query and says what its last Run gave.
 
 ### Redis
 
 Separate **Host / Port / Username / Password / DB** fields (a bare `host:port` or full
 `redis://…` URL in Host works; the parts a URL sets turn their fields off, and the
 ones it leaves out come from the fields); **Ping** to check, **Save** named
-connections as an environment switcher. Each action opens its own connection. **Find
+connections as an environment switcher; the one in use is picked again after a reload
+while the fields still match it, as in DB. Each action opens its own connection. **Find
 keys** by prefix (drill-down breadcrumb with per-segment counts, every key's type
-asked at once) or by exact key + Enter (no SCAN). **Export keys** under the list
+asked at once, numbers in names sorted as numbers: `1, 2, 10, 100`) or by exact key + Enter (no SCAN). **Export keys** under the list
 downloads the keys matching a pattern as JSON (type, TTL, value; up to 2000).
 Right side: **Value** (type-aware view/edit for string/hash/zset/list/set/stream,
 JSON auto-format, TTL/DEL, big keys paged 500/page; **Edit value** opens a string in
-an editor and keeps its TTL; a module's type such as RedisJSON points to the command
+an editor and keeps its TTL; a stream takes new entries through an **XADD** form (id `*` or
+your own, field/value pairs); a module's type such as RedisJSON points to the command
 that reads it), **Commands** (batch runner with template chips for the open key's
 type, redis-cli quoting, a 30 s wait per command and **Cancel**; replies over 1 MB
-are cut), **Pub/Sub** (PUBLISH plus live SUBSCRIBE; `*` → PSUBSCRIBE), and **Info**
+are cut; a line redis-cli would refuse, such as a quote never closed, is named and nothing
+runs until it is fixed; a deleted key leaves **Target key**), **Pub/Sub** (PUBLISH plus live SUBSCRIBE; `*` → PSUBSCRIBE), and **Info**
 (version, role, memory and its limit, eviction policy, clients, hit rate, ops/sec,
 keyspace). **TLS** (`rediss://`) checks the server against the system's trusted
 certificates; **Skip certificate check** is there for a test server with a
@@ -237,8 +298,9 @@ self-signed one (it also stops sending the server's name, SNI). A value or key
 name that is not text is shown escaped (`\xNN`, as `redis-cli` does); such a value
 is read-only, and such a key still opens, takes a TTL and deletes from the list. Commands that empty, delete,
 take out (LPOP, SPOP…), run scripts, block or reconfigure (FLUSHALL, DEL, EVAL, BLPOP,
-CONFIG…) ask for a second click that names the server; ordinary writes (SET, HSET,
-INCR…) run on one.
+CONFIG…) ask for a second click that names the server (FLUSHALL: every database on it);
+ordinary writes (SET, HSET, INCR…) run on one. A password the server refuses is said in
+words, with the server's own reply in the details.
 
 ### WS/SSE
 
@@ -249,7 +311,9 @@ JSON, an SSE body and the message or event you send, and the Auth box's
 Authorization wins over an Authorization header line. A tab's draft keeps no
 credential after a reload (the Auth box, credential headers, handshake-query
 tokens and auth-JSON secrets are blanked; `{{name}}` references stay); save the
-connection to keep them.
+connection to keep them. Each tab remembers the saved connection it opened or was saved as, after a
+reload too, and saves over it as HTTP does; opening a saved connection replaces a tab only when it
+is not connected and holds nothing of its own, also after a reload.
 
 **WebSocket** connects through the server's proxy, so you can set headers and
 subprotocols the browser would otherwise forbid. **Send as** sends a text frame,
@@ -265,10 +329,13 @@ DISCONNECT ends the session in the tab.
 `message` events), opened with GET or with POST and a **Body** (LLM endpoints).
 **Reconnect** opens it again after it ends, sending `Last-Event-ID`.
 
-**Options:** the handshake **Timeout**, a **Keepalive** ping for idle connections
-behind nginx or a load balancer, and **Skip certificate check** for self-signed
-dev servers. The feed keeps the latest 300 messages per tab (it says how many
-older ones were dropped); **Pause** holds it still while messages keep arriving.
+**Connect** sits in the bar under the form, where HTTP and gRPC have Send. **Options:** the
+handshake **Timeout**, a **Keepalive** ping for idle connections behind nginx or a load
+balancer, and **Skip certificate check** for self-signed dev servers. The feed keeps the latest
+300 messages per tab (it says how many older ones were dropped); **Pause** holds it still while
+messages keep arriving, and says how many of those held on screen have since left the feed.
+Saved connections can be renamed, saving under another one's name asks once more, and
+**Delete** asks for a second click; they are in ⌘K too.
 
 Socket.IO connects straight over WebSocket rather than starting with the
 HTTP long-polling handshake, which works against a server that allows the
@@ -281,16 +348,24 @@ test cluster, skipped verification) and auth (none / token, masked on screen / O
 optional **Admin URL** lists topics (a partitioned topic once, by its own name), stats and
 subscriptions (clear backlog / delete; a partitioned topic's parts added together) and supports
 **peek** (read without consuming; a batch split into its messages, a partitioned topic read across
-its partitions). The admin API signs in the way the connection does: the token for Token, a token
-from the issuer for OAuth2. Produce (payload as text or base64 + properties + optional key +
-delayed delivery) and consume (subscription name/type/position) into a per-tab live feed with one
-filter; LZ4, ZLIB, ZSTD and Snappy messages are decompressed, and one that cannot be read is
-skipped with a warning rather than ending the stream. Payloads can be decoded as a Protobuf message
-(a `.proto` file and a message type).
+its partitions; each message with its key, times and properties, as Consume shows them). A topic
+holding fewer messages than asked shows every one and says so, rather than failing at the end; a
+partition that could not be read (or a storage failure partway) is a warning instead, and then the
+peek does not claim it showed everything. Peek reads properties from the admin API's HTTP headers,
+where the broker turns characters outside Latin-1 into spaces: when a value may have lost some, the
+peek says so, and Consume shows them exactly. The
+admin API signs in the way the connection does: the token for Token, a token from the issuer for
+OAuth2, and a refusal shows its reason, not the broker's stack trace. Produce (payload as text or
+base64 + properties + optional key + delayed delivery) and consume (subscription name/type/position)
+into a per-tab live feed with one filter; LZ4, ZLIB, ZSTD and Snappy messages are decompressed, and
+one that cannot be read is skipped with a warning rather than ending the stream. Payloads can be
+decoded as a Protobuf message (a `.proto` file and a message type). A service URL that does not
+start with `pulsar://` or `pulsar+ssl://` is said as it is typed, and refused before connecting.
 
 ### Kafka
 
-Shared **brokers** (comma-separated) plus optional SASL (PLAIN, SCRAM-SHA-256/512) and SSL (a CA
+Shared **brokers** (comma-separated `host:port`, each with its listener's scheme if you like:
+`PLAINTEXT://a:9092,SSL://b:9093`) plus optional SASL (PLAIN, SCRAM-SHA-256/512) and SSL (a CA
 file, a client certificate and key for mTLS, or skipped verification for a test broker). **List
 topics** fills the picker (filterable; internal `_…` topics hidden unless asked). Per tab:
 **Publish** (key, an optional partition, headers in order, a name twice if need be, and a value as
@@ -301,9 +376,19 @@ a partition's offset. A named group is joined only after a confirmation and resu
 committed offsets. Values can be decoded as a Protobuf message (a `.proto` file and a message
 type); Schema Registry framing is named with its schema id. gzip, Snappy, LZ4 and zstd records are
 read. **Groups** lists the consumer groups and, for one, its committed offset, end offset and lag
-per partition, without joining it. Publishing asks twice when the connection is not saved as it is
-(and not on this machine), its name or brokers say production, or it is not the connection the
-assistant prepared the record for.
+per partition, without joining it; a group with no live members lists the topics it committed
+offsets on (up to 20 such groups, looked up together within about 12 s; one past that says to press
+**Lag**). Publishing asks twice when the connection is not saved as it is (and not on this
+machine), its name or brokers say production, or it is not the connection the assistant prepared the
+record for.
+
+Both broker panels alike: each **Connect** starts a fresh feed, so records from an earlier session
+(another offset or position) are not mixed in; a filter nothing matches says so. A long value shows
+its first 1,000 characters and **Show all** opens the whole of it in a dialog with Copy, as a DB
+result cell does (Redis values and fields too). A header or property line without `name: value`
+(or a property named twice) is flagged under the field and blocks Publish, never silently dropped.
+A broker port that refuses connections fails at once, with the same diagnosis as the probe, instead
+of after the client's 10–15 s of retries.
 
 ### Webhook
 
@@ -319,7 +404,19 @@ matches answers. The saved response is kept across restarts, and the panel marks
 changes not saved yet. Per call: **Details** (headers, the response sent), **Show
 secrets** (credential headers and query values are masked until asked for),
 **Copy ▾** (body, JSON, cURL masked or with secrets) and **Send to HTTP**, which
-opens the call in a new HTTP tab to send it on to a local service. The list
+opens the call in a new HTTP tab to send it on to a local service: its values as they came,
+credentials included (the data file never holds them: every name the panels mask is kept in the
+Keychain), its path and query exactly as they arrived, to the receiver's own address
+(`http://localhost:<receiver port>`, never the Host the caller named), which the tab marks for you
+to change until you do, after a reload too; the cURL commands send to the receiver too. A gzip,
+deflate, br or zstd body is shown decoded (the cURL commands send the bytes as they came; an
+empty one is not called broken). The path and query are shown decoded where that is not
+ambiguous: in the path an escaped `/`, `?`, `#`, `%` or `*` stays escaped, in the query an escaped
+`&`, `=`, `#`, `+` or `%`, so `/a%2Fb` never reads as `/a/b`. Rules match the path as it arrived,
+decoded as it is shown: a rule copied from the card matches (`/u/a@b.com` the call to
+`/u/a%40b.com`), `/订单` matches a call to `/%E8%AE%A2%E5%8D%95`, `/a%2Fb` is not under `/a/*`, and
+an escaped `*` is no wildcard. A long query value or header is cut on
+the card (**Show long values**). The list
 carries each body's first 4 KB (the filter searches the whole); **Show all**
 loads the rest. For a caller on another machine, point a tunnel (ngrok,
 cloudflared) at the **receiver port** and give the caller the tunnel's URL; the
@@ -341,11 +438,16 @@ Left-nav tools, each with its own time limit, so a timeout reads apart from a sl
 - **DNS**: A/AAAA/CNAME/MX from this machine's DNS servers (each lookup within 6 s), plus what this
   machine's resolver returns (hosts file and VPN included, within 5 s).
 - **Health board**: one http(s) URL per line → status and time, a 3xx shown as a redirect, 8 s per
-  URL; **Poll every 10 s** checks again while the panel is shown; JSON export. Boards are saved
-  by name (a set of URLs per environment).
+  URL; a note after the URL (`https://x/health  # prod`) is left out; `{{name}}` takes a value
+  from the active environment (secret ones masked in what is shown); a line that is not an
+  http(s) URL is listed as not checked, with why; **Poll every
+  10 s** checks again while the panel is shown, until **Stop polling**; JSON export. Boards are
+  saved by name (a set of URLs per environment), and found in ⌘K.
 
 A host field takes a pasted URL or `host:port` too: the host is checked, and its port goes into
-the port field.
+the port field. An internationalised name (`例子.测试`) is checked in its ASCII form
+(`xn--fsqu00a.xn--0zwm56d`), as browsers send it. An expired or not yet valid certificate says
+when, as a date in UTC and how long ago.
 
 ### Utils
 
@@ -355,11 +457,15 @@ hex · URL encode/decode · JSON format/minify · Unix timestamp ↔ date (s, ms
 from the size or picked; UTC, local time with its offset, and how long ago) · cron explainer
 (5 fields, or 6 with seconds; `@daily` and the like; names such as `MON-FRI`; ranges checked;
 the next five runs, in local time or UTC) · UUID v4 · **Random**:
-n cryptographically random bytes as hex, Base64 or Base64url (what `openssl rand -hex 32` /
-`-base64 32` give), or a password of n letters and digits, with symbols if wanted. **Recipes**
+n cryptographically random bytes (1 to 4096; a size out of range is said beside the field) as
+hex, Base64 or Base64url (what `openssl rand -hex 32` / `-base64 32` give), or a password of n
+letters and digits, with symbols if wanted. A tool that fails to draw says so in its place;
+the panel and its other tools stay. **Recipes**
 chain steps (encodings, hashes, HMAC, AES, RSA, JWT sign/decode/verify, gzip)
 and run on the local backend; a recipe can fill a request variable in the HTTP
-and gRPC panels.
+and gRPC panels. The working draft keeps no secret values: after a reload a secret the recipe
+uses says it is empty (it may be meant to be), and Save refuses only to empty a secret the saved
+recipe keeps.
 
 ### Commands
 
@@ -375,7 +481,8 @@ then ends anything it left running; **Stream lines** shows each line as it is
 printed until it ends or you press Stop. Stop, a timeout and quitting Conduit end
 the command's process group (a process that leaves the group, such as a daemon,
 is not reached). Tick **Changes things** on a command that deploys, deletes or
-writes, and Run asks once more, showing the command as it will run (values in place, secret-looking
+writes, and Run asks for a second click ("Click again to run", "… on production" when it names
+production), showing the command as it will run (values in place, secret-looking
 ones hidden) and the working folder, in red when either names production; a command that looks
 like it changes things (`kubectl delete`, `git push`, `rm`, `DROP TABLE`, a `>` into a file) says so
 until it is ticked. Each saved command keeps its own parameter values; one named like a credential
@@ -406,7 +513,10 @@ Conduit only reads: nothing is written back.
   A key set twice in one file (a `.env` with `A=1` … `A=2`) says *(defined 2×)*: the last counts.
   An unsaved file's column is named by the shortest end of its path no other column shares
   (`staging/.env`, `prod/.env`).
-- **Text diff**: two sources line by line (the fewest lines removed and added).
+- **Text diff**: two sources line by line (the fewest lines removed and added), worked out on the
+  values as read: a line whose secret or URL changed (`db.url` from host `db` to `db-prod`) counts
+  as changed, masked or not, and says *masked value differs*; the counts do not change with
+  **Show secrets**.
 - **Text**: one source as read; **Copy text** copies what is shown (masked unless **Show secrets**).
 - **Secrets**: a value under a credential's name anywhere in its key (`password.current`,
   `secrets.stripe`, but not `auth.type`), under `data.data.` (what `vault kv get` prints) or a
@@ -424,6 +534,8 @@ Conduit only reads: nothing is written back.
   and compare it with others it may read (`config_diff`); the values that look like secrets are
   always masked for it, and two secrets that differ are reported as differing without either
   value. Its errors name the source, not its path, and a parse error says where, not the line.
+- Each source's column is as wide as the others: a long value wraps in its own column, and with
+  many columns the table scrolls sideways.
 - **Delete** asks for a second click.
 
 ### Metrics
@@ -448,9 +560,14 @@ request (kept in the Keychain like any secret), and not to another host a redire
   its line; a value on its own is a dot. Past six lines, colours repeat dashed, then dotted.
   Focus a chart and the arrow keys step through its values.
 - **Stop** then **Start** of the same source (at another interval too) keeps its charts, their
-  lines and what was scraped; another source starts afresh.
+  lines and what was scraped; another source starts afresh. Picking another kind of source stops
+  what runs, and each kind keeps its own URL. The values scraped are kept in memory only: after a
+  reload they are gone (the panel says so), and starting the same source brings its charts back.
+  A series whose value is `NaN` shows `NaN`; one a scrape did not have shows nothing.
 - **Above** / **Below** on a chart draw a dashed line; while the latest value is past it, the chart
-  turns red and names every line past it and by how much. A value that is not a number is marked.
+  turns red and names every line past it and by how much. A value that is not a number is marked
+  and said under the chart's head. The axis spans at least 1% of the values, so a value that
+  barely moves draws a nearly flat line.
 - **Prometheus**: **Connect** checks that the URL answers as a Prometheus server. Write PromQL,
   pick a range (15 min to 24 h; a new range runs it again), **Run**; **Live** runs it again
   every 5 s or more (**Live queries every**). A failed run keeps the last chart and says why
@@ -477,11 +594,15 @@ your account may.
   decides it, and why; updated, ready and available pods; the images. When the new revision's pods
   crash or cannot start, it says so in red: such a rollout will not finish by waiting, though the
   cluster still calls it progressing. A rollout the cluster calls complete whose pods keep
-  restarting (no readiness probe hides it) is marked too.
+  restarting (no readiness probe hides it) is marked too. The Deployment picked in a form (here
+  and in Logs) is read again every 10 s while its panel is on screen and it is not followed live
+  (that one alone, with only its own pods, and never a second read while one is out), and says
+  when its pods are failing (`1 pod failing (CrashLoopBackOff)`) though its counts look ready.
 - **Pods**: each pod's state (`CrashLoopBackOff`, `ImagePullBackOff`, `Init:…`, `Pending` and why, crashed lately), ready
   containers, restarts, age and node; open one for its containers and how its last run ended
   (`OOMKilled`, an exit code). **Logs** opens its log in the Logs panel; **Logs before the last
-  restart** the run that crashed; **Logs of all pods** every pod at once.
+  restart** the run that crashed (when the node no longer has that log, the tab says why and
+  offers **Retry**); **Logs of all pods** every pod at once.
 - **Revisions**: the ReplicaSets the cluster keeps, with their images; **Roll back to this**.
 - **Events** about the Deployment, its ReplicaSets and pods, newest first, warnings in red.
 - **Restart**, **Scale**, **Roll back**, **Pause** and **Resume** each open a confirmation saying
@@ -490,7 +611,10 @@ your account may.
   shown in red there and on the rollout. They do what `kubectl rollout restart`, `kubectl scale`,
   `kubectl rollout undo --to-revision`, `kubectl rollout pause` and `resume` do, and each is
   logged. A Deployment sized by an autoscaler shows its bounds, and Scale warns that the
-  autoscaler will change the count back.
+  autoscaler will change the count back. **Scale** takes a whole number from 0 to 10 000 (a
+  negative or a fraction is refused, not read as another number), and warns before a large jump
+  (ten times as many, or 50 more; from 0 only 50 more, since bringing a Deployment back from none
+  is ordinary).
 - Editing the form while a Deployment is followed offers **Follow this instead**.
 
 **Pipelines.** A source is a GitHub repository (with a token; GitHub Enterprise by its API URL), a
@@ -556,16 +680,23 @@ shows it in a tab: a file's last lines first (**Start with**; a pod's, or every 
 while ago), then each line as it is written; a file cut short (truncated) or replaced (rotated) is
 followed again from its start, and a notice row says so where it happened (as for a pod that went
 away, or a file that cannot be read for a while). **Restart** clears what a stopped tab showed
-and starts it again. Each tab keeps its last 50 000 lines.
+and starts it again (**Retry** on one that failed). Each tab keeps its last 50 000 lines. The tabs
+open are reopened after a reload (the lines shown before were in memory only, and the panel says
+so): a file's starts again from its last lines; a command's, an SLS query's (billed, and signed in
+through IDaaS) and a pod's (perhaps on a production cluster) are reopened stopped, until you press
+**Restart**. A command parameter whose name says credential (`token`, `password`, `apiKey`…) is not
+kept over the reload; its tab says to open the command again from the form.
 
 - **Filters**: show lines with, hide lines with, both as text or as regular expressions
   (**Regex**, any case); the level chips hide a level. **Pause** holds the view still while
   lines keep arriving; **Copy** and **Export** take the lines shown.
 - **Lines**: the time a line says (ISO 8601, `2026-12-07 13:37:04`, epoch s/ms/ns, or a JSON
   line's `time` / `ts` / `@timestamp`; a time that names no zone is read in the source's **Times
-  without a zone are in**, your Mac's zone unless you pick another, such as a pod's UTC), its level (`ERROR`, `[warn]`, `level=info`, glog's
+  without a zone are in**, your Mac's zone unless you pick another, such as a pod's UTC or any
+  offset places keep, `+05:30` and `+05:45` included), its level (`ERROR`, `[warn]`, `level=info`, glog's
   `W1207`, a JSON `level`, pino's numbers), and for a JSON line its `msg` / `message`; click a
-  line for all its fields.
+  line for all its fields (shown in view; another source's tab closes it). A Deployment's line
+  shows its pod beside it, read apart from the line, so the line's own JSON, level and time count.
 - **Merged**: with two or more open, one timeline from the sources you tick, each line marked
   with its source. Lines are ordered by the time they say; a line that says none is placed by
   when it arrived and marked `≈`.
@@ -583,15 +714,16 @@ Where you work with an AI assistant and decide what it may do. Its pages:
 
 | Page | What it is for |
 |---|---|
-| **Overview** | When the assistant can read nothing at all (no saved connection or source has **AI can read**), it says so, with a way to each panel that has some saved. Where things stand: what the assistant prepared for you to run (each with Open and Not now), in progress, blocked, overdue, what waits for you, which assistants are working now (and how many sit idle), done this week; and the summaries of recent work (overall, per topic, per agent), each version kept and compared |
-| **Tasks** | Your tasks and the assistant's, by topic (A to Z, no topic last); in each, open ones by priority, then due date, then the order they were added, so a task you edit stays where it is; closed ones last, each with a short number (`T12`; memory has `M7`) to tell the assistant which one ("close T12"): status (open, in progress, blocked and by what, done, won't do), priority, due date, tags, steps, links, how it was solved, and its history (deletable). Untick **The AI assistant may change it** to lock one, or close it yourself: its changes then wait in the inbox. Pick a topic to rename it, merge it into another (give that one's name: its tasks, memory, notes and instructions go along, its summaries only if you keep them), or delete it (its tasks stay); a topic with no tasks is listed apart, with what it holds. **Sub-tasks**: split a task into parts with their own number and status (three levels: topic, task, sub-task; steps stay the checklist inside any of them). They show under their task, folded or not, with its progress (2/3); closing a task with open ones asks first, closing the last offers to close the task too, and deleting a task asks whether its sub-tasks go too or stay as tasks of their own. **Where it stands** (the handoff): what is done, the next step, files, branch, which the assistant keeps current as it works, so any session can end at any time and the next picks it up (`/mcp__conduit__continue T12`); a task in progress shows its next step on its row. Closed tasks are deleted after 30 days (Rules → What is kept). A task overdue, urgent and untouched, or with where it stands gone stale **needs a look**: in Overview, on the task, asked about by the assistant once a session, and in one notification a day; "Still on it" puts it off for 3 days |
-| **Inbox** | The assistant's questions (options, its recommendation; a blocking one notifies you) and its proposals: a change to a locked task, a memory, a delete, its look back on a session. Approve, edit then approve, or reject with why (it reads why); find by words, kind and topic (grouped by topic, each card naming the session it came from); tick several (any kind) to approve, reject, answer as recommended or dismiss them together, the bar staying in view; the keyboard: j/k move, x picks, a approves or answers, r rejects, / finds. The assistant can take back its own (shown as withdrawn, with why). The AI tab counts what waits, red when the assistant cannot go on without it. A proposal shows the task or memory as it is now, and says when it changed since |
-| **Notes** | What you and the assistant know and keep, in four tabs: **Knowledge** (how a system or the business works, where something is), **Lessons** (a mistake and the rule it became; learned again, it counts up), **Questions** (open ones above answered ones, in one list) and **Notes** (records, reports, decisions). Each is written in Markdown and shown formatted (headings, bold, lists, numbered steps, tables, code; **Edit** or a double click to change it); the same goes for a task's details, the inbox's questions and the summaries. A topic is a label on any of them: filter by it, sort (newest, oldest, last changed, A to Z), search; a topic is listed where it has something (Notes for one with notes, Tasks for one with tasks), and renamed, merged or deleted from either; adding puts it in the tab shown, with a topic picked right there. **Hide it from the AI assistant** keeps one yours alone. None is given to the assistant every session: it is told how many there are, and the few that bear on a task come with it as it starts the task. What it learns waits in the inbox for your yes (or, if you let it in Rules, is kept at once). **Move to instructions** makes a standing order an instruction; **Make it a skill** a procedure a skill. Notes that may say the same are pointed out in their tab, merged with a click (or set aside as different). Every question the assistant asks is kept here with its answer |
+| **Overview** | When the assistant can read nothing at all (no saved connection or source has **AI can read**), it says so, with a way to each panel that has some saved. Where things stand: what the assistant prepared for you to run (each with Open and Not now), in progress, blocked, overdue (a task you are still on stays out of it until that day), what waits for you, which assistants are working now ("Claude Code ×2, conduit, 3 more", and how many sit idle), done this week, each card opening Tasks on what it counts; and the summaries of recent work (overall, per topic, per agent), each version kept and compared |
+| **Tasks** | Your tasks and the assistant's, by topic (A to Z, no topic last); in each, open ones by priority, then due date, then the order they were added, so a task you edit stays where it is; closed ones last, each with a short number (`T12`; a note has `N3`) to tell the assistant which one ("close T12"): status (open, in progress, blocked and by what, done, won't do), priority, due date, tags, steps, links, how it was solved, and its history (deletable). Untick **The AI assistant may change it** to lock one, or close it yourself: its changes then wait in the inbox. Pick a topic to rename it, merge it into another (give that one's name: its tasks, notes and instructions go along, its summaries only if you keep them), or delete it (its tasks stay); a topic with no tasks is listed apart, with what it holds. **Sub-tasks**: split a task into parts with their own number and status (three levels: topic, task, sub-task; steps stay the checklist inside any of them). They show under their task, folded or not, with its progress (2/3); closing a task with open ones asks first, closing the last offers to close the task too, and deleting a task asks whether its sub-tasks go too or stay as tasks of their own. **Where it stands** (the handoff): what is done, the next step, files, branch, which the assistant keeps current as it works, so any session can end at any time and the next picks it up (`/mcp__conduit__continue T12`); a task in progress shows its next step on its row. Under it, the **handoff log**: the lines each session adds (none overwrites another's) and the ones Conduit adds itself when a session is cut off, compacted or ends without wrapping up (when, why, what it was doing). With Claude Code's hooks set up (`scripts/claude-code/conduit-hook.sh`, docs/AI.md), every new or compacted session starts knowing which task it is on and where it stopped. Closed tasks are deleted after 30 days (Rules → What is kept). A task overdue, urgent and untouched, or with where it stands gone stale **needs a look**: in Overview, on the task, asked about by the assistant once a session, and in one notification a day; "Still on it" puts it off for 3 days |
+| **Inbox** | The assistant's questions (options, its recommendation; a blocking one notifies you) and its proposals: a change to a locked task, knowledge or a lesson, a delete, its look back on a session. Approve, edit then approve, or reject with why (it reads why); find by words, kind and topic (grouped by topic, each card naming the session it came from); tick several (any kind) to approve, reject, answer as recommended or dismiss them together, the bar staying in view; the keyboard: j/k move, x picks, a approves or answers, r rejects, / finds. The assistant can take back its own (shown as withdrawn, with why). The AI tab counts what waits, red when the assistant cannot go on without it. A proposal shows the task or note as it is now, and says when it changed since |
+| **Notes** | What you and the assistant know and keep, in four tabs: **Knowledge** (how a system or the business works, where something is), **Lessons** (a mistake and the rule it became; learned again, it counts up), **Questions** (open ones above answered ones, in one list) and **Notes** (records, reports, decisions). Each is written in Markdown and shown formatted (headings, bold, lists, numbered steps, tables, code; **Edit** or a double click to change it); the same goes for a task's details, the inbox's questions and the summaries. A topic is a label on any of them: filter by it, sort (newest, oldest, last changed, A to Z), search; a topic is listed where it has something (Notes for one with notes, Tasks for one with tasks), and renamed, merged or deleted from either; adding puts it in the tab shown, with a topic picked right there. **Hide it from the AI assistant** keeps one yours alone. None is given to the assistant every session: it is told how many there are, and the few that bear on a task come with it as it starts the task. What it learns waits in the inbox for your yes (or, if you let it in Rules, is kept at once). **Move to instructions** makes a standing order an instruction; **Make it a skill** a procedure a skill. Notes that may say the same are pointed out in their tab, in groups where each is like every other (one like two others that are not alike is shown with each of them apart): tick the ones that go into the note kept (the newest, or pick another), and only those merge; or set the group aside as different. A merged note is kept, and **Merged recently** takes a merge back: the note returns with its number, and its text comes out of the one it went into (if that was changed since, its text is left there too, and you are told). Every question the assistant asks is kept here with its answer |
 | **Skills** | Procedures for a kind of work (the tools, the steps in order, the pitfalls), which every session follows when that work comes up; called in Claude Code as `/mcp__conduit__skill-<name>`. The assistant can propose one (it waits in the inbox) |
 | **Agents** | Specialist roles (start from Reviewer, Debugger, Deployer, Writer, or blank): what it does, how it works, its standards, your instructions, its skills, the tools it may use. "Use the reviewer agent" and it works by it. Copy one as a Claude Code agent file |
-| **Rules** | Pause every assistant at once (one session: Sessions → Pause); what it may change without asking; tools on and off, by panel, each with about how many tokens it takes in every session's context (one switched off is left out of what the assistant is given); what each panel lets it read (and revoking all of it); instructions given every session; usage per minute (watched, never limited); tokens, each optionally for one agent (replace one, or revoke it; deleting the agent revokes its tokens); how long sessions and task history are kept |
-| **Sessions** / **Activity** | Each connection (idle after 30 minutes with no call, ended after 8 hours) and every call and prompt it made, opening to what it sent and got back (masked as it saw it); end a session, export it as Markdown, delete it or one call |
-| **Connect** | The setup for Claude Code, Codex, Cursor or any MCP client; who is connected now; **Test the connection** |
+| **Rules** | Pause every assistant at once (one session: Sessions → Pause); what it may change without asking; tools on and off, by panel, each with about how many tokens it takes in every session's context (one switched off is left out of what the assistant is given); what each panel lets it read (and revoking all of it); instructions given every session; usage per minute over the last hour (a minute with no call is 0; your line dashed and named; watched, never limited); tokens, each optionally for one agent (replace one with a new secret on the same row, or revoke it, each on a second click, and the sessions using it end; deleting the agent revokes its tokens); how long sessions and task history are kept |
+| **MCP & plugins** | Claude Code's own MCP servers and plugins in a project you add (the list offers the folders Claude Code has been used in): each server from every source (user and local in `~/.claude.json`, the project's `.mcp.json`, plugins' own, your organization's), each plugin, where it is defined, whether it is on and the file and key that decide it (precedence spelled out under **Which setting wins**: local over project over user for a name; managed › `.claude/settings.local.json` › `.claude/settings.json` › `~/.claude/settings.json` for settings; any `disabledMcpjsonServers` wins), **Check** (the MCP handshake with a time limit: reachable, how many tools, or why not; a server Claude Code would not start or reach itself, and the first check of one a project's `.mcp.json` defines, shows exactly what runs, the command line or URL as written and the variables it fills from your login shell, and runs only on your yes; in a folder Claude Code does not trust yet, a project's servers show as **Folder not trusted** and are never checked), and a one-line description, its own when it has one, yours to change. A switch writes one key: a `.mcp.json` server or a plugin in the settings file of the scope picked (**Local** unless you pick **Project (shared)** or **User**), a user, local or plugin server in `~/.claude.json` for that project only, as `/mcp` does; a copy of the file goes to the data folder first (`claude-code-backups/`, the newest 20 per file), the rest of the file is left byte for byte, a change another file would undo is refused with where that file is, and a file that is not valid JSON is named and never written. It takes effect when Claude Code restarts (or `/mcp` in a running session). claude.ai connectors belong to your account: the page says where to manage them. Env and header values are never shown, only their names |
+| **Sessions** / **Activity** | Each connection (idle after 30 minutes with no call, ended after 8 hours), named by what it worked on (its tasks and topic, else its project or client, numbered only when several share a name) with its project and client beside it, the task it is on (picked up, or last started or handed off; opens it in Tasks), how long it was at work (to its last call), and every call and prompt it made, opening to what it sent and got back (masked as it saw it); a connection that made no call is left out (shown with **Every session**) and not kept once it ends; filter by working now; end a session, export it as Markdown (local times, each call with how it went and what came back), delete it (the confirmation says how many calls go and what it asked that still waits) or one call. Activity filters by session, tool, agent, topic and outcome |
+| **Connect** | The setup for Claude Code, Codex, Cursor, Claude Desktop (through `npx mcp-remote`, the token in its env) or any MCP client; who is connected now; **Test the connection** |
 
 **Start here** has the same steps: connect (**Add to Claude Code**), open a new session, start with
 `/mcp__conduit__start` (the briefing), end with `/mcp__conduit__wrap-up` (tasks, the summary, a
@@ -651,10 +783,11 @@ Releases ship it on the [Releases page](https://github.com/JieWei-114/Conduit/re
 
 1. Download the `.dmg` from the [latest release](https://github.com/JieWei-114/Conduit/releases/latest),
    open it and drag `conduit` to Applications.
-2. The app is not signed with an Apple Developer ID, so macOS stops the first launch ("cannot
-   verify the developer"). Open **System Settings → Privacy & Security**, scroll to the message
-   about conduit and choose **Open Anyway** (right-click → Open no longer does this since
-   macOS 15). Or, in a terminal: `xattr -dr com.apple.quarantine /Applications/conduit.app`.
+2. The app is signed ad hoc, not with an Apple Developer ID, so macOS stops the first launch
+   ("cannot verify the developer"). Open **System Settings → Privacy & Security**, scroll to the
+   message about conduit and choose **Open Anyway** (right-click → Open no longer does this since
+   macOS 15). If macOS instead says the app "is damaged and can't be opened", or offers no
+   **Open Anyway**, run in a terminal: `xattr -dr com.apple.quarantine /Applications/conduit.app`.
 3. The first time Conduit keeps a secret, macOS asks whether it may use its Keychain item: enter
    your password and choose **Always Allow** (asked again after each new version, see above).
 
@@ -691,11 +824,13 @@ src-tauri/src/
     notify.rs             /api/notify, /api/open  macOS notifications; pages opened in the browser
     settings.rs           /api/settings       ports and the data folder (conduit-settings.json)
     store.rs              /api/store          file-backed settings store (conduit-data.json)
-    stream_ticket.rs      tickets for the streams a panel opens with EventSource
+    stream_ticket.rs      tickets for a stream's settings, so its address names only the ticket
+    streams.rs            /api/streams        one WebSocket carrying every stream the window keeps open
     static_files.rs       the embedded UI
     protocols/
       http.rs             /api/http/*         server-side reqwest proxy (no CORS)
-      grpc/mod.rs         /api/grpc/*         pure-Rust proto encode/decode; gateway (gRPC-Web) or direct (tonic)
+      encoding.rs         undoing a Content-Encoding (gzip, deflate, br, zstd), capped, for HTTP and the webhook
+      grpc/mod.rs         /api/grpc/*         pure-Rust proto encode/decode; gateway (gRPC-Web) or direct (tonic); a server stream as NDJSON lines with `stream`
       grpc/reflect.rs     /api/grpc/reflect*  server reflection → prost-reflect dynamic encode/decode
       grpc/status.rs      google.rpc.Status error details
       ws.rs               /api/ws/proxy       WebSocket proxy (header/subprotocol passthrough)
@@ -720,7 +855,7 @@ src-tauri/src/
       commands.rs         /api/commands/*     registered commands: run once, or stream their lines
       recipes/            /api/ops/*          the recipe engine (Utils recipes, request variables)
     ai/
-      assistant.rs        /api/ai/*           what the assistant prepares, its results and activity; what it may read
+      assistant.rs        /api/ai/*           what the assistant prepares and its results; what it may read
       mask.rs             what the assistant sees with secrets masked
       panel/              /api/ai-panel/*     the AI panel's store (SQLite): tasks, inbox, notes, rules, sessions, agents, overview; live SSE
       mcp/                /mcp, /api/mcp/*    the MCP server: its token, instructions, prompts and tools (tools/, one file per area)
@@ -735,7 +870,23 @@ src/
   components/             shared UI (ui.tsx, AttemptLog, AuthBox, SaveAs, SavedSources, LineChart…)
   hooks/                  shared React hooks
   lib/                    pure helpers and shared types (json, url, share, vars, recipes, types…)
+  lib/streams.ts          StreamSource (an EventSource) and streamFetch over the one /api/streams socket
 ```
+
+Every stream the window keeps open (a Kafka or Pulsar consumer, Redis Pub/Sub, a followed log,
+a rollout watch, the webhook feed, a command's output, an SSE tab, the assistant's events) rides
+one WebSocket, `/api/streams`, as a channel of its own. A browser keeps at most six HTTP/1.1
+connections to one host and a stream held one for as long as it was open, so a few open streams
+left a DB query, a save or an "AI can read" box waiting behind them; WebSockets are outside that
+pool. A channel is an ordinary API request run through the same router (session key, cross-site
+and locked-secret checks included), its response sent back as it is produced; closing the channel
+ends the stream on the server, as a closed connection would. Channels do not hold each other up:
+each body is sent at most 1 MB ahead of what the window has read (a reader that stops pauses only
+its own stream), from a queue of its own, and a request the socket cannot carry fails on its own
+channel. If Conduit refuses the socket itself (an expired session key), every `StreamSource` ends
+for good as an `EventSource` would, rather than retrying. A panel opens one with
+`new StreamSource(url)` (it behaves as `EventSource`) or `streamFetch(path, init)` (a `fetch`
+whose body is read as it arrives), never with `EventSource` or a streamed `fetch` directly.
 
 Adding a protocol = one route module under `src-tauri/src/server/` + one
 `src/panels/<x>/<X>Panel.tsx`, mounted in `server/mod.rs` and `App.tsx`.

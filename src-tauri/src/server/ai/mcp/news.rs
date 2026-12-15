@@ -30,16 +30,12 @@ pub(super) fn inbox_news(session: &str, tool: &str) -> Option<String> {
     ))
 }
 
-/// The tasks each session was told need a look: each is told once a session (not with every
-/// call), so the assistant asks the user about it once and goes on.
-static ATTENTION_TOLD: Lazy<
-    std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
-> = Lazy::new(Default::default);
-
-/// The tasks that need a look, as the assistant is told them: every call asks, so it is worked
-/// out again only when a task changed or a minute passed (a due date passes with time).
-fn needs_a_look() -> Vec<(String, String, String)> {
-    type Kept = (u64, std::time::Instant, Vec<(String, String, String)>);
+/// The tasks that need a look, as the assistant is told them: (T12, title, why, topic). Every
+/// call may ask, so it is worked out again only when a task changed or a minute passed (a due
+/// date passes with time).
+fn needs_a_look() -> Vec<(String, String, String, Option<String>)> {
+    type Look = (String, String, String, Option<String>);
+    type Kept = (u64, std::time::Instant, Vec<Look>);
     static AT: Lazy<std::sync::Mutex<Option<Kept>>> = Lazy::new(Default::default);
     let gen = panel::TASKS_CHANGED.load(std::sync::atomic::Ordering::Relaxed);
     let mut at = AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -49,38 +45,43 @@ fn needs_a_look() -> Vec<(String, String, String)> {
     {
         return v.clone();
     }
-    let v: Vec<(String, String, String)> = tasks::attention(20)
+    let v: Vec<Look> = tasks::attention(20)
         .unwrap_or_default()
         .into_iter()
-        .map(|(t, why)| (t.short, t.title, why))
+        .map(|(t, why)| (t.short, t.title, why, t.topic))
         .collect();
     *at = Some((gen, std::time::Instant::now(), v.clone()));
     v
 }
 
-/// What `session` has not yet been told needs a look (at most `n`), now told.
-pub(super) fn untold_attention(session: &str, n: usize) -> Vec<(String, String, String)> {
-    let all = needs_a_look();
-    let mut told = ATTENTION_TOLD.lock().unwrap_or_else(|e| e.into_inner());
-    let mine = told.entry(session.to_string()).or_default();
-    let fresh: Vec<_> = all
+/// What needs a look (at most `n`; of the session's topic when it is on one), told once a
+/// session: the first time there is any, and never again in that session (it asks the user once
+/// and goes on). Empty when it was told already or nothing needs a look.
+pub(super) fn needs_look_once(session: &str, n: usize) -> Vec<(String, String, String)> {
+    let topic = panel::sessions::picked(session).1;
+    let mine: Vec<(String, String, String)> = needs_a_look()
         .into_iter()
-        .filter(|(r, _, _)| !mine.contains(r))
+        .filter(|(_, _, _, t)| match (&topic, t) {
+            (Some(want), Some(t)) => want.eq_ignore_ascii_case(t),
+            (Some(_), None) => false,
+            (None, _) => true,
+        })
+        .map(|(r, t, w, _)| (r, t, w))
         .take(n)
         .collect();
-    for (r, _, _) in &fresh {
-        mine.insert(r.clone());
+    if mine.is_empty() || !panel::sessions::take_look(session) {
+        return vec![];
     }
-    fresh
+    mine
 }
 
-/// A line for the next answer when tasks need a look that this session was not told of yet:
-/// the assistant asks the user about them once, briefly, and goes on.
+/// A line for the next answer when tasks need a look and this session was not told yet: the
+/// assistant asks the user about them once, briefly, and goes on.
 pub(super) fn attention_news(session: &str, tool: &str) -> Option<String> {
     if tool == "briefing" {
         return None;
     }
-    let fresh = untold_attention(session, 3);
+    let fresh = needs_look_once(session, 3);
     if fresh.is_empty() {
         return None;
     }
@@ -89,7 +90,7 @@ pub(super) fn attention_news(session: &str, tool: &str) -> Option<String> {
         .map(|(r, t, w)| format!("- {r} \"{t}\": {w}"))
         .collect();
     Some(format!(
-        "Tasks that need a look (ask the user once, in a line, when it suits: still on it (task_update snoozeUntil a few days on), close it with how it went, or wont_do with why):\n{}",
+        "Tasks that need a look (told once this session; ask the user once, in a line, when it suits: still on it (task_update snoozeUntil a few days on), close it with how it went, or wont_do with why):\n{}",
         lines.join("\n")
     ))
 }
@@ -103,6 +104,8 @@ pub(super) fn answers_notes(tool: &str) -> bool {
     ]
     .iter()
     .any(|p| tool.starts_with(p))
-        // the guide is Conduit's own words ("session_review: ..."), never the user's data
-        || ["briefing", "status", "conduit_guide"].contains(&tool)
+        // the guide is Conduit's own words ("session_review: ..."), never the user's data; what
+        // flag_fields answers is the window's labels and placeholders (`eyJhbGciOi…` for a token
+        // field), which masked as data would read as secrets
+        || ["briefing", "status", "conduit_guide", "flag_fields"].contains(&tool)
 }

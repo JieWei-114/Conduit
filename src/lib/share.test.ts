@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import {
   fmtBytes,
+  storedBytes,
   isSensitiveHeader,
   MASK,
   maskDeep,
@@ -52,6 +53,14 @@ describe('isSensitiveHeader', () => {
   it('leaves ordinary names alone', () => {
     for (const n of ['content-type', 'accept', 'user-agent', 'x-request-id', 'signal', 'design'])
       expect(isSensitiveHeader(n), n).toBe(false);
+  });
+
+  it('judges whole words, as the store does: ordinary data names hold no credential', () => {
+    // a word inside another word is not that word; a setting about a credential is not one
+    for (const n of ['author', 'authorId', 'keyword', 'monkey', 'monkey-1', 'keys', 'sessionCount', 'token_count', 'auth_type', 'passport', 'password_policy'])
+      expect(isSensitiveHeader(n), n).toBe(false);
+    for (const n of ['key', 'X-Webhook-Key', 'apikey', 'accessToken', 'Session-Id', 'JSESSIONID', 'PHPSESSID', 'my_passwd', 'X-Hub-Signature-256', 'pass'])
+      expect(isSensitiveHeader(n), n).toBe(true);
   });
 });
 
@@ -123,6 +132,15 @@ describe('maskDeep', () => {
   it('blanks credential-named string fields only when asked', () => {
     expect(maskDeep({ token: 'abc', count: 3 }, [], true)).toEqual({ token: MASK, count: 3 });
     expect(maskDeep({ token: 'abc' }, [])).toEqual({ token: 'abc' });
+  });
+});
+
+describe('storedBytes', () => {
+  it('counts what a string takes in the data file, escaped twice, as the store writes it', () => {
+    // the data file holds JSON.stringify of each panel's JSON.stringify'd value
+    const onDisk = (s: string) => new TextEncoder().encode(JSON.stringify(JSON.stringify(s))).length - 2 - 4;
+    for (const s of ['plain', 'a "quoted" \\ path', '订单 ü 😀', 'line\nbreak\ttab\u0001', ''])
+      expect(storedBytes(s), JSON.stringify(s)).toBe(onDisk(s));
   });
 });
 

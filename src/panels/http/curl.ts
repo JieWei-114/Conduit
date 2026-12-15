@@ -161,7 +161,9 @@ export function parseCurl(text: string): CurlRequest | { error: string } | null 
   const files: { field: string; name: string }[] = [];
   let method = '';
   let url = '';
-  let auth: CurlRequest['auth'];
+  // an Authorization header wins over -u and --oauth2-bearer, whatever the order, as in curl
+  let headerAuth: CurlRequest['auth'];
+  let optionAuth: { auth: NonNullable<CurlRequest['auth']>; flag: string } | undefined;
   let getMode = false;
   let json = false;
   const out: CurlRequest = { method: 'GET', url: '', query: [], headers: [], notes };
@@ -177,7 +179,7 @@ export function parseCurl(text: string): CurlRequest | { error: string } | null 
         const v = i > 0 ? value.slice(i + 1).trim() : '';
         if (key.toLowerCase() === 'authorization') {
           const bearer = v.match(/^Bearer\s+(.+)$/i);
-          auth = bearer ? { type: 'bearer', bearer: bearer[1] } : { type: 'raw', raw: v };
+          headerAuth = bearer ? { type: 'bearer', bearer: bearer[1] } : { type: 'raw', raw: v };
         } else if (key) headers.push(`${key}: ${v}`);
         break;
       }
@@ -212,11 +214,11 @@ export function parseCurl(text: string): CurlRequest | { error: string } | null 
       }
       case 'user': {
         const [u, ...p] = value.split(':');
-        auth = { type: 'basic', user: u, pass: p.join(':') };
+        optionAuth = { auth: { type: 'basic', user: u, pass: p.join(':') }, flag: '-u' };
         break;
       }
       case 'oauth2-bearer':
-        auth = { type: 'bearer', bearer: value };
+        optionAuth = { auth: { type: 'bearer', bearer: value }, flag: '--oauth2-bearer' };
         break;
       case 'cookie':
         if (value.includes('=')) headers.push(`Cookie: ${value}`);
@@ -335,10 +337,15 @@ export function parseCurl(text: string): CurlRequest | { error: string } | null 
       } else {
         out.bodyKind = 'raw';
         out.body = body;
+        // curl's -d says application/x-www-form-urlencoded when nothing names a type: kept, so the
+        // request sends what curl did rather than the panel's text/plain
+        if (!ct && !json) headers.push('Content-Type: application/x-www-form-urlencoded');
       }
     }
   }
   out.headers = headers;
+  if (headerAuth && optionAuth) notes.push(`${optionAuth.flag} is not used: the Authorization header wins, as in curl`);
+  const auth = headerAuth ?? optionAuth?.auth;
   if (auth) out.auth = auth;
   return out;
 }

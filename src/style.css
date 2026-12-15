@@ -164,6 +164,9 @@ code { font-size: .95em; color: var(--text); }
 /* where a group of panels starts: a short line, not a label, so the row stays as narrow */
 .toptab-sep { flex: 0 0 1px; align-self: center; height: 18px; margin: 0 var(--s-1); background: var(--border-soft); }
 .top-actions { margin-left: auto; display: flex; align-items: center; gap: var(--s-2); flex: 0 0 auto; }
+/* a `.seg` pins itself to the start of its line (so a column never stretches it); in this row that
+   is the top, so it is put back on the buttons' centre line */
+.top-actions > .seg { align-self: center; }
 /* how many things the assistant prepared wait in a panel */
 .toptab-count { margin-left: 6px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--accent-fill); color: var(--on-accent); font: 700 var(--fs-xs)/16px var(--sans); text-align: center; }
 /* the panels as one menu: a phone only */
@@ -301,8 +304,8 @@ button {
   background: transparent; color: var(--text);
   cursor: pointer; transition: background-color .12s, border-color .12s, color .12s;
 }
-button:not(:where(.chip, .crumb, .tab, .toptab, .req-tab, .pin, .chip-x, .open-mini, .del-x, .navitem, .keyrow, .jcopy, .badge, .welcome-card, .vars-summary, .disclosure, .eye, .task-row-main, .pod-toggle, .job-head)):hover:not(:disabled) { background: var(--bg-elev); border-color: var(--text-faint); }
-button:not(:where(.chip, .crumb, .tab, .toptab, .req-tab, .pin, .chip-x, .open-mini, .del-x, .navitem, .keyrow, .jcopy, .badge, .welcome-card, .vars-summary, .disclosure, .eye, .task-row-main, .pod-toggle, .job-head)):active:not(:disabled) { background: var(--bg-hover); }
+button:not(:where(.chip, .crumb, .tab, .toptab, .req-tab, .req-tab-main, .pin, .chip-x, .open-mini, .del-x, .navitem, .keyrow, .jcopy, .badge, .welcome-card, .vars-summary, .disclosure, .eye, .task-row-main, .pod-toggle, .job-head)):hover:not(:disabled) { background: var(--bg-elev); border-color: var(--text-faint); }
+button:not(:where(.chip, .crumb, .tab, .toptab, .req-tab, .req-tab-main, .pin, .chip-x, .open-mini, .del-x, .navitem, .keyrow, .jcopy, .badge, .welcome-card, .vars-summary, .disclosure, .eye, .task-row-main, .pod-toggle, .job-head)):active:not(:disabled) { background: var(--bg-hover); }
 button:disabled { opacity: .45; cursor: not-allowed; }
 button.btn-primary {
   background: var(--accent-fill); color: var(--on-accent); border-color: transparent; padding: 0 var(--s-4);
@@ -327,7 +330,7 @@ button.btn-link {
   font-weight: 600; font-size: inherit;
 }
 button.btn-link:hover:not(:disabled) { background: none; text-decoration: underline; }
-button:where(.chip, .crumb, .tab, .toptab, .req-tab, .pin, .chip-x, .open-mini, .del-x, .navitem, .keyrow, .jcopy, .badge, .welcome-card, .vars-summary, .disclosure, .eye, .task-row-main, .pod-toggle, .job-head) {
+button:where(.chip, .crumb, .tab, .toptab, .req-tab, .req-tab-main, .pin, .chip-x, .open-mini, .del-x, .navitem, .keyrow, .jcopy, .badge, .welcome-card, .vars-summary, .disclosure, .eye, .task-row-main, .pod-toggle, .job-head) {
   height: auto; margin: 0; padding: 0; border: 0; border-radius: 0; background: none;
   color: inherit; font: inherit; text-align: inherit; justify-content: flex-start;
   white-space: normal; -webkit-appearance: none; appearance: none;
@@ -374,6 +377,8 @@ kbd {
 .row > .grow.min-field { min-width: min(220px, 100%); }
 .conn-row { display: flex; flex-wrap: wrap; gap: var(--s-2); align-items: flex-end; margin-top: var(--s-4); }
 .conn-row > .grow { flex: 1 1 0; min-width: 0; }
+/* on a phone a row of several fields wraps rather than squeezing each to a sliver */
+@media (max-width: 680px) { .conn-row > .grow { flex-basis: 9rem; } }
 .conn-row label { margin-top: 0; }
 .conn-sm { flex: 0 0 auto; width: var(--w-xs); }
 .conn-row > button, .conn-row > label.check { flex: 0 0 auto; }
@@ -428,6 +433,13 @@ button.chip { border-radius: var(--r-sm); padding: 0 var(--s-2); height: var(--h
 .chip-warn:hover { color: var(--warn); }
 .chip-x { font-style: normal; opacity: .55; margin-left: var(--s-1); padding: 0 2px; border-radius: var(--r-xs); }
 .chip-x:hover { color: var(--bad); opacity: 1; }
+/* a tab's close asking for a second click (its changes were not sent or saved) */
+.chip-x.chip-x-armed { color: var(--bad); opacity: 1; font: 600 var(--fs-xs) var(--sans); white-space: nowrap; }
+/* a label that changes wording ("Copy" → "Copied") in one cell sized to its longest, so the
+   button keeps its width */
+.swap-label { display: inline-grid; }
+.swap-label > * { grid-area: 1 / 1; text-align: center; }
+.swap-label > .swap-off { visibility: hidden; }
 .chip-mono { font-family: var(--mono); }
 
 /* segmented control */
@@ -625,12 +637,24 @@ pre {
   max-width: 240px;
 }
 .req-tab .req-tab-label { overflow: hidden; text-overflow: ellipsis; }
+/* the tab itself and its close button are siblings: a button inside a tab is not reachable as one */
+.req-tab-main { display: inline-flex; align-items: center; gap: 6px; min-width: 0; height: 100%; cursor: pointer; }
+.req-tab-main:focus-visible, .req-tab .chip-x:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.req-tab .chip-x { margin-left: 0; }
 .req-tab:hover { color: var(--text); background: var(--bg-elev); }
 .req-tab.active {
   color: var(--text); background: var(--bg); border-color: var(--border-soft);
   position: relative; top: 1px; box-shadow: inset 0 2px 0 var(--accent);
 }
 .req-tab-add { font: 400 var(--fs-lg) var(--sans); padding: 0 var(--s-3); }
+/* + stays in reach at the right edge however many tabs scroll under it, and a tab scrolled into
+   view stops short of it; a long label is cut inside its own tab, never drawn over the next */
+.req-tabs > .req-tab-add { position: sticky; right: 0; background: var(--panel); flex: 0 0 auto; }
+.req-tabs { scroll-padding-inline-end: 48px; }
+.req-tab { flex: 0 0 auto; }
+.req-tab-main { flex: 0 1 auto; overflow: hidden; }
+.req-tab .chip-x { flex: 0 0 auto; }
+@media (max-width: 600px) { .req-tab { max-width: 140px; } }
 
 /* history */
 .history { display: flex; flex-direction: column; gap: var(--s-2); align-items: stretch; }
@@ -657,6 +681,9 @@ pre {
   margin-top: var(--s-2); font: 600 var(--fs-sm) var(--sans); color: var(--ok);
   animation: toast-in .16s var(--ease);
 }
+.toast.toast-bad { color: var(--bad); }
+/* a server stream's messages as they arrive, before the call ends */
+.live-msgs pre { margin: 0 0 var(--s-2); }
 @keyframes toast-in { from { opacity: 0; transform: translateY(-2px); } }
 
 /* lists of rows */
@@ -695,13 +722,20 @@ pre {
   position: sticky; top: 0; background: var(--bg); z-index: 1; white-space: nowrap;
 }
 .rtable.data-table th { text-transform: none; letter-spacing: 0; font: 600 var(--fs-xs) var(--mono); }
+/* a result keeps each value on one line and scrolls sideways: squeezed into the pane, a wide
+   table broke every value per character (long ones are cut at 80 and open in full on a click) */
+.rtable.data-table td { white-space: nowrap; overflow-wrap: normal; min-width: 6ch; }
 .rtable td { padding: 6px var(--s-2); border-top: 1px solid var(--border-soft); word-break: normal; overflow-wrap: anywhere; vertical-align: top; }
 .rtable tbody tr:first-child td { border-top: 0; }
 .rtable tr:hover td { background: var(--bg-inset); }
 .rtable.kv-table td:first-child { color: var(--text-faint); width: 1%; white-space: nowrap; }
+/* a header sent more than once whose values cannot share a line (Set-Cookie): one per line */
+.rtable.kv-table td:last-child { white-space: pre-line; }
 .table-scroll { overflow: auto; max-width: 100%; border: 1px solid var(--border-soft); border-radius: var(--r-sm); }
 /* a list that can run long (consumer groups, their partitions): scrolls inside, under its sticky head */
 .table-scroll.capped { max-height: 360px; }
+/* how a query ran (a script's last result, the database used): apart from the result bar under it */
+.result-note { margin-bottom: var(--s-2); }
 .cell-click { cursor: pointer; }
 .cell-click:hover { color: var(--accent); }
 .cell-click:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -711,7 +745,7 @@ pre {
 .table-row { display: flex; align-items: center; gap: var(--s-1); min-width: 0; }
 .table-row > .keyrow { flex: 1 1 auto; min-width: 0; }
 .table-row > .open-mini { margin-right: var(--s-1); }
-input[aria-invalid='true'] { border-color: var(--bad); }
+input[aria-invalid='true'], textarea[aria-invalid='true'] { border-color: var(--bad); }
 .open-mini.btn-on { color: var(--text); border-color: var(--accent); background: var(--accent-dim); }
 .col-list { margin: 2px 0 var(--s-2) var(--s-3); width: calc(100% - var(--s-3)); font-size: var(--fs-xs); }
 .col-list td { padding: 3px var(--s-2); }
@@ -734,6 +768,11 @@ td > .del-x { display: inline-block; min-width: 5.5em; text-align: right; }
 .feed-time { margin-left: auto; font: var(--fs-xs) var(--mono); color: var(--text-faint); flex: 0 0 auto; }
 .feed-props { font: var(--fs-xs) var(--mono); color: var(--text-faint); margin-top: 2px; word-break: normal; overflow-wrap: anywhere; }
 .feed-msg { font: var(--fs-xs)/1.55 var(--mono); margin-top: var(--s-1); white-space: pre-wrap; word-break: normal; overflow-wrap: anywhere; max-height: 360px; overflow: auto; }
+/* a long value's start (LongValue): no box of its own inside a feed row, and its Show all under it */
+pre.feed-msg { background: none; border: 0; padding: 0; color: inherit; }
+.long-more { margin-top: var(--s-1); }
+.modal-box .cell-json { max-height: 70vh; }
+.modal-head .out-title, .modal-head > .count { white-space: nowrap; }
 .feed-actions { display: flex; flex-wrap: wrap; gap: var(--s-1); margin-top: var(--s-2); }
 .feed-actions > button.btn-ghost:first-child { margin-left: -9px; }
 /* a small menu under its button: the copies a captured call offers */
@@ -1159,6 +1198,8 @@ a.run-link:hover { text-decoration: underline; }
 .log-lv-warn { color: var(--warn); }
 .log-lv-info { color: var(--cyan); }
 .log-lv-debug, .log-lv-trace, .log-lv-none { color: var(--text-faint); }
+/* the pod a Deployment's line came from, kept apart from the line itself */
+.log-pod { flex: 0 1 auto; max-width: 22ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); font-size: var(--fs-xs); }
 .log-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
 .log-c0 { color: var(--accent); } .log-c1 { color: var(--cyan); } .log-c2 { color: var(--purple); }
 .log-c3 { color: var(--orange); } .log-c4 { color: var(--pink); } .log-c5 { color: var(--ok); }
@@ -1168,7 +1209,8 @@ a.run-link:hover { text-decoration: underline; }
 /* config: keys compared across sources, and two sources line by line */
 .cfg-src { padding: var(--s-1) 0; border-bottom: 1px solid var(--border-soft); }
 .cfg-table-wrap { overflow: auto; max-height: calc(100vh - 260px); border: 1px solid var(--border-soft); border-radius: var(--r-sm); }
-.cfg-table { border-collapse: collapse; width: 100%; font-size: var(--fs-sm); }
+.cfg-table { border-collapse: collapse; width: 100%; font-size: var(--fs-sm); table-layout: fixed; }
+.cfg-key-col { width: 20ch; }
 .cfg-table th, .cfg-table td { text-align: left; vertical-align: top; padding: 4px var(--s-2); border-bottom: 1px solid var(--border-soft); overflow-wrap: anywhere; }
 .cfg-table thead th { position: sticky; top: 0; background: var(--panel); font-weight: 600; z-index: 1; }
 .cfg-table tbody th { font-weight: 500; color: var(--text-dim); min-width: 14ch; }
@@ -1179,11 +1221,14 @@ a.run-link:hover { text-decoration: underline; }
 .cfg-reveal { all: unset; cursor: pointer; border-bottom: 1px dashed var(--text-faint); }
 .cfg-reveal:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .cfg-diff { max-height: calc(100vh - 260px); }
-.cfg-diff > div { white-space: pre-wrap; }
+/* the line numbers and the sign in columns of their own, so a long line wraps under its text */
+.cfg-diff > div { display: grid; grid-template-columns: auto auto auto minmax(0, 1fr); white-space: pre-wrap; }
+.cfg-text { overflow-wrap: anywhere; }
 .cfg-add { background: var(--ok-bg); }
 .cfg-del { background: var(--bad-bg); }
 .cfg-ln { display: inline-block; width: 5ch; text-align: right; color: var(--text-faint); margin-right: var(--s-1); user-select: none; }
 .cfg-op { display: inline-block; width: 2ch; color: var(--text-faint); user-select: none; }
+.cfg-hidden-change { margin-left: var(--s-2); padding: 0 var(--s-1); border-radius: var(--r-sm); font-size: var(--fs-xs); color: var(--warn); border: 1px solid currentColor; user-select: none; }
 
 /* metrics: a chart per series picked, and the metrics a scrape found */
 .chart-card { border: 1px solid var(--border-soft); border-radius: var(--r-sm); padding: var(--s-2) var(--s-3); background: var(--panel); }
@@ -1377,6 +1422,12 @@ button.btn-primary.btn-danger-solid:hover:not(:disabled) { background: var(--bad
 .navcontent.navcontent-wide { padding: 0; overflow: hidden; }
 .navcontent.navcontent-wide > .navcontent-inner { max-width: none; height: 100%; }
 .nav-count { margin-left: var(--s-2); min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--accent-fill); color: var(--on-accent); font: 700 var(--fs-xs) var(--sans); display: inline-grid; place-items: center; height: 18px; }
+/* the AI pages as one menu: a phone only, as the panels above */
+.ai-nav-select { display: none; }
+@media (max-width: 680px) {
+  .ai-panel > .navlist { display: none; }
+  .ai-nav-select { display: block; margin: var(--s-3) var(--s-4) 0; width: auto; min-width: 0; }
+}
 
 /* tasks: the list beside the task open, each scrolling on its own */
 .tasks, .split { display: grid; grid-template-columns: minmax(300px, 420px) minmax(0, 1fr); height: 100%; }
@@ -1385,6 +1436,8 @@ button.btn-primary.btn-danger-solid:hover:not(:disabled) { background: var(--bad
 /* the list's filters: what to find, then two choices side by side, as wide as each other */
 .tasks-bar { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s-2); }
 .tasks-bar select { min-width: 0; }
+/* a bar with one choice (Sessions): it takes the whole width, not half */
+.tasks-bar > :only-child { grid-column: 1 / -1; }
 .tasks-new { display: flex; gap: var(--s-2); }
 .tasks-new input { flex: 1 1 auto; min-width: 0; }
 .tasks-empty { padding: var(--s-6) var(--s-3); text-align: center; }
@@ -1396,7 +1449,9 @@ button.btn-primary.btn-danger-solid:hover:not(:disabled) { background: var(--bad
 .task-row:hover { background: var(--bg-elev); }
 .task-row.active { background: var(--accent-dim); border-color: var(--accent); }
 .task-row > input[type='checkbox'] { margin-top: 3px; flex: 0 0 auto; }
-.task-row-main { all: unset; cursor: pointer; flex: 1 1 auto; min-width: 0; display: grid; gap: 3px; }
+/* one column no wider than the row: a one-line part (the next step) ends in an ellipsis rather
+   than widen the column to its whole text, which made the list scroll sideways */
+.task-row-main { all: unset; cursor: pointer; flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; }
 .task-row-main:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--r-xs); }
 .task-row-title { font: 500 var(--fs-md) var(--sans); color: var(--text); overflow-wrap: anywhere; display: flex; align-items: baseline; gap: var(--s-2); }
 .task-closed .task-row-title { color: var(--text-faint); text-decoration: line-through; text-decoration-color: var(--border); }
@@ -1415,8 +1470,14 @@ button.btn-primary.btn-danger-solid:hover:not(:disabled) { background: var(--bad
 .task-due.due-over { color: var(--bad); font-weight: 600; }
 .task-due.due-soon { color: var(--warn); font-weight: 600; }
 .task-due.due-later { color: var(--text-dim); }
-.task-tag { color: var(--text-dim); display: inline-flex; align-items: center; gap: 2px; }
+.task-tag { color: var(--text-dim); display: inline-flex; align-items: center; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
 .task-ai { font: 700 10px var(--sans); color: var(--accent); border: 1px solid var(--accent); border-radius: var(--r-xs); padding: 0 3px; line-height: 14px; }
+/* a task's row: the numbers in one column, the AI mark at the end of the title's line */
+.task-row-title .ref-no { min-width: 5ch; margin-right: 0; }
+.task-row-title .task-row-text { flex: 1 1 auto; min-width: 0; }
+/* a long task title: two lines in the list, the whole of it when the task is open */
+.tasks .task-row-title .task-row-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+.task-row-title .task-ai { flex: none; align-self: center; }
 
 /* the task open */
 .task-detail { display: grid; gap: var(--s-1); max-width: 860px; margin-inline: auto; }
@@ -1469,13 +1530,17 @@ button.btn-primary.btn-danger-solid:hover:not(:disabled) { background: var(--bad
 }
 
 /* AI panel pages */
-.ai-page { padding: var(--s-5) var(--s-6) var(--s-6); max-width: 960px; display: grid; gap: var(--s-3); align-content: start; }
+/* one column as wide as the page, never as wide as a row of choices that would rather sit on one
+   line (a `.seg` is as wide as its choices up to 100%, which a column sized by its content never
+   caps): the page does not scroll sideways on a phone */
+.ai-page { padding: var(--s-5) var(--s-6) var(--s-6); max-width: 960px; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-3); align-content: start; }
 .navcontent:not(.navcontent-wide) > .navcontent-inner > .ai-page { padding: 0; }
 .ai-page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s-3); flex-wrap: wrap; }
 .ai-page-head h2 { margin: 0 0 var(--s-1); font-size: var(--fs-lg); }
 .ai-page-head h3, .rules-section h3 { margin: 0; font-size: var(--fs-md); }
 .clip-2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.nav-count.nav-count-bad { background: var(--bad); color: #fff; }
+/* the solid red: white on the dark theme’s lighter --bad reads at under 3:1 */
+.nav-count.nav-count-bad { background: var(--bad-solid); color: #fff; }
 .live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); flex: 0 0 auto; }
 .live-dot.idle { background: var(--text-faint); box-shadow: 0 0 0 3px var(--bg-inset); }
 
@@ -1544,9 +1609,10 @@ button.btn-primary.btn-danger-solid:hover:not(:disabled) { background: var(--bad
 /* rules */
 .pause-card { display: flex; align-items: center; gap: var(--s-3); padding: var(--s-3); border: 1px solid var(--border-soft); border-radius: var(--r-sm); background: var(--panel); flex-wrap: wrap; }
 .pause-card.pause-on { border-color: var(--bad); box-shadow: inset 3px 0 0 var(--bad); }
-.rules-section { display: grid; gap: var(--s-2); padding-top: var(--s-3); border-top: 1px solid var(--border-soft); }
+.rules-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-2); padding-top: var(--s-3); border-top: 1px solid var(--border-soft); }
 .rules-section > .check { margin: 0; }
-.rules-grid { display: grid; grid-template-columns: max-content auto; gap: var(--s-2) var(--s-3); align-items: center; justify-content: start; }
+/* a label on one line where it fits; on a narrow screen it wraps rather than push its box off */
+.rules-grid { display: grid; grid-template-columns: minmax(0, max-content) auto; gap: var(--s-2) var(--s-3); align-items: center; justify-content: start; }
 .rules-grid label { margin: 0; }
 .tool-group { display: grid; gap: var(--s-1); }
 .tool-group-head { margin: var(--s-2) 0 0; }
@@ -1568,7 +1634,9 @@ button.btn-primary.btn-danger-solid:hover:not(:disabled) { background: var(--bad
 .session-state { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-xs); font-weight: 500; flex: 0 0 auto; }
 .session-made { color: var(--text-faint); }
 .session-meta { gap: 2px 0; }
-.session-meta > span + span::before { content: '·'; margin: 0 6px; color: var(--text-faint); }
+.session-on { display: block; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* the dot ends the item before it, so a row that wraps never starts its next line with one */
+.session-meta > span:not(:last-child)::after { content: '·'; margin: 0 6px; color: var(--text-faint); }
 .session-facts { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: var(--s-1) var(--s-3); margin: 0 0 var(--s-3); font-size: var(--fs-sm); }
 .session-facts dt { color: var(--text-dim); }
 .session-facts dd { margin: 0; overflow-wrap: anywhere; }
@@ -1643,7 +1711,7 @@ button.btn-primary.btn-danger-solid:hover:not(:disabled) { background: var(--bad
 .inbox-batch-why { flex: 1 1 200px; min-width: 0; font-family: var(--sans); }
 .inbox-batch-done { margin: 0 0 var(--s-3); }
 
-/* a task's or a memory's short number: faint in a list, a chip to copy on its page */
+/* a task's or a note's short number: faint in a list, a chip to copy on its page */
 .ref-no { flex: none; white-space: nowrap; margin-right: 6px; font: 600 var(--fs-xs) var(--mono); color: var(--text-faint); }
 button.ref-chip { height: 22px; min-height: 0; min-width: 0; padding: 0 9px; border: 1px solid var(--border-soft); border-radius: 10px; background: var(--bg-elev); color: var(--text-dim); font: 600 var(--fs-xs)/18px var(--mono); cursor: pointer; }
 button.ref-chip:hover { color: var(--text); border-color: var(--text-faint); }
@@ -1659,7 +1727,7 @@ button.ref-chip:hover { color: var(--text); border-color: var(--text-faint); }
 .inbox-from { display: flex; gap: var(--s-1); flex-wrap: wrap; margin: 2px 0 var(--s-1); }
 .chip-faint { color: var(--text-faint); }
 @media (max-width: 560px) { .inbox-filters { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .inbox-filters input { grid-column: 1 / -1; } .inbox-keys { display: none; } }
-.toptab-count-bad { background: var(--bad); color: #fff; }
+.toptab-count-bad { background: var(--bad-solid); color: #fff; }
 
 /* a panel with nothing open: what is saved, each a click away */
 .saved-start-list { list-style: none; margin: var(--s-3) 0 0; padding: 0; display: grid; gap: var(--s-2); justify-items: center; }
@@ -1743,15 +1811,59 @@ span.task-fold { cursor: default; }
 .md th { background: var(--bg-elev); font-weight: 600; white-space: nowrap; }
 .md-link { color: var(--accent); text-decoration: underline; text-decoration-style: dotted; cursor: help; }
 .md-field { display: grid; gap: 4px; }
-.md-view { position: relative; border: 1px solid var(--border-soft); border-radius: var(--r-sm); padding: var(--s-2) var(--s-3); background: var(--bg); min-height: 44px; }
+/* room on the right for Edit, which sits in the corner: a long first line ends before it */
+.md-view { position: relative; border: 1px solid var(--border-soft); border-radius: var(--r-sm); padding: var(--s-2) 52px var(--s-2) var(--s-3); background: var(--bg); min-height: 44px; }
 .md-view:hover { border-color: var(--border); }
 .md-edit { position: absolute; top: 4px; right: 4px; opacity: .6; }
 .md-view:hover .md-edit, .md-edit:focus-visible { opacity: 1; }
 .faint .md, .md.faint { color: var(--text-dim); }
 .handoff-head { display: flex; align-items: baseline; gap: var(--s-2); margin-top: var(--s-3); }
+.handoff-log { margin: var(--s-1) 0 var(--s-2); }
+.handoff-log-list { list-style: none; margin: 0 0 var(--s-1); padding: 0; display: grid; gap: var(--s-1); font-size: var(--fs-sm); }
+.handoff-log-list li { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: var(--s-2); align-items: baseline; }
+.handoff-log-list li span { overflow-wrap: anywhere; }
+@media (max-width: 960px) {
+  .handoff-log-list li { grid-template-columns: minmax(0, 1fr); gap: 0; }
+}
+.handoff-kind { margin-right: var(--s-1); font-size: var(--fs-xs); }
+.handoff-text { display: block; white-space: pre-wrap; color: var(--text); }
 .task-next { color: var(--text-dim); min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .notes-dups { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); font: 400 var(--fs-sm)/1.5 var(--sans); }
 .notes-dup-list { list-style: none; margin: 0; padding: 0; width: 100%; display: grid; gap: var(--s-2); }
 .notes-dup-list li { color: var(--text); display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); padding-top: var(--s-2); border-top: 1px solid var(--border-soft); }
+.notes-dup-rows { display: grid; gap: var(--s-1); min-width: 0; flex-basis: 100%; }
+.notes-dup-row { display: flex; align-items: flex-start; gap: var(--s-2); min-width: 0; }
+.notes-dup-pick { display: flex; align-items: flex-start; gap: var(--s-2); flex: 1; min-width: 0; cursor: pointer; }
+.notes-dup-pick input, .notes-dup-keep input { margin-top: 0.25em; flex: none; }
+.notes-dup-title { display: grid; min-width: 0; overflow-wrap: anywhere; }
+.notes-dup-body { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.notes-dup-keep { display: flex; align-items: flex-start; gap: var(--s-1); flex: none; cursor: pointer; }
+.notes-merged { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); font: 400 var(--fs-sm)/1.5 var(--sans); }
 .ov-look ul li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
 .task-look-acts { display: inline-flex; gap: var(--s-2); flex-wrap: nowrap; }
+
+/* AI panel › MCP & plugins: Claude Code's servers and plugins, one row each */
+.cc-list { list-style: none; margin: 0; padding: 0; display: grid; }
+.cc-row { display: grid; gap: var(--s-1); padding: var(--s-2) 0; border-bottom: 1px solid var(--border-soft); min-width: 0; }
+.cc-head, .cc-section-head { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; min-width: 0; }
+.cc-section-head .spacer, .cc-head .spacer { flex: 1 1 auto; }
+.cc-name { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+.cc-why, .cc-names { font-size: var(--fs-sm); overflow-wrap: anywhere; display: flex; flex-wrap: wrap; gap: 0 var(--s-2); }
+.cc-why { display: block; }
+.cc-target { font-size: var(--fs-xs); overflow-wrap: anywhere; min-width: 0; }
+.cc-target code, .cc-path { overflow-wrap: anywhere; word-break: normal; }
+.cc-desc { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
+.cc-desc input { flex: 1 1 16rem; min-width: 0; }
+.cc-desc-from { font-size: var(--fs-xs); }
+.cc-reach-detail { font-size: var(--fs-sm); display: grid; gap: 2px; overflow-wrap: anywhere; }
+.cc-tools { font-size: var(--fs-xs); overflow-wrap: anywhere; padding-top: 2px; }
+.cc-project { display: flex; gap: var(--s-2); align-items: center; flex-wrap: wrap; }
+.cc-project select, .cc-project input { flex: 1 1 18rem; min-width: 0; max-width: 100%; }
+.cc-chip { margin-left: var(--s-1); }
+.cc-file-error { flex-basis: 100%; overflow-wrap: anywhere; font-weight: 400; }
+.cc-rules summary { cursor: pointer; font-weight: 600; }
+.cc-rules ul { margin-top: var(--s-2); font-size: var(--fs-sm); }
+.cc-written code { overflow-wrap: anywhere; }
+.cc-ask { display: grid; gap: var(--s-1); padding: var(--s-2); border: 1px solid color-mix(in srgb, var(--warn) 55%, transparent); border-radius: var(--r-sm); background: var(--warn-bg); color: var(--text); font-size: var(--fs-sm); min-width: 0; }
+.cc-ask-text { word-break: break-all; padding: var(--s-2); font-size: var(--fs-xs); max-height: 12rem; overflow: auto; }
+.cc-ask-actions { display: flex; gap: var(--s-2); flex-wrap: wrap; }

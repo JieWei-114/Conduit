@@ -25,6 +25,8 @@ const server = createServer((req, res) => {
       `http_requests_created{code="200",path="${XSS.replace(/"/g, '\\"')}"} 1700000000`,
       '# TYPE queue_depth gauge',
       `queue_depth ${gauge}`,
+      '# TYPE slo_ratio gauge',
+      'slo_ratio NaN',
       '# TYPE latency_seconds histogram',
       `latency_seconds_bucket{le="0.1"} ${n * 5}`,
       `latency_seconds_bucket{le="0.5"} ${n * 9}`,
@@ -171,6 +173,39 @@ describe('Metrics', () => {
     await pick('api');
     await panel().getByRole('list', { name: 'Metrics' }).getByText('http_requests_total').waitFor({ timeout: 5000 });
     assert.equal(await panel().getByLabel('PromQL').count(), 0, 'still showing the PromQL view');
+  });
+
+  it('shows a NaN value as NaN, and says a line to watch that is not a number', async () => {
+    const list = panel().getByRole('list', { name: 'Metrics' });
+    await list.getByRole('button', { name: /slo_ratio/ }).click();
+    // a series that says NaN once showed a blank, as if the scrape had missed it
+    await list.getByRole('listitem').filter({ hasText: 'slo_ratio' }).getByText('NaN', { exact: true }).waitFor({ timeout: 5000 });
+    await list.getByRole('listitem').filter({ hasText: 'slo_ratio' }).getByRole('button', { name: 'Chart', exact: true }).click();
+    const card = panel().locator('.chart-card').last();
+    await card.getByLabel('Above').fill('abc');
+    await card.getByText('Above is not a number (for example 0.5, 200 or -3): no line is drawn.').waitFor();
+    assert.equal(await card.getByLabel('Above').getAttribute('aria-invalid'), 'true');
+    await card.getByLabel('Above').fill('');
+    await card.getByRole('button', { name: /^Remove the chart/ }).click();
+  });
+
+  it('stops what runs when another kind of source is picked, and keeps each kind its own URL', async () => {
+    // a scrape running, then Prometheus picked: no Stop or metrics view left over, and the
+    // /metrics URL is not carried over as a Prometheus server's
+    await panel().getByRole('button', { name: 'Stop' }).waitFor();
+    await panel().getByRole('group', { name: 'Kind of source' }).getByRole('button', { name: 'Prometheus' }).click();
+    await panel().getByRole('button', { name: 'Stop' }).waitFor({ state: 'detached', timeout: 2000 });
+    assert.equal(await panel().getByLabel('Prometheus URL').inputValue(), '');
+    await panel().getByText('Write the URL first.').waitFor();
+    assert.equal(await panel().getByRole('list', { name: 'Metrics' }).count(), 0, 'the endpoint’s view stayed');
+    await panel().getByLabel('Prometheus URL').fill(base);
+    await panel().getByRole('button', { name: 'Connect' }).click();
+    await panel().getByLabel('PromQL').waitFor({ timeout: 5000 });
+    // and back: the PromQL view goes, the endpoint's URL comes back
+    await panel().getByRole('group', { name: 'Kind of source' }).getByRole('button', { name: 'Endpoint' }).click();
+    await panel().getByLabel('PromQL').waitFor({ state: 'detached', timeout: 2000 });
+    assert.equal(await panel().getByLabel('Metrics URL').inputValue(), `${base}/metrics`);
+    await panel().getByRole('button', { name: 'Start', exact: true }).waitFor();
   });
 
   it('checks a Prometheus URL on Connect, and stays unconnected when it does not answer as one', async () => {

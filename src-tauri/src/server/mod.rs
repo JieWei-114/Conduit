@@ -12,6 +12,7 @@ pub mod settings;
 pub mod static_files;
 pub mod store;
 pub mod stream_ticket;
+pub mod streams;
 pub mod text;
 
 use std::future::IntoFuture;
@@ -242,8 +243,9 @@ fn has_session(headers: &HeaderMap) -> bool {
 /// Whether `path` needs the session key: the whole API does; the UI's own files (which hold
 /// nothing private) and the MCP endpoint (it has its own token) do not. Webhooks are captured on
 /// the receiver port only.
-fn needs_session(path: &str) -> bool {
-    path.starts_with("/api/")
+pub(crate) fn needs_session(path: &str) -> bool {
+    // what Claude Code's hooks call: they carry the MCP token instead (see `ai::mcp::hook`)
+    path.starts_with("/api/") && !matches!(path, "/api/ai/now" | "/api/ai/event")
 }
 
 /// Log a refused request: a few lines every ten seconds, then one line counting the rest, so a
@@ -379,14 +381,20 @@ pub fn app() -> Router {
         .nest("/api/redis", data::redis::routes())
         .nest("/api/sse", protocols::sse::routes())
         .nest("/api/mcp", ai::mcp::info_routes())
-        .nest("/api/ai", ai::assistant::routes())
+        .nest(
+            "/api/ai",
+            ai::assistant::routes().merge(ai::mcp::hook_routes()),
+        )
         .nest("/api/commands", operate::commands::routes())
         .nest("/api/config", observe::config::routes())
         .nest("/api/settings", settings::routes())
         .nest("/api/store", store::routes())
         .nest("/api/ai-panel", ai::panel::routes())
+        .nest("/api/claude", ai::claude::routes())
         .nest("/api/webhook", protocols::webhook::routes())
         .nest("/api/ws", protocols::ws::routes())
+        // every stream the window keeps open, on one WebSocket (see streams.rs)
+        .route("/api/streams", axum::routing::get(streams::upgrade))
         .merge(ai::mcp::routes())
         // An MCP client told 401 may look for OAuth metadata here; the UI's fallback would answer
         // with its page, which reads as a broken server rather than "no OAuth".
@@ -453,8 +461,11 @@ pub async fn serve(port: u16) -> std::io::Result<()> {
     // tool has to reach those
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    // secrets an older Conduit left in the data file go to the keychain before anything reads it
-    store::move_secrets_out();
+    // secrets an older Conduit left in the data file go to the keychain before anything reads it,
+    // on a blocking thread: the keychain may be slow to answer, or wait for the user
+    if let Err(e) = tokio::task::spawn_blocking(store::move_secrets_out).await {
+        eprintln!("settings: the data file was not checked for secrets at start ({e})");
+    }
     // the old to-do list becomes the AI panel's tasks, once
     if let Err(e) = ai::panel::tasks::import_old_list() {
         eprintln!("ai panel: the to-do list was not imported ({e})");
@@ -471,6 +482,15 @@ pub async fn serve(port: u16) -> std::io::Result<()> {
         loop {
             every.tick().await;
             tokio::task::spawn_blocking(ai::panel::trim_to_rules);
+        }
+    });
+    // an assistant whose client went away without closing its connection (killed, cut off):
+    // its session ends within a minute or so, not after the idle limit
+    tokio::spawn(async {
+        let mut every = tokio::time::interval(std::time::Duration::from_secs(15));
+        loop {
+            every.tick().await;
+            ai::mcp::close_gone_connections().await;
         }
     });
     tokio::spawn(async {
@@ -501,6 +521,7 @@ pub async fn serve(port: u16) -> std::io::Result<()> {
     // One router for both listeners, so state built with it (MCP sessions) is shared: a client
     // may reach `localhost` over either.
     let app = app();
+    streams::set_router(app.clone());
     let s4 = axum::serve(
         l4,
         app.clone()

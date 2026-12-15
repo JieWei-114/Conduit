@@ -1,19 +1,23 @@
 import { useEffect, useState } from 'react';
-import { useArmedConfirm } from '../../hooks/useArmedConfirm';
+import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { CopyButton } from '../../components/AttemptLog';
 import { call, openAiPage, when, type Agent, type Skill, type ToolInfo, type Topic } from './api';
 import { Blank, ErrorLine, MarkdownField, useDraft, useLoad, useSaver } from './ui';
 
 /** Specialist agents the user names ("use the reviewer"). Skills, the procedures any of them
  *  follows, have a page of their own. */
-export default function AgentsPage() {
-  return <Agents />;
+export default function AgentsPage({ focus = null }: { focus?: string | null }) {
+  return <Agents focus={focus} />;
 }
 
-function Agents() {
+/** `focus`: an agent to open at once (from ⌘K), as Skills takes one. */
+function Agents({ focus }: { focus: string | null }) {
   const { value, error, reload, setError } = useLoad(() => call<Agent[]>('GET', '/agents'), ['agents']);
   const templates = useLoad(() => call<Record<string, string>[]>('GET', '/agents/templates'), []).value ?? [];
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(focus);
+  useEffect(() => {
+    if (focus) setSelected(focus);
+  }, [focus]);
   const [name, setName] = useState('');
   const [from, setFrom] = useState('');
   const list = value ?? [];
@@ -126,6 +130,7 @@ function AgentDetail({ a: kept, onBack }: { a: Agent; onBack: () => void }) {
         <button
           type="button"
           className={`btn-ghost btn-sm btn-danger ${del.showsArmed('d') ? 'btn-on' : ''}`}
+          onBlur={del.disarm}
           onClick={async () => {
             if (!del.isArmed('d')) return del.arm('d');
             try {
@@ -136,7 +141,7 @@ function AgentDetail({ a: kept, onBack }: { a: Agent; onBack: () => void }) {
             }
           }}
         >
-          {del.showsArmed('d') ? 'Click again: its memory goes and its tokens stop' : 'Delete'}
+          {del.showsArmed('d') ? confirmLabel('delete it: its instructions go and its tokens stop working') : 'Delete'}
         </button>
       </div>
       <textarea className="task-title-input" aria-label="Name" rows={1} {...name} onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), (e.target as HTMLTextAreaElement).blur())} />
@@ -305,6 +310,7 @@ function SkillDetail({ s, onBack }: { s: Skill; onBack: () => void }) {
         <button
           type="button"
           className={`btn-ghost btn-sm btn-danger ${del.showsArmed('d') ? 'btn-on' : ''}`}
+          onBlur={del.disarm}
           onClick={async () => {
             if (!del.isArmed('d')) return del.arm('d');
             try {
@@ -315,7 +321,7 @@ function SkillDetail({ s, onBack }: { s: Skill; onBack: () => void }) {
             }
           }}
         >
-          {del.showsArmed('d') ? 'Click again to delete' : 'Delete'}
+          {del.showsArmed('d') ? confirmLabel('delete it') : 'Delete'}
         </button>
       </div>
       <textarea className="task-title-input" aria-label="Name" rows={1} {...name} onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), (e.target as HTMLTextAreaElement).blur())} />

@@ -8,10 +8,11 @@ import RulesPage from './RulesPage';
 import SessionsPage from './SessionsPage';
 import ActivityPage from './ActivityPage';
 import ConnectPage from './ConnectPage';
+import ClaudePage from './ClaudePage';
 import { OPEN_AI_PAGE, call } from './api';
 import { useLoad } from './ui';
 
-type Page = 'overview' | 'inbox' | 'tasks' | 'notes' | 'skills' | 'agents' | 'rules' | 'sessions' | 'activity' | 'connect';
+type Page = 'overview' | 'inbox' | 'tasks' | 'notes' | 'skills' | 'agents' | 'rules' | 'claude' | 'sessions' | 'activity' | 'connect';
 /** The pages in the order they are used: the work, how the assistant works, what it did. */
 export const AI_PAGES: { id: Page; label: string; title: string; group: string }[] = [
   { id: 'overview', label: 'Overview', title: 'Where things stand, and summaries of recent work', group: 'Work' },
@@ -21,6 +22,7 @@ export const AI_PAGES: { id: Page; label: string; title: string; group: string }
   { id: 'skills', label: 'Skills', title: 'Procedures for a kind of work, followed by every session and called as prompts', group: 'How it works' },
   { id: 'agents', label: 'Agents', title: 'Specialists you name, with their steps, standards and skills', group: 'How it works' },
   { id: 'rules', label: 'Rules', title: 'Your instructions, pause, tools, what it may read and change, tokens', group: 'How it works' },
+  { id: 'claude', label: 'MCP & plugins', title: "Claude Code's MCP servers and plugins: where each comes from, on or off and why, whether it answers", group: 'How it works' },
   { id: 'sessions', label: 'Sessions', title: 'Each connection of an assistant, and what it did', group: 'What it did' },
   { id: 'activity', label: 'Activity', title: 'Every call the assistant made', group: 'What it did' },
   { id: 'connect', label: 'Connect', title: 'How to connect an AI assistant to Conduit', group: 'What it did' },
@@ -38,9 +40,12 @@ export default function AiPanel() {
     }
   });
   const [focus, setFocus] = useState<string | null>(null);
-  const go = (p: Page, f: string | null = null) => {
+  // a filter to open Tasks on (an overview card's), new each time so the same card works twice
+  const [show, setShow] = useState<{ show: string; n: number } | null>(null);
+  const go = (p: Page, f: string | null = null, sh: string | null = null) => {
     setPage(p);
     setFocus(f);
+    setShow(sh ? { show: sh, n: Date.now() } : null);
     try {
       localStorage.setItem(LS, p);
     } catch {
@@ -50,8 +55,8 @@ export default function AiPanel() {
   // another page, or another panel, opens a page here (and maybe one item on it)
   useEffect(() => {
     const on = (e: Event) => {
-      const { page: p, focus: f } = (e as CustomEvent).detail ?? {};
-      if (AI_PAGES.some((x) => x.id === p)) go(p, f ?? null);
+      const { page: p, focus: f, show: sh } = (e as CustomEvent).detail ?? {};
+      if (AI_PAGES.some((x) => x.id === p)) go(p, f ?? null, sh ?? null);
     };
     window.addEventListener(OPEN_AI_PAGE, on);
     return () => window.removeEventListener(OPEN_AI_PAGE, on);
@@ -87,15 +92,32 @@ export default function AiPanel() {
           </button>,
         ])}
       </nav>
+      {/* a phone: the pages as one menu, grouped and counted as above, rather than a row that
+          scrolls sideways out of sight */}
+      <select className="ai-nav-select" aria-label="AI page" value={page} onChange={(e) => go(e.target.value as Page)}>
+        {[...new Set(AI_PAGES.map((p) => p.group))].map((g) => (
+          <optgroup key={g} label={g}>
+            {AI_PAGES.filter((p) => p.group === g).map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+                {p.id === 'inbox' && !!waiting?.inbox ? ` (${waiting.inbox} waiting${waiting.blocking ? ', blocking' : ''})` : ''}
+                {p.id === 'notes' && !!waiting?.openQuestions ? ` (${waiting.openQuestions} open questions)` : ''}
+                {p.id === 'rules' && waiting?.paused ? ' (paused)' : ''}
+              </option>
+            ))}
+          </optgroup>
+        ))}
+      </select>
       <div className={`navcontent ${['tasks', 'notes', 'skills', 'agents', 'sessions'].includes(page) ? 'navcontent-wide' : ''}`}>
         <div className="navcontent-inner">
           {page === 'overview' && <OverviewPage />}
-          {page === 'tasks' && <TasksPage focus={focus} />}
+          {page === 'tasks' && <TasksPage focus={focus} show={show} />}
           {page === 'inbox' && <InboxPage />}
           {page === 'notes' && <NotesPage focus={focus} />}
           {page === 'skills' && <Skills focus={focus} />}
-          {page === 'agents' && <AgentsPage />}
+          {page === 'agents' && <AgentsPage focus={focus} />}
           {page === 'rules' && <RulesPage />}
+          {page === 'claude' && <ClaudePage />}
           {page === 'sessions' && <SessionsPage />}
           {page === 'activity' && <ActivityPage />}
           {page === 'connect' && <ConnectPage />}

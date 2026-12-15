@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { SaveAs } from '../../components/SaveAs';
 import { useFlash } from '../../hooks/useFlash';
-import { useArmedConfirm } from '../../hooks/useArmedConfirm';
+import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
+import { plural } from '../../lib/text';
 import { CopyButton } from '../../components/AttemptLog';
 import { SecretField } from '../../components/SecretField';
 import { looksProd } from '../../components/KubeTarget';
@@ -9,6 +10,7 @@ import { isSensitiveHeader, MASK } from '../../lib/share';
 import { AiReadToggle, Empty, PanelHead, Section } from '../../components/ui';
 import rules from './command-rules.json';
 import { stripAnsi, writesThings } from './commandRules';
+import { StreamSource } from '../../lib/streams';
 
 const LS_SAVED = 'conduit.commands.v1';
 const LS_FORM = 'conduit.commands.form.v1';
@@ -142,7 +144,7 @@ export default function CommandsPanel() {
   const [running, setRunning] = useState<Mode | null>(null);
   const [flashMsg, flash] = useFlash();
   const confirm = useArmedConfirm();
-  const source = useRef<EventSource | null>(null);
+  const source = useRef<StreamSource | null>(null);
   const abort = useRef<AbortController | null>(null);
   const outRef = useRef<HTMLPreElement>(null);
   /** whether the stream view follows the newest line: off once the reader scrolls up */
@@ -226,7 +228,7 @@ export default function CommandsPanel() {
       setRunning(null);
       return;
     }
-    const es = new EventSource(`/api/commands/stream?id=${encodeURIComponent(started.id)}`);
+    const es = new StreamSource(`/api/commands/stream?id=${encodeURIComponent(started.id)}`);
     source.current = es;
     const end = (fields: Partial<Streamed>) => {
       es.close();
@@ -387,7 +389,7 @@ export default function CommandsPanel() {
             onBlur={confirm.disarm}
             onMouseLeave={confirm.disarm}
           >
-            {confirm.showsArmed('delete') ? 'Click again to delete' : 'Delete'}
+            {confirm.showsArmed('delete') ? confirmLabel('delete') : 'Delete'}
           </button>
         </div>
         {current && (
@@ -578,7 +580,8 @@ export default function CommandsPanel() {
               onBlur={confirm.disarm}
               onMouseLeave={confirm.disarm}
             >
-              {confirm.showsArmed('run') ? (prod ? 'Run it on production?' : 'Run it? It changes things') : 'Run'}
+              {/* the reason stays on the button: a second click is asked because it changes things */}
+              {confirm.showsArmed('run') ? confirmLabel(prod ? 'run it on production: it changes things' : 'run it: it changes things') : 'Run'}
             </button>
           )}
           {busy ? (
@@ -652,7 +655,7 @@ export default function CommandsPanel() {
               {result.kind === 'stream' && result.dropped > 0 && (
                 <>
                   <span className="sep">·</span>
-                  <span>{result.dropped} older lines dropped</span>
+                  <span>{plural(result.dropped, 'older line')} dropped</span>
                 </>
               )}
             </div>
@@ -681,7 +684,7 @@ export default function CommandsPanel() {
                 <CopyButton
                   text={() => shownLines.map((l) => (times ? `${fmtTime(l.at)} ${l.text}` : l.text)).join('\n')}
                   label="Copy"
-                  title={result.dropped > 0 ? `The lines shown (the ${result.dropped} older ones dropped are not kept)` : 'The lines shown'}
+                  title={result.dropped > 0 ? `The lines shown (${plural(result.dropped, 'older line')} dropped are not kept)` : 'The lines shown'}
                 />
                 {!result.running && (
                   <button className="btn-ghost btn-sm" onClick={() => setResult(null)}>

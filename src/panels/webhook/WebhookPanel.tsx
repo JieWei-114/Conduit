@@ -6,6 +6,8 @@ import { useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { forAi, PUT_BACK, REPLACED, reportAiResult, useAiHeld, useAiPrepare, type AiTag } from '../../ai/assistant';
 import { AiNote } from '../../ai/AiNote';
 import { openHttp } from '../../lib/nav';
+import { StreamSource } from '../../lib/streams';
+import { readableQuery } from '../../lib/url';
 
 /** Whether the AI assistant may wait for and read captured calls; off unless turned on. */
 const LS_AI_READ = 'conduit.webhook.aiRead.v1';
@@ -19,7 +21,10 @@ interface Hit {
   id: number;
   at: string;
   method: string;
+  /** as people read it: text decoded, an escaped `/`, `?`, `#` or `%` kept escaped */
   path: string;
+  /** as it arrived, still %-encoded: what a rule matches and Send to HTTP sends */
+  rawPath?: string;
   rawQuery: string;
   /** decoded; a repeated key appears once per value */
   query: [string, string][];
@@ -33,6 +38,10 @@ interface Hit {
   bodyLossy: boolean;
   /** reading the body failed part way: only what arrived before that is kept */
   bodyError?: string | null;
+  /** the Content-Encoding undone to show the body (`gzip`); the cURL commands send it as it came */
+  bodyEncoding?: string;
+  /** why a body with a Content-Encoding is shown as it came, or only in part */
+  bodyDecodeError?: string;
   source: string | null;
   response: { status: number; contentType: string; body: string; headers?: [string, string][]; delayMs?: number; rule?: string };
   /** only on a whole hit (`/api/webhook/hit`): the list and the live stream leave the cURL commands out */
@@ -237,7 +246,7 @@ export default function WebhookPanel() {
   // the outcome of the last list action (reload, clear) that failed
   const [listOutcome, setListOutcome] = useState<Outcome | null>(null);
   const [bodyKeep, setBodyKeep] = useState(BODY_KEEP_DEFAULT);
-  const esRef = useRef<EventSource | null>(null);
+  const esRef = useRef<StreamSource | null>(null);
   const savedTimer = useRef<ReturnType<typeof setTimeout>>();
   const clear = useArmedConfirm();
 
@@ -249,6 +258,10 @@ export default function WebhookPanel() {
       .catch((e) => setReceiver({ error: (e as Error).message }));
   }, []);
   const captureUrl = receiver.port ? `http://localhost:${receiver.port}/api/webhook/in/` : '';
+  // where Send to HTTP points a call until the user changes it: the receiver itself, never the Host
+  // the caller named (which anyone reaching the receiver chooses)
+  // ('' until the receiver says its port: Send to HTTP waits for it rather than point at port 80)
+  const receiverOrigin = receiver.port ? `http://localhost:${receiver.port}` : '';
 
   const loadList = useCallback(async () => {
     const r = await api('list');
@@ -266,8 +279,8 @@ export default function WebhookPanel() {
   const goLive = () => {
     if (esRef.current) return;
     setDropped(0);
-    const es = new EventSource('/api/webhook/stream');
-    // live only once the server says so: an EventSource that never opens is not listening
+    const es = new StreamSource('/api/webhook/stream');
+    // live only once the server says so: a stream that never opens is not listening
     es.addEventListener('ready', () => {
       setListen({ s: 'live' });
       // calls that came while the stream was off (paused, or before it opened)
@@ -618,7 +631,7 @@ export default function WebhookPanel() {
         )}
         <div className="feed">
           {shown.map((h) => (
-            <HitRow key={h.id} h={h} keep={bodyKeep} open={expanded === h.id} onToggle={toggleHit} />
+            <HitRow key={h.id} h={h} keep={bodyKeep} open={expanded === h.id} onToggle={toggleHit} receiverOrigin={receiverOrigin} />
           ))}
         </div>
       </div>
@@ -725,26 +738,41 @@ function CopyMenu({ h }: { h: Hit }) {
   );
 }
 
-/** A captured call as the HTTP panel opens it: the authorization in its auth (never kept on
- *  disk), other credential headers blanked for the user to fill. */
-async function sendToHttp(h: Hit): Promise<void> {
+/** A captured call as the HTTP panel opens it, every value as it came: the authorization in its
+ *  auth (never kept on disk), the rest in its headers, sent to `origin` (the receiver) until the
+ *  user points it at the service it is meant for. */
+async function sendToHttp(h: Hit, origin: string): Promise<void> {
   const w = h.bodyPreview || h.bodyLossy ? await wholeHit(h) : h;
-  const skip = new Set(['host', 'content-length', 'transfer-encoding', 'connection']);
+  // the body goes on decoded, so its Content-Encoding is not claimed for it any more
+  const skip = new Set(['host', 'content-length', 'transfer-encoding', 'connection', ...(w.bodyEncoding ? ['content-encoding'] : [])]);
   let authorization: string | undefined;
   const lines: string[] = [];
+  // every value as it came, credentials included (never the mask): the tab sends what the caller
+  // sent; the data file never holds them, the store moving every credential-named value (the
+  // shared list in src/lib/credential-names.json) into the Keychain
   for (const [k, v] of w.headers) {
     const name = k.toLowerCase();
     if (skip.has(name)) continue;
     if (name === 'authorization') authorization = v;
-    else lines.push(`${k}: ${isSensitiveHeader(k) ? MASK : v}`);
+    else lines.push(`${k}: ${v}`);
   }
+  // the path and query exactly as they arrived (still encoded): decoding and encoding again would
+  // turn an escaped `?` into a query and double a `%`
   openHttp({
     method: w.method,
-    url: `http://localhost${w.path}${w.rawQuery ? `?${maskQuery(w.rawQuery)}` : ''}`,
+    url: `${origin}${w.rawPath ?? encodeURI(w.path)}${w.rawQuery ? `?${w.rawQuery}` : ''}`,
     headers: lines.join('\n'),
     authorization,
     body: w.bodyLossy ? '' : w.body,
+    placeholderOrigin: origin,
   });
+}
+
+
+/** A value shown in a hit's card: a long one (a 5000-character token) cut, with its length. */
+const CLIP = 160;
+function clip(v: string, whole: boolean): string {
+  return whole || v.length <= CLIP ? v : `${v.slice(0, CLIP)}… (${v.length} characters)`;
 }
 
 const HitRow = memo(function HitRow({
@@ -752,15 +780,21 @@ const HitRow = memo(function HitRow({
   keep,
   open,
   onToggle,
+  receiverOrigin,
 }: {
   h: Hit;
   /** bytes of a body the receiver keeps */
   keep: number;
   open: boolean;
   onToggle: (id: number) => void;
+  /** where Send to HTTP points the call (the receiver), for the user to change */
+  receiverOrigin: string;
 }) {
   // credentials stay masked until asked for, one call at a time
   const [reveal, setReveal] = useState(false);
+  // long query values and headers are cut on the card until asked for
+  const [full, setFull] = useState(false);
+  const long = h.rawQuery.length > CLIP || h.query.some(([, v]) => v.length > CLIP) || h.headers.some(([, v]) => v.length > CLIP);
   // the whole kept body, fetched when asked for (the list carries the first part)
   const [whole, setWhole] = useState<Hit | null>(null);
   const [wholeErr, setWholeErr] = useState('');
@@ -768,7 +802,8 @@ const HitRow = memo(function HitRow({
   const shownHit = whole ?? h;
   const pretty = shownHit.bodyTruncated || shownHit.bodyLossy || (shownHit.bodyPreview && !whole) ? null : tryJson(shownHit.body);
   const hidden = h.headers.some(([k]) => isSensitiveHeader(k)) || h.query.some(([k]) => isSensitiveHeader(k));
-  const query = reveal ? h.rawQuery : maskQuery(h.rawQuery);
+  // shown decoded, as the path is (`name=张`, not `name=%E5%BC%A0`); the cURL keeps it encoded
+  const query = readableQuery(reveal ? h.rawQuery : maskQuery(h.rawQuery));
   const meta = [
     h.source ? `from ${h.source}` : null,
     `body ${fmtBytes(h.bodyBytes)}`,
@@ -789,17 +824,23 @@ const HitRow = memo(function HitRow({
       <div className="feed-top">
         <span className="feed-ch">
           <b>{h.method}</b> {h.path}
-          {h.rawQuery ? <span className="faint">?{query}</span> : null}
+          {h.rawQuery ? <span className="faint">?{clip(query, full)}</span> : null}
         </span>
         <span className="feed-time">{new Date(h.at).toLocaleTimeString()}</span>
       </div>
       <div className="feed-props">{meta}</div>
       {h.query.length > 0 && (
         <div className="feed-props">
-          query {h.query.map(([k, v]) => `${k}=${!reveal && isSensitiveHeader(k) ? MASK : JSON.stringify(v)}`).join('  ')}
+          query {h.query.map(([k, v]) => `${k}=${!reveal && isSensitiveHeader(k) ? MASK : clip(JSON.stringify(v), full)}`).join('  ')}
         </div>
       )}
       {h.bodyError && <div className="error">Body incomplete: {h.bodyError}</div>}
+      {h.bodyEncoding && (
+        <div className="feed-props">
+          Sent {h.bodyEncoding}-compressed: shown decoded; the copied cURL sends the compressed bytes as they came.
+        </div>
+      )}
+      {h.bodyDecodeError && <div className="feed-props text-warn">{h.bodyDecodeError}</div>}
       {(h.bodyTruncated || h.bodyLossy || h.bodyError) && (
         <div className="feed-props">
           {h.bodyTruncated &&
@@ -813,7 +854,7 @@ const HitRow = memo(function HitRow({
           <div className="feed-msg faint">
             {h.headers.map(([k, v], i) => (
               <div key={i}>
-                {k}: {!reveal && isSensitiveHeader(k) ? MASK : v}
+                {k}: {!reveal && isSensitiveHeader(k) ? MASK : clip(v, full)}
               </div>
             ))}
           </div>
@@ -854,11 +895,21 @@ const HitRow = memo(function HitRow({
             {reveal ? 'Hide secrets' : 'Show secrets'}
           </button>
         )}
+        {long && (
+          <button className={`btn-ghost btn-sm ${full ? 'btn-on' : ''}`} aria-pressed={full} onClick={() => setFull((f) => !f)} title="Long query values and headers are cut on the card">
+            {full ? 'Shorten' : 'Show long values'}
+          </button>
+        )}
         <CopyMenu h={h} />
         <button
           className="btn-ghost btn-sm"
-          title="Open this call in a new HTTP tab, to send it on to a local service (credential headers come masked; fill them in)"
-          onClick={() => sendToHttp(h).then(() => setSendErr(''), (e) => setSendErr(`Not opened: ${(e as Error).message}`))}
+          disabled={!receiverOrigin}
+          title={
+            receiverOrigin
+              ? "Open this call in a new HTTP tab, to send it on to a local service: change the URL's host to that service first"
+              : "Waiting for the webhook receiver's port"
+          }
+          onClick={() => sendToHttp(h, receiverOrigin).then(() => setSendErr(''), (e) => setSendErr(`Not opened: ${(e as Error).message}`))}
         >
           Send to HTTP
         </button>

@@ -126,17 +126,21 @@ pub fn set(change: &Map<String, Value>) -> Result<Value, String> {
     get_all()
 }
 
-/// The tools only the user's tools may change: always open, even paused, so the user's wishes
-/// about the pause reach the assistant.
+/// The tools that go with every other: what the user saved, by name, which the tools that read
+/// or prepare take. Never switched off nor paused (it changes nothing and reads no data); an
+/// agent's token has it once that agent may use any tool, and not when it may use none.
 const ALWAYS: &[&str] = &["connections"];
 
-/// Why the assistant may not call `tool` now, if it may not: paused, the tool switched off, or
-/// the connection's agent token does not allow it.
+/// Whether an [`ALWAYS`] tool goes to this connection: to any but an agent's that may use no tool.
+fn always_for(agent_tools: Option<&[String]>) -> bool {
+    agent_tools.is_none_or(|a| !a.is_empty())
+}
+
 /// Whether a tool is in the list the assistant is given: not switched off, and allowed to its
 /// agent's token. One left out costs it no context; one called anyway is still refused.
 pub fn listed(tool: &str, agent_tools: Option<&[String]>) -> bool {
     if ALWAYS.contains(&tool) {
-        return true;
+        return always_for(agent_tools);
     }
     let off = value("tools.disabled")
         .as_array()
@@ -144,9 +148,13 @@ pub fn listed(tool: &str, agent_tools: Option<&[String]>) -> bool {
     !off && agent_tools.is_none_or(|allowed| allowed.iter().any(|t| t == tool))
 }
 
+/// Why the assistant may not call `tool` now, if it may not: paused, the tool switched off, or
+/// the connection's agent token does not allow it.
 pub fn refusal(tool: &str, agent_tools: Option<&[String]>) -> Option<String> {
     if ALWAYS.contains(&tool) {
-        return None;
+        return (!always_for(agent_tools)).then(|| {
+            "this connection's token is for an agent that may use no tool: the user gives it tools in the AI panel's Agents".to_string()
+        });
     }
     if value("paused") == Value::Bool(true) {
         return Some("the user has paused the assistant in Conduit (AI panel, Rules). Stop, and tell the user you are waiting for them to resume it.".into());
@@ -356,37 +364,33 @@ fn revoke_token(id: &str) -> Result<(), String> {
     if n == 0 {
         return Err("no such token, or revoked already".into());
     }
+    // its sessions are refused from now on: ended, not shown working
+    super::sessions::end_of_token(Some(id));
     changed("rules");
     Ok(())
 }
 
-/// A new token in place of one (same name, same agent), shown once; the old one stops working.
+/// A new token in place of one, shown once: the same row (name, agent, when it was made) with a
+/// new secret, so replacing leaves no revoked rows behind. The old secret stops working, and the
+/// sessions made with it end (their client connects again with the new one).
 pub fn replace_token(id: &str) -> Result<Value, String> {
-    // the old one revoked and the new one made together: a second click finds it revoked
-    let made = db::with(|c| {
-        let tx = c.transaction()?;
-        let old: Option<(String, Option<String>)> = tx
-            .query_row(
-                "SELECT t.name, a.name FROM tokens t LEFT JOIN agents a ON a.id = t.agent_id WHERE t.id = ?1 AND t.revoked_at IS NULL",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((name, agent)) = old else {
-            return Ok(Err("no such token, or revoked already".to_string()));
-        };
-        tx.execute(
-            "UPDATE tokens SET revoked_at = ?1 WHERE id = ?2",
-            params![now(), id],
-        )?;
-        let made = make_token_in(&tx, &name, agent.as_deref())?;
-        if made.is_ok() {
-            tx.commit()?;
-        }
-        Ok(made)
-    })??;
+    let mut raw = [0u8; 32];
+    getrandom(&mut raw)?;
+    let token = format!("cdt_{}", hex::encode(raw));
+    let found = db::with(|c| {
+        c.query_row(
+            "UPDATE tokens SET hash = ?1, last_used = NULL WHERE id = ?2 AND revoked_at IS NULL RETURNING name",
+            params![hash(&token), id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+    })?;
+    let Some(name) = found else {
+        return Err("no such token, or revoked already".into());
+    };
+    super::sessions::end_of_token(Some(id));
     changed("rules");
-    Ok(made)
+    Ok(json!({ "id": id, "name": name, "token": token }))
 }
 
 /// A token's id, its agent's name, when it was last used, when it was revoked.
@@ -512,9 +516,24 @@ mod tests {
         revoke_token(t["id"].as_str().unwrap()).unwrap();
         assert!(identify(raw).is_none());
         assert!(make_token("x", Some("nobody")).is_err());
-        // replaced: a new one for the same agent, the old one stops working
+        // replaced: a new secret on the same row (no revoked row left behind), the old one stops
+        // working, and the session it made ends
         let t3 = make_token("laptop", Some("Reviewer")).unwrap();
+        let rows = || {
+            db::with(|c| c.query_row("SELECT count(*) FROM tokens", [], |r| r.get::<_, i64>(0)))
+                .unwrap()
+        };
+        let before = rows();
+        let s =
+            super::super::sessions::start("Claude Code 2.1", t3["id"].as_str(), Some("Reviewer"))
+                .unwrap();
         let new = replace_token(t3["id"].as_str().unwrap()).unwrap();
+        assert_eq!(new["id"], t3["id"]);
+        assert_eq!(rows(), before, "replacing added a row");
+        assert!(
+            super::super::sessions::ended(&s),
+            "the session of the replaced token still runs"
+        );
         assert!(identify(t3["token"].as_str().unwrap()).is_none());
         assert_eq!(
             identify(new["token"].as_str().unwrap())
@@ -584,19 +603,16 @@ mod tests {
         let _g = fresh();
         let t = make_token("laptop", None).unwrap();
         let id = t["id"].as_str().unwrap();
-        replace_token(id).unwrap();
-        assert!(
-            replace_token(id).is_err(),
-            "the second click finds it revoked"
-        );
-        let live: i64 = db::with(|c| {
-            c.query_row(
-                "SELECT count(*) FROM tokens WHERE revoked_at IS NULL",
-                [],
-                |r| r.get(0),
-            )
-        })
-        .unwrap();
-        assert_eq!(live, 1);
+        let first = replace_token(id).unwrap();
+        let second = replace_token(id).unwrap();
+        // one row, and only the latest secret opens it
+        let rows: i64 =
+            db::with(|c| c.query_row("SELECT count(*) FROM tokens", [], |r| r.get(0))).unwrap();
+        assert_eq!(rows, 1);
+        assert!(identify(t["token"].as_str().unwrap()).is_none());
+        assert!(identify(first["token"].as_str().unwrap()).is_none());
+        assert!(identify(second["token"].as_str().unwrap()).is_some());
+        revoke_token(id).unwrap();
+        assert!(replace_token(id).is_err(), "a revoked token is replaced");
     }
 }

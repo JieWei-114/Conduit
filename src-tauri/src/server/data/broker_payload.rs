@@ -8,6 +8,119 @@ use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+/// How long the refused-port check waits for each address: a refusal comes back at once, so this
+/// only bounds an address that does not answer (that case is left to the client's own timeout).
+const REFUSED_CHECK: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The cause chain a connection that every broker address refused gets: the words the failure
+/// diagnosis reads as a refusal, as the probe says it.
+pub fn refused_chain() -> Vec<String> {
+    vec!["tcp connect error".into(), "Connection refused".into()]
+}
+
+/// Whether every address of every `(host, port)` refuses a TCP connection outright. A broker
+/// client (librdkafka, pulsar-rs) retries a refused address until its own timeout, 10 to 15 s,
+/// and then reports only that it timed out; this says "refused" at once, as the probe does. Any
+/// address that accepts, does not answer, or does not resolve makes it false: then the client's
+/// own answer stands.
+pub async fn all_refused(targets: &[(String, u16)]) -> bool {
+    use tokio::net::{lookup_host, TcpStream};
+    use tokio::time::timeout;
+    if targets.is_empty() {
+        return false;
+    }
+    let mut tries = Vec::new();
+    for (host, port) in targets {
+        let Ok(Ok(addrs)) = timeout(REFUSED_CHECK, lookup_host((host.as_str(), *port))).await
+        else {
+            return false;
+        };
+        tries.extend(addrs);
+    }
+    if tries.is_empty() {
+        return false;
+    }
+    let results = futures_util::future::join_all(
+        tries
+            .iter()
+            .map(|a| async move { timeout(REFUSED_CHECK, TcpStream::connect(a)).await }),
+    )
+    .await;
+    results
+        .iter()
+        .all(|r| matches!(r, Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused))
+}
+
+/// How long `op` runs before the refused-port check starts. A broker that answers finishes most
+/// calls within this, so they open no extra connection (each probe is a connect-and-close the
+/// broker logs, and a TLS port logs as a reset handshake); a refused address costs only this
+/// much more before it is said.
+const REFUSED_CHECK_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Run `op`, unless every broker address refuses connections first: then `Err` with
+/// [`refused_chain`] at once, instead of waiting out the client's retries. The check starts only
+/// once `op` has run [`REFUSED_CHECK_AFTER`] without finishing. On a refusal `op` is dropped; a
+/// blocking client call it was awaiting (librdkafka in `spawn_blocking`) still runs out its own
+/// timeout on its thread, with nothing waiting for it.
+pub async fn unless_refused<F: std::future::Future>(
+    targets: Vec<(String, u16)>,
+    op: F,
+) -> Result<F::Output, Vec<String>> {
+    let refused = async {
+        tokio::time::sleep(REFUSED_CHECK_AFTER).await;
+        if all_refused(&targets).await {
+            refused_chain()
+        } else {
+            std::future::pending().await
+        }
+    };
+    tokio::select! {
+        out = op => Ok(out),
+        chain = refused => Err(chain),
+    }
+}
+
+/// The `(host, port)` of each comma-separated entry of a broker list: `host:port` (Kafka brokers,
+/// each may carry its listener's scheme as librdkafka accepts: `PLAINTEXT://a:9092,SSL://b:9093`)
+/// or a URL (a Pulsar service URL, which may name several hosts: `pulsar://a:6650,b:6650`);
+/// `default_port` when one gives none. When any entry cannot be read the list is empty: a check
+/// that knew only some of the addresses could call every broker refused while another answers.
+pub fn broker_targets(list: &str, default_port: u16) -> Vec<(String, u16)> {
+    let entry = |hp: &str| -> Option<Option<(String, u16)>> {
+        let hp = hp.trim();
+        let hp = hp.split_once("://").map_or(hp, |(_, r)| r);
+        let hp = hp.split(['/', '?']).next().unwrap_or("");
+        let hp = hp.rsplit_once('@').map_or(hp, |(_, h)| h);
+        if hp.is_empty() {
+            // `a:9092,` or a trailing `/`: nothing named there
+            return Some(None);
+        }
+        if let Some(v6) = hp.strip_prefix('[') {
+            let (h, after) = v6.split_once(']')?;
+            let port = match after.strip_prefix(':') {
+                Some(p) => p.parse().ok()?,
+                None if after.is_empty() => default_port,
+                None => return None,
+            };
+            return Some(Some((h.to_string(), port)));
+        }
+        match hp.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() => Some(Some((h.to_string(), p.parse().ok()?))),
+            Some(_) => None,
+            None => Some(Some((hp.to_string(), default_port))),
+        }
+    };
+    let mut out = Vec::new();
+    for hp in list.trim().split(',') {
+        match entry(hp) {
+            Some(Some(t)) => out.push(t),
+            Some(None) => {}
+            None => return Vec::new(),
+        }
+    }
+    out
+}
+
 /// The schema id of bytes framed for the Confluent Schema Registry: a zero byte, then the id as a
 /// 4-byte big-endian number, then the Avro, Protobuf or JSON Schema data.
 fn schema_id(b: &[u8]) -> Option<u32> {
@@ -176,6 +289,109 @@ fn skip_message_indexes(b: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broker_lists_and_service_urls_name_their_hosts() {
+        assert_eq!(
+            broker_targets("a:9092, b:9093", 9092),
+            vec![("a".into(), 9092), ("b".into(), 9093)]
+        );
+        assert_eq!(
+            broker_targets("pulsar+ssl://h1:6651,h2/", 6651),
+            vec![("h1".into(), 6651), ("h2".into(), 6651)]
+        );
+        assert_eq!(
+            broker_targets("[::1]:9094", 9092),
+            vec![("::1".into(), 9094)]
+        );
+        assert!(broker_targets("", 9092).is_empty());
+        // each Kafka entry with its listener's scheme, as librdkafka takes them
+        assert_eq!(
+            broker_targets(
+                "PLAINTEXT://127.0.0.1:9999,PLAINTEXT://127.0.0.1:9094",
+                9092
+            ),
+            vec![("127.0.0.1".into(), 9999), ("127.0.0.1".into(), 9094)]
+        );
+        assert_eq!(
+            broker_targets("SASL_SSL://a:9093, b", 9092),
+            vec![("a".into(), 9093), ("b".into(), 9092)]
+        );
+        // an entry that cannot be read leaves no list: the refused check must not judge by the rest
+        assert!(broker_targets("127.0.0.1:9999,b:notaport", 9092).is_empty());
+        assert!(broker_targets("127.0.0.1:9999,:9094", 9092).is_empty());
+    }
+
+    /// A broker list whose second broker answers is not "refused" because the first is: the
+    /// second entry once lost its address to the first one's scheme.
+    #[tokio::test]
+    async fn a_list_with_schemes_waits_for_the_broker_that_answers() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = l.local_addr().unwrap().port();
+        let closed = {
+            let c = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            c.local_addr().unwrap().port()
+        };
+        let list = format!("PLAINTEXT://127.0.0.1:{closed},PLAINTEXT://127.0.0.1:{open}");
+        assert!(!all_refused(&broker_targets(&list, 9092)).await);
+        let only_closed = format!("PLAINTEXT://127.0.0.1:{closed}");
+        assert!(all_refused(&broker_targets(&only_closed, 9092)).await);
+    }
+
+    /// A call that finishes quickly opens no probe connection: each one is a line in the
+    /// broker's log.
+    #[tokio::test]
+    async fn a_quick_call_is_not_probed() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let r = unless_refused(vec![("127.0.0.1".into(), port)], async { 1 }).await;
+        assert_eq!(r, Ok(1));
+        let accepted =
+            tokio::time::timeout(std::time::Duration::from_millis(600), l.accept()).await;
+        assert!(accepted.is_err(), "the quick call was probed");
+        // a slow one is: the probe connects while it runs
+        let probed = tokio::spawn(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(3), l.accept())
+                .await
+                .is_ok()
+        });
+        let r = unless_refused(
+            vec![("127.0.0.1".into(), port)],
+            tokio::time::sleep(std::time::Duration::from_millis(800)),
+        )
+        .await;
+        assert!(r.is_ok());
+        assert!(probed.await.unwrap(), "the slow call was not probed");
+    }
+
+    /// A refused port fails at once with the probe's words, not after the client's 10-15 s of
+    /// retries ending in "timed out" / "host is unreachable".
+    #[tokio::test]
+    async fn a_refused_port_is_said_at_once_and_an_open_one_is_left_to_the_client() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = l.local_addr().unwrap().port();
+        let closed = {
+            let c = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            c.local_addr().unwrap().port()
+        };
+        let began = std::time::Instant::now();
+        let r = unless_refused(
+            vec![("127.0.0.1".into(), closed)],
+            tokio::time::sleep(std::time::Duration::from_secs(30)),
+        )
+        .await;
+        assert_eq!(r.unwrap_err(), refused_chain());
+        assert!(began.elapsed() < std::time::Duration::from_secs(2));
+        assert!(!all_refused(&[("127.0.0.1".into(), open)]).await);
+        // one address that accepts is enough to wait for the client
+        assert!(!all_refused(&[("127.0.0.1".into(), closed), ("127.0.0.1".into(), open)]).await);
+        let r = unless_refused(vec![("127.0.0.1".into(), open)], async { 7 }).await;
+        assert_eq!(r, Ok(7));
+        assert_eq!(
+            crate::server::attempt::kind(&refused_chain(), false),
+            "connect"
+        );
+    }
 
     #[test]
     fn a_missing_key_and_an_empty_key_differ() {

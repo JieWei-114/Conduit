@@ -49,7 +49,12 @@ pub(crate) fn guide(panel: Option<&str>) -> Result<Value, String> {
                 .iter()
                 .any(|n| n.as_str().is_some_and(|n| n.eq_ignore_ascii_case(want)))
         })
-        .ok_or_else(|| format!("there is no panel {want}; the panels are HTTP, gRPC, WS/SSE, Webhook, DB, Redis, Kafka, Pulsar, Logs, Metrics, Config, Diag, Deploy, Commands, Utils, AI"))?;
+        .ok_or_else(|| {
+            format!(
+                "there is no panel {want}; the panels are {}",
+                panel_names().join(", ")
+            )
+        })?;
     let mut whole = p.clone();
     // the operations utils_run and recipe_prepare take, from the engine's own list
     if p["id"] == "utils" {
@@ -66,12 +71,22 @@ pub(crate) fn guide(panel: Option<&str>) -> Result<Value, String> {
     Ok(whole)
 }
 
+/// Every panel's name as its tab reads, from the guide.
+fn panel_names() -> Vec<String> {
+    GUIDE["panels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["name"].as_str().map(str::to_string))
+        .collect()
+}
+
 /// A field for the user to fill, and why.
 #[derive(Debug, Deserialize, serde::Serialize, schemars::JsonSchema)]
 pub(super) struct FieldNeed {
-    /// As the panel shows it: its label ("URL"), placeholder, or a row's name (a header's).
+    /// As the panel shows it: label, placeholder or a row's name.
     field: String,
-    /// One short line for the user: what to fill in.
+    /// One line: what to fill in.
     note: String,
 }
 
@@ -96,15 +111,10 @@ impl Conduit {
     ) -> Result<CallToolResult, McpError> {
         let r = guide(a.panel.as_deref());
         if r.is_ok() {
-            assistant::record(
-                "conduit_guide",
-                &match a.panel.as_deref() {
-                    Some(p) => format!("Read the guide to {p}"),
-                    None => "Read the guide to Conduit".into(),
-                },
-                true,
-                json!({ "panel": a.panel }),
-            );
+            assistant::record(&match a.panel.as_deref() {
+                Some(p) => format!("Read the guide to {p}"),
+                None => "Read the guide to Conduit".into(),
+            });
         }
         result(r)
     }
@@ -113,12 +123,7 @@ impl Conduit {
         description = "What the user saved, by name: DB, Redis, Kafka and Pulsar connections and whether you may read each; Logs, Config, Metrics, Deploy and CI sources; commands and recipes you may run (with parameters); the webhook capture URL; environments and their variable names (values only for non-secret ones). Never a URL, password or secret."
     )]
     async fn connections(&self) -> Result<CallToolResult, McpError> {
-        assistant::record(
-            "connections",
-            "Listed the saved connections and environments",
-            true,
-            json!({}),
-        );
+        assistant::record("Listed the saved connections and environments");
         result(Ok(assistant::connections()))
     }
 
@@ -129,20 +134,24 @@ impl Conduit {
         &self,
         Parameters(a): Parameters<FlagFieldsArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let detail = json!({ "panel": a.panel, "fields": a.fields });
         if a.fields.is_empty() && a.clear != Some(true) {
-            return refused(
-                "flag_fields",
-                "name at least one field to mark".into(),
-                detail,
-            );
+            return refused("flag_fields", "name at least one field to mark".into());
         }
         let id = match assistant::flag(&a.panel, json!(a.fields), a.clear == Some(true)) {
             Ok(id) => id,
-            Err(e) => return refused("flag_fields", e, detail),
+            Err(e) => return refused("flag_fields", e),
         };
         let names: Vec<&str> = a.fields.iter().map(|f| f.field.as_str()).collect();
         match assistant::result_of(&id, std::time::Duration::from_secs(5)).await {
+            // a panel the window has not: an error, naming the panels there are
+            Some(r) if r.get("error").is_some() => {
+                let why = format!(
+                    "there is no panel {:?}; the panels are {}",
+                    a.panel,
+                    panel_names().join(", ")
+                );
+                refused("flag_fields", why)
+            }
             Some(r) => {
                 let found = r["found"].as_array().map_or(0, Vec::len);
                 // listed in the inbox too, until the user is done with them
@@ -165,30 +174,20 @@ impl Conduit {
                         eprintln!("ai panel: marked fields not listed in the inbox ({e})");
                     }
                 }
-                assistant::record(
-                    "flag_fields",
-                    &format!(
-                        "Marked {} in {} for you: {}",
-                        counted(found, "field"),
-                        a.panel,
-                        names.join(", ")
-                    ),
-                    found > 0 || a.fields.is_empty(),
-                    detail,
-                );
+                assistant::record(&format!(
+                    "Marked {} in {} for you: {}",
+                    counted(found, "field"),
+                    a.panel,
+                    names.join(", ")
+                ));
                 result(Ok(r))
             }
             None => {
-                assistant::record(
-                    "flag_fields",
-                    &format!(
-                        "Asked to mark {} in {}: the window did not answer",
-                        names.join(", "),
-                        a.panel
-                    ),
-                    false,
-                    detail,
-                );
+                assistant::record(&format!(
+                    "Asked to mark {} in {}: the window did not answer",
+                    names.join(", "),
+                    a.panel
+                ));
                 result(Err(
                     "the window did not answer; it may be closed or busy".into()
                 ))

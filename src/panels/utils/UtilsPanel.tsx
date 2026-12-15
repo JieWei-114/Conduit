@@ -1,6 +1,7 @@
-import { opensslFor, randomText, type RandomFormat } from './random';
-import { useState } from 'react';
-import { Empty, LongField, PanelHead } from '../../components/ui';
+import { onOpenItem } from '../../lib/nav';
+import { MAX_RANDOM, opensslFor, randomText, sizeProblem, type RandomFormat } from './random';
+import { useEffect, useState } from 'react';
+import { Empty, LongField, PanelBoundary, PanelHead } from '../../components/ui';
 import { CopyButton } from '../../components/AttemptLog';
 import { useExample } from '../../hooks/useExample';
 import RecipeEditor from './RecipeEditor';
@@ -157,6 +158,9 @@ export default function UtilsPanel() {
   const [b64in, setB64in] = useState('');
   const [hexin, setHexin] = useState('');
   const [urlin, setUrlin] = useState('');
+  // a tool opened from ⌘K (a recipe opens its tool, then the editor picks it)
+  useEffect(() => onOpenItem('utils-tool', (id) => NAV.some((n) => n.id === id) && setSel(id as Tool)));
+  useEffect(() => onOpenItem('recipe', () => setSel('recipe')));
   const [jsonin, setJsonin] = useState('');
   const [ts, setTs] = useState('');
   const [tsUnit, setTsUnit] = useState<TimeUnit | 'auto'>('auto');
@@ -168,13 +172,19 @@ export default function UtilsPanel() {
   const [randSize, setRandSize] = useState('32');
   const [randoms, setRandoms] = useState<string[]>([]);
   const [randError, setRandError] = useState('');
+  const randProblem = sizeProblem(randSize, randFormat.startsWith('password'));
+  // made here, not inside the state update: a value that cannot be made says why on the page
+  // instead of failing while the panel draws (which took the whole panel down)
   const makeRandom = () => {
+    if (randProblem) return;
+    let value: string;
     try {
-      setRandoms((r) => [randomText(randFormat, Number(randSize)), ...r].slice(0, 20));
-      setRandError('');
+      value = randomText(randFormat, Number(randSize));
     } catch (e) {
-      setRandError(`The size is ${(e as Error).message}.`);
+      return setRandError(`Not generated: ${(e as Error).message}.`);
     }
+    setRandError('');
+    setRandoms((r) => [value, ...r].slice(0, 20));
   };
 
   // one moment for every relative time on screen in this render
@@ -250,6 +260,9 @@ export default function UtilsPanel() {
           {title('recipe')}
           <RecipeEditor starter={starter} prepared={prepared} />
         </div>
+
+        {/* one tool that fails to draw says so in its place; the panel and the recipe stay */}
+        <PanelBoundary key={sel} tool name={NAV.find((t) => t.id === sel)?.label ?? 'Utils'}>
 
         {sel === 'jwt' && (
           <>
@@ -517,8 +530,20 @@ export default function UtilsPanel() {
               <label htmlFor="rand-size" className="m-0">
                 {randFormat.startsWith('password') ? 'Characters' : 'Bytes'}
               </label>
-              <input id="rand-size" className="w-xs" inputMode="numeric" value={randSize} onChange={(e) => setRandSize(e.target.value.replace(/[^0-9]/g, ''))} onKeyDown={(e) => e.key === 'Enter' && makeRandom()} />
-              <button className="btn-primary" onClick={makeRandom}>
+              <input
+                id="rand-size"
+                className="w-xs"
+                // text, not a number field: kept as typed (the reason beside it names anything else)
+                // and never changed by the scroll wheel
+                inputMode="numeric"
+                spellCheck={false}
+                value={randSize}
+                aria-invalid={!!randProblem}
+                aria-describedby="rand-size-why"
+                onChange={(e) => setRandSize(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && makeRandom()}
+              />
+              <button className="btn-primary" disabled={!!randProblem} title={randProblem || undefined} onClick={makeRandom}>
                 Generate
               </button>
               {randoms.length > 0 && (
@@ -527,13 +552,17 @@ export default function UtilsPanel() {
                 </button>
               )}
             </div>
-            {opensslFor(randFormat, Number(randSize) || 0) && (
+            {!randProblem && opensslFor(randFormat, Number(randSize) || 0) && (
               <div className="hint">
                 The same as <code className="mono">{opensslFor(randFormat, Number(randSize) || 0)}</code>
                 {randFormat === 'hex' && Number(randSize) === 32 ? ': a 256-bit key or secret.' : '.'}
               </div>
             )}
-            {randError && <div className="hint text-bad">{randError}</div>}
+            {(randProblem || randError) && (
+              <div id="rand-size-why" className="hint text-bad" role="alert">
+                {randProblem || randError}
+              </div>
+            )}
             {randoms.length > 0 ? (
               <div className="mt-3">
                 <CopyOut value={randoms.join('\n')} />
@@ -548,7 +577,15 @@ export default function UtilsPanel() {
             {title('uuid')}
             <div className="hint mb-2">From <code className="mono">crypto.randomUUID()</code>, the browser's cryptographically secure generator.</div>
             <div className="inline">
-              <button className="btn-primary" onClick={() => setUuids((u) => [crypto.randomUUID(), ...u].slice(0, 20))}>Generate</button>
+              <button
+                className="btn-primary"
+                onClick={() => {
+                  const id = crypto.randomUUID();
+                  setUuids((u) => [id, ...u].slice(0, 20));
+                }}
+              >
+                Generate
+              </button>
               {uuids.length > 0 && (
                 <button className="btn-ghost btn-danger" onClick={() => setUuids([])}>Clear</button>
               )}
@@ -562,6 +599,7 @@ export default function UtilsPanel() {
             )}
           </>
         )}
+        </PanelBoundary>
         </div>
       </div>
     </div>

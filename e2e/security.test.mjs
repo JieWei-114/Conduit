@@ -67,6 +67,10 @@ const API = [
   ['POST', '/api/ai/result'],
   ['GET', '/api/ai/events'],
   ['GET', '/api/ai-panel/tasks'],
+  // reads and writes Claude Code's own files, and starts a server's command
+  ['GET', '/api/claude/inventory'],
+  ['POST', '/api/claude/toggle'],
+  ['POST', '/api/claude/check'],
   ['POST', '/api/webhook/config'],
   // reads any file the user can: only Conduit's own window may ask
   ['GET', '/api/logs/file?path=/etc/hosts'],
@@ -96,6 +100,8 @@ const API = [
   ['POST', '/api/kafka/group-lag'],
   ['POST', '/api/pulsar/consume-open'],
   ['GET', '/api/pulsar/consume?id=x'],
+  // the one WebSocket every stream of the window rides
+  ['GET', '/api/streams'],
 ];
 
 describe('1. Only Conduit’s own window can use the API', () => {
@@ -225,17 +231,44 @@ describe('1. Only Conduit’s own window can use the API', () => {
   });
 
   it('refuses a WebSocket opened by another web site, even with the key', async () => {
-    const r = await c.raw('/api/ws/proxy?target=ws://127.0.0.1:1', {
-      headers: {
-        cookie: `conduit_session=${c.session}`,
-        origin: 'https://attacker.com',
-        connection: 'Upgrade',
-        upgrade: 'websocket',
-        'sec-websocket-version': '13',
-        'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
-      },
-    });
-    assert.equal(r.status, 403, `the upgrade answered ${r.status}`);
+    // the WebSocket proxy, and the socket that carries every stream (a channel there is any API
+    // request, so it is guarded like the API itself)
+    for (const path of ['/api/ws/proxy?target=ws://127.0.0.1:1', '/api/streams']) {
+      const r = await c.raw(path, {
+        headers: {
+          cookie: `conduit_session=${c.session}`,
+          origin: 'https://attacker.com',
+          connection: 'Upgrade',
+          upgrade: 'websocket',
+          'sec-websocket-version': '13',
+          'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        },
+      });
+      assert.equal(r.status, 403, `${path}: the upgrade answered ${r.status}`);
+    }
+  });
+
+  it('carries on the streams socket only API requests, as the socket’s caller, never one a channel forges', async () => {
+    const ws = new WebSocket(`ws://localhost:${c.port}/api/streams`, { headers: { cookie: `conduit_session=${c.session}` } });
+    await new Promise((ok, fail) => ((ws.onopen = ok), (ws.onerror = fail)));
+    const heads = new Map();
+    ws.onmessage = (e) => {
+      if (typeof e.data !== 'string') return;
+      const m = JSON.parse(e.data);
+      if (m.t === 'head') heads.set(m.ch, m.status);
+    };
+    const open = (ch, path, headers = {}) => ws.send(JSON.stringify({ op: 'open', ch, path, headers }));
+    // not the API (the page, the MCP endpoint), and not the socket itself
+    open(1, '/');
+    open(2, '/mcp');
+    open(3, '/api/streams');
+    // a channel cannot swap in another origin or cookie: it is the window asking, or nothing
+    open(4, '/api/store', { origin: 'https://attacker.com', cookie: 'conduit_session=forged', 'sec-fetch-site': 'cross-site' });
+    const end = Date.now() + 5000;
+    while (heads.size < 4 && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+    ws.close();
+    assert.deepEqual([heads.get(1), heads.get(2), heads.get(3)], [400, 400, 400]);
+    assert.equal(heads.get(4), 200, 'the window’s own cookie and origin were not the ones used');
   });
 
   it('refuses anything that came through a tunnel or a proxy, even with the key', async () => {
@@ -346,6 +379,58 @@ describe('3. The AI assistant: its token, and only what the user marked', () => 
       const r = await c.raw('/mcp', { method: 'POST', headers: { ...mcpHeaders, authorization: `Bearer ${tok}`, ...h }, body: MCP_INIT });
       assert.ok(r.status === 403 || r.status === 401, `${JSON.stringify(h)} answered ${r.status}`);
     }
+  });
+
+  // what Claude Code's hooks call: the MCP token instead of the window's key, and nothing else
+  it('lets only the token reach the hooks\' routes, from this machine and no web page, and no other path through them', async () => {
+    const tok = await c.token();
+    const t = (await c.api('/api/ai-panel/tasks', { method: 'POST', body: { title: 'HOOK-MARKER task' } })).json.value;
+    await c.api(`/api/ai-panel/tasks/${t.id}`, { method: 'PATCH', body: { status: 'in_progress', handoff: 'Next: HOOK-NEXT' } });
+    const hook = JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', cwd: '/nowhere' });
+    const tries = [
+      {},
+      { authorization: `Bearer ${'0'.repeat(tok.length)}` },
+      { authorization: tok },
+      { cookie: `conduit_session=${c.session}` }, // the window's key is not the hooks'
+    ];
+    for (const h of tries) {
+      const now = await c.raw('/api/ai/now?format=text', { headers: h });
+      assert.equal(now.status, 401, `now accepted ${JSON.stringify(h)}`);
+      assert.ok(!now.text.includes('HOOK-MARKER'));
+      const ev = await c.raw('/api/ai/event?format=text', { method: 'POST', headers: { 'content-type': 'application/json', ...h }, body: hook });
+      assert.equal(ev.status, 401, `event accepted ${JSON.stringify(h)}`);
+    }
+    // another host name, another site, a tunnel: refused before the token is looked at
+    for (const h of [{ host: `attacker.com:${c.port}` }, { origin: 'https://attacker.com' }, { 'sec-fetch-site': 'cross-site' }, { 'x-forwarded-for': '203.0.113.9' }]) {
+      const r = await c.raw('/api/ai/now?format=text', { headers: { authorization: `Bearer ${tok}`, ...h } });
+      assert.ok(r.status === 403 || r.status === 401, `${JSON.stringify(h)} answered ${r.status}`);
+      assert.ok(!r.text.includes('HOOK-MARKER'));
+    }
+    // the exception is these two paths exactly: a variant needs the window's key like any route
+    for (const path of ['/api/ai/now/', '/api/ai//now', '/api/ai/%6eow', '/api/ai/now/../events', '/api/ai/events', '/api/ai/result']) {
+      const r = await c.raw(path, { headers: { authorization: `Bearer ${tok}` } });
+      assert.ok(r.status === 401 || !String(r.headers['content-type'] ?? '').includes('json'), `${path} answered ${r.status}`);
+      assert.ok(!r.text.includes('HOOK-MARKER'), `${path} gave the tasks`);
+    }
+    // with the token: what get would give, and nothing for an agent's token without get
+    const ok = await c.raw('/api/ai/now?format=text', { headers: { authorization: `Bearer ${tok}` } });
+    assert.equal(ok.status, 200);
+    assert.match(ok.text, /HOOK-MARKER task/);
+    await c.api('/api/ai-panel/agents', { method: 'POST', body: { name: 'Hook reader', description: 'no get', tools: ['inbox_list'] } });
+    const agentTok = (await c.api('/api/ai-panel/rules/tokens', { method: 'POST', body: { name: 'hook reader', agent: 'Hook reader' } })).json.value.token;
+    const agent = await c.raw('/api/ai/now?format=text', { headers: { authorization: `Bearer ${agentTok}` } });
+    assert.equal(agent.status, 403);
+    assert.ok(!agent.text.includes('HOOK-MARKER'));
+    // a body that is no hook's input, or a huge one, is refused without harm
+    const junk = await c.raw('/api/ai/event', { method: 'POST', headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' }, body: '{"hook_event_name":"Stop"}' });
+    assert.equal(junk.status, 400);
+    const huge = await c.raw('/api/ai/event', { method: 'POST', headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' }, body: JSON.stringify({ hook_event_name: 'SessionEnd', cwd: 'x'.repeat(200_000) }) });
+    assert.equal(huge.status, 413);
+    // a secret in a task's handoff is masked on the way to the hook, as to the assistant
+    await c.api(`/api/ai-panel/tasks/${t.id}`, { method: 'PATCH', body: { handoff: 'Next: log in with password: Xk9$mPq2wZ!vB7' } });
+    const masked = await c.raw('/api/ai/now', { headers: { authorization: `Bearer ${tok}` } });
+    assert.ok(!masked.text.includes('Xk9$mPq2wZ!vB7'), masked.text);
+    await c.api(`/api/ai-panel/tasks/${t.id}`, { method: 'PATCH', body: { status: 'done' } });
   });
 
   it('never sends the token over HTTP: the connect command reads it from its file', async () => {
@@ -625,8 +710,12 @@ describe('3. The AI assistant: its token, and only what the user marked', () => 
   });
 
   it('survives a tool call too large to take, and keeps answering', async () => {
-    const r = await c.mcp('task_add', { title: 'x'.repeat(5 * 1024 * 1024) });
-    assert.ok(r.error, 'a 5 MB task was taken');
+    // answered 413, never a reset: the rest of the body is read before the answer (5 MB once
+    // failed now and then with `write ECONNRESET`; 20 MB did so 4 times in 10)
+    for (const mb of [5, 20, 20, 20]) {
+      const r = await c.mcp('task_add', { title: 'x'.repeat(mb * 1024 * 1024) });
+      assert.ok(r.error && r.status === 413 && /too large/.test(r.text), `a ${mb} MB task: ${r.status} ${r.text.slice(0, 200)}`);
+    }
     assert.equal((await c.api('/api/ai-panel/tasks')).status, 200, 'the server stopped answering');
     assert.equal((await c.mcp('task_list')).error, false);
   });

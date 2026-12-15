@@ -106,7 +106,7 @@ impl Failure {
         self.chain().join(": ")
     }
 
-    fn invalid(msg: impl Into<String>) -> Self {
+    pub(crate) fn invalid(msg: impl Into<String>) -> Self {
         Failure::Invalid(vec![msg.into()])
     }
 
@@ -124,7 +124,17 @@ impl Failure {
 
 impl From<redis::RedisError> for Failure {
     fn from(e: redis::RedisError) -> Self {
-        let chain = crate::server::attempt::chain(&e);
+        let mut chain = crate::server::attempt::chain(&e);
+        if e.kind() == redis::ErrorKind::AuthenticationFailed {
+            // the client's own words ("Password authentication failed- AuthenticationFailed")
+            // name its error type; the server's reply to AUTH is all it means
+            for c in &mut chain {
+                if c.ends_with("- AuthenticationFailed") {
+                    *c = AUTH_REFUSED.into();
+                }
+            }
+            return Failure::Reply(chain);
+        }
         if e.kind() == redis::ErrorKind::InvalidClientConfig {
             Failure::Invalid(chain)
         } else if e.is_io_error()
@@ -138,6 +148,9 @@ impl From<redis::RedisError> for Failure {
         }
     }
 }
+
+/// A refused AUTH, as the cause line says it (the client keeps no more of the server's reply).
+pub const AUTH_REFUSED: &str = "the server refused AUTH";
 
 /// `raw` with a `redis://` scheme when it has none.
 pub fn normalize(raw: &str) -> String {

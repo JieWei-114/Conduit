@@ -131,12 +131,14 @@ export class History {
       .map((i) => ({ t: this.times[i], v: s.values[i] }));
   }
 
-  /** The latest scrape's value of a series, if that scrape had it. */
+  /** The latest scrape's value of a series, if that scrape had it: NaN when the series itself
+   *  said NaN (a summary with nothing observed), undefined when the scrape did not have it (a gap
+   *  is NaN in the ring too, told apart by when the series was last seen). */
   last(key: string): number | undefined {
     const s = this.series.get(key);
     if (!s || !this.len) return undefined;
-    const v = s.values[(this.next - 1 + this.cap) % this.cap];
-    return Number.isNaN(v) ? undefined : v;
+    const slot = (this.next - 1 + this.cap) % this.cap;
+    return s.seen === this.times[slot] ? s.values[slot] : undefined;
   }
 
   /** Start keeping a series this ring did not have, with the values `points` give for the

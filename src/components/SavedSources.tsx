@@ -1,7 +1,7 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { SaveAs } from './SaveAs';
 import { AiReadToggle } from './ui';
-import { useArmedConfirm } from '../hooks/useArmedConfirm';
+import { confirmLabel, useArmedConfirm } from '../hooks/useArmedConfirm';
 
 /** The saved-sources pieces Metrics, Config and Logs share (and Diag's saved boards): the list
  *  kept under one key, the bar to open, save and delete one with its "AI can read" box, and the
@@ -148,7 +148,7 @@ export function SavedBar<F extends object>({
           onBlur={confirm.disarm}
           onMouseLeave={confirm.disarm}
         >
-          {confirm.showsArmed(picked) ? 'Click again to delete' : 'Delete'}
+          {confirm.showsArmed(picked) ? confirmLabel('delete') : 'Delete'}
         </button>
       </div>
       {current && aiHint && <AiReadToggle name={current.name} checked={!!current.aiRead} onChange={(on) => sources.setAiRead(current.name, on)} hint={aiHint(current)} />}

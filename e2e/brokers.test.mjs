@@ -11,6 +11,7 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { launchBrowser, service, startConduit } from './lib/conduit.mjs';
+import { cleanUp, deleteKafkaGroups, deleteKafkaTopics, deletePulsarTopics } from './lib/brokers.mjs';
 
 const KAFKA = service('KAFKA');
 const PULSAR = service('PULSAR');
@@ -20,13 +21,24 @@ const unproven = (name, what) => `NOT VERIFIED: ${what} (set CONDUIT_E2E_${name}
 
 let c;
 let browser;
+// what the tests create on the brokers, deleted at the end so runs leave nothing behind: only
+// these names (all `e2e_<pid>_…`), never a group or topic someone else made on the same broker,
+// such as the conduit-… groups of an installed Conduit connected to the sandbox
+const made = { kafkaTopics: new Set(), kafkaGroups: new Set(), pulsarTopics: new Set() };
 before(async () => {
   c = await startConduit();
   browser = await launchBrowser();
 });
 after(async () => {
-  await browser?.close();
-  await c?.stop();
+  await cleanUp([
+    ['browser', async () => browser?.close()],
+    // stopped before the groups go: its readers are then no longer members
+    ['Conduit', async () => c?.stop()],
+    // each step runs even when one before it failed, so a busy group cannot strand the topics
+    KAFKA && ['Kafka groups', () => deleteKafkaGroups(KAFKA, [...made.kafkaGroups])],
+    KAFKA && ['Kafka topics', () => deleteKafkaTopics(KAFKA, [...made.kafkaTopics])],
+    PULSAR && ['Pulsar topics', () => deletePulsarTopics(ADMIN, [...made.pulsarTopics])],
+  ]);
 });
 
 /**
@@ -93,6 +105,7 @@ const until = async (check, ms = 15000) => {
 describe('Kafka', { skip: !KAFKA && unproven('KAFKA', 'the Kafka panel against a broker') }, () => {
   const topic = `${T}-k`;
   const cfg = { brokers: KAFKA };
+  made.kafkaTopics.add(topic);
   const produce = async (body) => {
     const r = await c.api('/api/kafka/produce', { method: 'POST', body: { ...cfg, topic, ...body } });
     assert.ok(r.json?.ok, `produce: ${r.text.slice(0, 300)}`);
@@ -146,6 +159,7 @@ describe('Kafka', { skip: !KAFKA && unproven('KAFKA', 'the Kafka panel against a
 
   it('reads a topic created after it connected, from its first record', async () => {
     const later = `${T}-later`;
+    made.kafkaTopics.add(later);
     const events = [];
     const reading = stream('kafka', { cfg, topic: later }, (e) => {
       events.splice(0, events.length, ...e);
@@ -161,6 +175,7 @@ describe('Kafka', { skip: !KAFKA && unproven('KAFKA', 'the Kafka panel against a
 
   it('lists consumer groups and measures their lag without joining them', async () => {
     const group = `${T}-group`;
+    made.kafkaGroups.add(group);
     // a group that read two records and committed them
     await stream('kafka', { cfg, topic, group, confirmJoin: true, commit: true, start: 'earliest' }, (e) => records(e).length >= 2, 30000);
     // auto-commit runs every few seconds; the group is then left
@@ -172,7 +187,11 @@ describe('Kafka', { skip: !KAFKA && unproven('KAFKA', 'the Kafka panel against a
       'the group never committed',
     );
     const groups = await c.api('/api/kafka/groups', { method: 'POST', body: cfg });
-    assert.ok(groups.json.groups.some((g) => g.name === group), JSON.stringify(groups.json.groups.map((g) => g.name)));
+    const listed = groups.json.groups.find((g) => g.name === group);
+    assert.ok(listed, JSON.stringify(groups.json.groups.map((g) => g.name)));
+    // with no live members its topics are the ones it committed on, not none
+    assert.deepEqual(listed.topics, [topic], JSON.stringify(listed));
+    assert.equal(listed.topicsFrom, 'committed');
     const lag = await c.api('/api/kafka/group-lag', { method: 'POST', body: { ...cfg, group, topics: [topic] } });
     const p0 = lag.json.partitions.find((p) => p.topic === topic && p.partition === 0);
     assert.equal(p0.lag, p0.high - p0.committed, JSON.stringify(p0));
@@ -193,33 +212,60 @@ describe('Kafka', { skip: !KAFKA && unproven('KAFKA', 'the Kafka panel against a
     // a tab saved with "From beginning" starts at the earliest
     assert.equal(await panel.getByLabel('Start at').inputValue(), 'earliest');
     await panel.getByLabel('Start at').selectOption('offset');
-    await panel.getByLabel('Partition', { exact: true }).last().fill('0');
-    await panel.getByLabel('Offset', { exact: true }).fill('2');
+    await panel.getByLabel('Partition to start in').fill('0');
+    await panel.getByLabel('Offset to start at').fill('2');
     await panel.getByRole('button', { name: 'Connect', exact: true }).click();
     await panel.getByText(/partition 0 from offset 2/).waitFor({ timeout: 20000 });
     await panel.locator('.feed-item', { hasText: 'offset 2' }).first().waitFor({ timeout: 20000 });
     assert.equal(await panel.locator('.feed-item', { hasText: 'offset 0' }).count(), 0, 'read before the offset asked for');
+    // a filter nothing matches says so instead of leaving the feed blank
+    await panel.getByLabel('Filter records').fill('nothing-has-this');
+    await panel.getByText('No records match').waitFor();
+    await panel.getByLabel('Filter records').fill('');
+    await panel.getByRole('button', { name: 'Disconnect' }).click();
+    // the background-streaming hint is for a live tab only
+    assert.equal(await panel.getByText('Other tabs keep streaming in the background.').count(), 0);
+    // connecting again from another offset is a session of its own: the old records are gone
+    await panel.getByLabel('Offset to start at').fill('3');
+    await panel.getByRole('button', { name: 'Connect', exact: true }).click();
+    await panel.getByText(/partition 0 from offset 3/).waitFor({ timeout: 20000 });
+    await panel.locator('.feed-item', { hasText: 'offset 3' }).first().waitFor({ timeout: 20000 });
+    assert.equal(await panel.locator('.feed-item', { hasText: 'offset 2 ' }).count(), 0, 'records of the earlier session were kept');
     await panel.getByRole('button', { name: 'Disconnect' }).click();
 
     await panel.getByRole('tab', { name: 'Groups' }).click();
     await panel.getByRole('button', { name: 'Load groups' }).click();
     await panel.getByRole('cell', { name: `${T}-group`, exact: true }).waitFor({ timeout: 20000 });
+    // its TOPICS cell names what it committed on, though it has no members
+    await panel.getByRole('row', { name: new RegExp(`${T}-group`) }).getByText(topic).waitFor();
     await panel.getByRole('row', { name: new RegExp(`${T}-group`) }).getByRole('button', { name: 'Lag' }).click();
     await panel.getByText(/total \d+/).waitFor({ timeout: 20000 });
+    // another tab, then back: the groups and the lag are still the connection's
+    await panel.getByRole('tab', { name: 'Consume' }).click();
+    await panel.getByRole('tab', { name: 'Groups' }).click();
+    assert.equal(await panel.getByText('No groups loaded yet').count(), 0);
+    await panel.getByText(new RegExp(`Lag of ${T}-group`)).waitFor();
 
     // the saved connection's name says production: Publish asks twice
     await panel.getByLabel('Saved connections').selectOption('prod-orders');
     await panel.getByRole('tab', { name: 'Publish' }).click();
-    await panel.getByLabel('Value').fill('checked twice');
+    // a header line without a colon blocks Publish instead of being left out
+    await panel.getByLabel('Headers').fill('trace-id: 1\nbroken');
+    await panel.getByText('Header line 2 has no colon: write it as name: value.').first().waitFor();
+    assert.ok(await panel.getByRole('button', { name: 'Publish', exact: true }).isDisabled());
+    await panel.getByLabel('Headers').fill('trace-id: 1');
+    // a long value shows its start and opens whole in a dialog, as a DB cell does
+    await panel.getByLabel('Value').fill(`checked twice ${'x'.repeat(20000)}`);
     await panel.getByRole('button', { name: 'Publish', exact: true }).click();
-    await panel.getByRole('button', { name: 'Confirm publish' }).waitFor();
+    const confirm = panel.getByRole('button', { name: `Click again to publish on ${KAFKA}` });
+    await confirm.waitFor();
     assert.equal(await panel.getByText(/Published · partition/).count(), 0, 'published on the first click');
     await page.waitForTimeout(700);
-    await panel.getByRole('button', { name: 'Confirm publish' }).click();
+    await confirm.click();
     await panel.getByText(/Published · partition/).waitFor({ timeout: 20000 });
     // deleting the saved connection asks twice too
     await panel.getByRole('button', { name: 'Delete', exact: true }).click();
-    await panel.getByRole('button', { name: 'Confirm delete' }).waitFor();
+    await panel.getByRole('button', { name: 'Click again to delete' }).waitFor();
     assert.deepEqual(page.errors, []);
     await page.context().close();
   });
@@ -231,6 +277,7 @@ describe('Pulsar', { skip: !PULSAR && unproven('PULSAR', 'the Pulsar panel again
 
   it('streams by a ticket, a binary payload included', async () => {
     const topic = `persistent://public/default/${T}-p`;
+    made.pulsarTopics.add(topic);
     const events = [];
     const reading = stream('pulsar', { conn, topic }, (e) => {
       events.splice(0, events.length, ...e);
@@ -252,8 +299,9 @@ describe('Pulsar', { skip: !PULSAR && unproven('PULSAR', 'the Pulsar panel again
   it('lists, peeks and measures a partitioned topic once, by its own name', async () => {
     const name = `${T}-parts`;
     const topic = `persistent://public/default/${name}`;
-    const made = await fetch(`${ADMIN}/admin/v2/persistent/public/default/${name}/partitions`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: '3' });
-    assert.ok(made.ok, `could not make the topic: ${made.status}`);
+    made.pulsarTopics.add(topic);
+    const created = await fetch(`${ADMIN}/admin/v2/persistent/public/default/${name}/partitions`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: '3' });
+    assert.ok(created.ok, `could not make the topic: ${created.status}`);
     for (let i = 0; i < 6; i++) {
       const r = await c.api('/api/pulsar/produce', { method: 'POST', body: { conn, topic, payload: `m${i}`, key: `k${i}` } });
       assert.ok(r.json?.ok, r.text);
@@ -295,7 +343,93 @@ describe('Pulsar', { skip: !PULSAR && unproven('PULSAR', 'the Pulsar panel again
     await panel.getByLabel('Deliver after (ms)').fill('soon');
     await panel.getByText('Deliver after is a whole number of milliseconds, or blank.').first().waitFor();
     assert.ok(await panel.getByRole('button', { name: 'Publish', exact: true }).isDisabled());
+    await panel.getByLabel('Deliver after (ms)').fill('');
+    // a properties line without a colon is flagged, never silently dropped
+    await panel.getByLabel('Properties').fill('source: conduit\nno colon here');
+    await panel.getByText('Properties line 2 has no colon: write it as name: value.').first().waitFor();
+    assert.ok(await panel.getByRole('button', { name: 'Publish', exact: true }).isDisabled());
+    // a service URL without its scheme is said as it is typed
+    await panel.getByLabel('Service URL').fill('notaurl');
+    await panel.getByText(/A service URL starts with/).waitFor();
+    await panel.getByLabel('Service URL').fill(PULSAR);
     assert.deepEqual(page.errors, []);
     await page.context().close();
+  });
+
+  it('peeks fewer messages than asked without an error, with their properties, a long one opened whole', async () => {
+    const topic = `persistent://public/default/${T}-few`;
+    made.pulsarTopics.add(topic);
+    const long = `long ${'y'.repeat(6000)}`;
+    const r = await c.api('/api/pulsar/produce', { method: 'POST', body: { conn, topic, payload: long, properties: { trace: 't-1' } } });
+    assert.ok(r.json?.ok, r.text);
+    // the API: one message where five were asked is all there is, said as a note, not a failure
+    const peek = await c.api('/api/pulsar/peek', { method: 'POST', body: { ...admin, topic, position: 'latest', count: 5 } });
+    assert.ok(peek.json?.ok, peek.text);
+    assert.equal(peek.json.messages.length, 1);
+    assert.equal(peek.json.messages[0].properties.trace, 't-1', 'peek lacks the properties Consume shows');
+    assert.equal(peek.json.warning, null);
+    assert.match(peek.json.note, /Only 1 message is retained, fewer than the 5 asked/);
+    assert.ok(!peek.text.includes('Stacktrace'), peek.text.slice(0, 300));
+
+    await c.seed({
+      'conduit.pulsar.last.v1': { name: '', serviceUrl: PULSAR, authType: 'none' },
+      'conduit.pulsar.adminUrl.v1': ADMIN,
+      'conduit.pulsar.tabs.v1': { tabs: [{ id: 1, topic }], activeId: 1 },
+    });
+    const page = await c.page(browser, { tab: 'Pulsar' });
+    const panel = page.getByRole('tabpanel', { name: 'Pulsar' });
+    await panel.getByRole('tab', { name: 'Peek' }).click();
+    await panel.getByRole('button', { name: 'Peek', exact: true }).click();
+    await panel.getByText(/Only 1 message is retained/).waitFor({ timeout: 20000 });
+    await panel.getByText('1 message peeked', { exact: true }).waitFor();
+    await panel.getByText(/"trace":"t-1"/).waitFor();
+    // the start of the value, and the whole of it in a dialog with Copy
+    assert.equal(await panel.locator('.feed-item').getByText(long, { exact: true }).count(), 0, 'the long value was shown whole');
+    await panel.getByRole('button', { name: /Show all/ }).click();
+    const dialog = page.getByRole('dialog', { name: 'Message value' });
+    await dialog.getByText(long, { exact: true }).waitFor();
+    // on top of the page, not clipped inside the feed row it was opened from
+    const box = await dialog.boundingBox();
+    const onTop = await page.evaluate(({ x, y }) => !!document.elementFromPoint(x, y)?.closest('[role="dialog"]'), { x: box.x + box.width / 2, y: box.y + 20 });
+    assert.ok(onTop, 'the value dialog is hidden behind or clipped by the page');
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached' });
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  });
+});
+
+describe('a refused broker port', () => {
+  // a port nothing listens on: bound and released, so it refuses
+  const refusedPort = async () => {
+    const net = await import('node:net');
+    const s = net.createServer();
+    await new Promise((r) => s.listen(0, '127.0.0.1', r));
+    const port = s.address().port;
+    await new Promise((r) => s.close(r));
+    return port;
+  };
+
+  it('fails at once with the probe’s diagnosis, Kafka and Pulsar alike', async () => {
+    const port = await refusedPort();
+    for (const [path, body] of [
+      ['/api/kafka/topics', { brokers: `127.0.0.1:${port}` }],
+      ['/api/pulsar/produce', { conn: { serviceUrl: `pulsar://127.0.0.1:${port}`, authType: 'none' }, topic: 'persistent://public/default/x', payload: 'x' }],
+    ]) {
+      const began = Date.now();
+      const r = await c.api(path, { method: 'POST', body });
+      const took = Date.now() - began;
+      assert.equal(r.json?.ok, false, r.text);
+      assert.ok(took < 5000, `${path} took ${took} ms on a refused port`);
+      assert.match(r.json.error, /refused the connection/, r.json.error);
+      assert.match(r.json.detail.probe.tcp.error, /connection refused/);
+      assert.ok(!r.json.detail.hints.some((h) => /unreachable/.test(h)), JSON.stringify(r.json.detail.hints));
+    }
+  });
+
+  it('says a Pulsar service URL needs pulsar:// or pulsar+ssl://', async () => {
+    const r = await c.api('/api/pulsar/produce', { method: 'POST', body: { conn: { serviceUrl: 'notaurl', authType: 'none' }, topic: 't', payload: 'x' } });
+    assert.equal(r.json?.ok, false);
+    assert.match(r.json.error, /pulsar:\/\/ or pulsar\+ssl:\/\//, r.json.error);
   });
 });

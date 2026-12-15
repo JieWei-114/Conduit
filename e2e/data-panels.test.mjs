@@ -4,14 +4,19 @@
 // environment names the service (see e2e/README.md); the webhook part needs nothing.
 //
 //   CONDUIT_E2E_POSTGRES  postgres://user:pw@127.0.0.1:5432/db
+//   CONDUIT_E2E_MYSQL     mysql://root:pw@127.0.0.1:3306/db
+//   CONDUIT_E2E_CLICKHOUSE http://default@127.0.0.1:8123/default
 //   CONDUIT_E2E_MONGO     mongodb://127.0.0.1:27017/db?directConnection=true
 //   CONDUIT_E2E_REDIS     redis://127.0.0.1:6379
 
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { launchBrowser, service, startConduit } from './lib/conduit.mjs';
 
 const PG = service('POSTGRES');
+const MY = service('MYSQL');
+const CH = service('CLICKHOUSE');
 const MONGO = service('MONGO');
 const REDIS = service('REDIS');
 const T = `e2e_panels_${process.pid}`;
@@ -101,7 +106,8 @@ describe('Webhook', () => {
 
   it('carries the first part of a long body, the whole on request, and opens a call in HTTP', async () => {
     const big = JSON.stringify({ items: Array.from({ length: 2000 }, (_, i) => ({ i, name: `item-${i}` })), tail: 'deep-needle' });
-    await hook('/big', { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'k-secret' }, body: big });
+    // credentials under names only the window's list knows (`key`, `x-webhook-key`)
+    await hook('/big?key=qk-secret', { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'k-secret', 'x-webhook-key': 'wk-secret' }, body: big });
     const list = (await c.api('/api/webhook/list')).json;
     const hit = list.captured.find((h) => h.path === '/big');
     assert.equal(hit.bodyPreview, true);
@@ -123,7 +129,46 @@ describe('Webhook', () => {
     await row.getByRole('button', { name: 'Send to HTTP' }).click();
     const http = page.getByRole('tabpanel', { name: 'HTTP' });
     await http.getByText('Opened in a new tab').waitFor({ timeout: 5000 });
-    assert.match(await http.getByLabel('URL', { exact: true }).inputValue(), /localhost\/big$/);
+    // the receiver's own address, never the Host the caller named (127.0.0.1 here), marked as the
+    // placeholder to change; the path and query as they arrived
+    const url = await http.getByLabel('URL', { exact: true }).inputValue();
+    assert.equal(url, `http://localhost:${c.receiverPort}/big`);
+    await http.getByText(/is where the webhook call arrived/).waitFor();
+    // a credential header goes on with its value, never the mask
+    const headers = await http.getByLabel('Headers', { exact: true }).inputValue();
+    assert.match(headers, /x-api-key: k-secret/);
+    assert.match(headers, /x-webhook-key: wk-secret/);
+    assert.ok(!headers.includes('•••'), headers);
+    // sent (back to the receiver) and kept in History and the draft: none of its credentials is
+    // written to the data file, each moved to the keychain
+    await http.getByRole('button', { name: 'Send', exact: true }).click();
+    await http.locator('.status').first().waitFor({ timeout: 10000 });
+    await page.waitForTimeout(1500);
+    const { readFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const file = readFileSync(join(c.dir, 'conduit-data.json'), 'utf8');
+    assert.ok(file.includes('/big'), 'the tab and History are saved');
+    for (const s of ['k-secret', 'wk-secret', 'qk-secret']) assert.ok(!file.includes(s), `${s} is in the data file`);
+    // reloaded, the tab still says its address is the receiver's
+    await page.reload();
+    await page.getByRole('tab', { name: 'HTTP', exact: true }).click();
+    await page.getByRole('tabpanel', { name: 'HTTP' }).getByText(/is where the webhook call arrived/).waitFor({ timeout: 5000 });
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  });
+
+  it('shows an escaped separator in a path as escaped, and sends the path on exactly as it came', async () => {
+    await hook('/odd%3Fq/a%2Fb/%E8%AE%A2', { method: 'POST', body: 'x' });
+    const page = await c.page(browser, { tab: 'Webhook' });
+    const panel = page.getByRole('tabpanel', { name: 'Webhook' });
+    // `%3F` and `%2F` stay escaped (never read as a query or a separator); the text is decoded
+    const row = panel.locator('.feed-item', { hasText: '/odd%3Fq/a%2Fb/订' });
+    await row.waitFor({ timeout: 5000 });
+    await row.getByRole('button', { name: 'Send to HTTP' }).click();
+    const http = page.getByRole('tabpanel', { name: 'HTTP' });
+    await http.getByText('Opened in a new tab').waitFor({ timeout: 5000 });
+    assert.equal(await http.getByLabel('URL', { exact: true }).inputValue(), `http://localhost:${c.receiverPort}/odd%3Fq/a%2Fb/%E8%AE%A2`);
+    assert.equal(await http.getByRole('textbox', { name: 'key 1' }).inputValue(), '', 'no part of the path became a query');
     assert.deepEqual(page.errors, []);
     await page.context().close();
   });
@@ -138,6 +183,33 @@ describe('Webhook', () => {
     // with look-back, the wait gives the latest such call, as its description says
     const w = await c.mcp('watch', { source: 'webhook', contains: '/ai-', look_back_seconds: 60, timeout_seconds: 1 });
     assert.equal(w.json.message.path, '/ai-two', w.text);
+  });
+
+  it('captures at the URL as shown, decodes a gzip body and a Chinese path, and keeps a long query to its card', async () => {
+    const page = await c.page(browser, { tab: 'Webhook' });
+    const panel = page.getByRole('tabpanel', { name: 'Webhook' });
+    // the exact capture URL the panel shows (ending in /) answers and is captured
+    const shown = await panel.getByLabel('Capture URL').inputValue();
+    assert.equal(shown, `http://localhost:${c.receiverPort}/api/webhook/in/`);
+    const res = await fetch(shown.replace('localhost', '127.0.0.1') + '?tag=as-shown', { method: 'POST', body: 'x' });
+    // answered by the saved response (an earlier test saved 202), not a 404
+    assert.equal(res.status, 202);
+    const { gzipSync } = await import('node:zlib');
+    await hook('/%E8%AE%A2%E5%8D%95?tag=zh', { method: 'POST', headers: { 'content-encoding': 'gzip' }, body: gzipSync('{"gz":"decoded-here"}') });
+    await hook(`/long?token=${'t'.repeat(5000)}`, { method: 'GET' });
+    const list = (await c.api('/api/webhook/list')).json.captured;
+    assert.ok(list.some((h) => h.path === '/' && h.rawQuery === 'tag=as-shown'));
+    const zh = panel.locator('.feed-item', { hasText: '/订单' });
+    await zh.getByText('decoded-here').waitFor({ timeout: 5000 });
+    await zh.getByText(/gzip-compressed: shown decoded/).waitFor();
+    // a 5000-character value does not stretch the card over several screens
+    const long = panel.locator('.feed-item', { hasText: '/long' });
+    await long.waitFor();
+    const height = await long.evaluate((el) => el.getBoundingClientRect().height);
+    assert.ok(height < 400, `the card is ${height}px tall`);
+    await long.getByRole('button', { name: 'Show long values' }).waitFor();
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
   });
 });
 
@@ -228,6 +300,12 @@ describe('DB on MongoDB', { skip: !MONGO && 'set CONDUIT_E2E_MONGO to run it' },
     await q({ command: { insert: T, documents: [{ _id: 1, a: 'x', b: 1 }, { _id: 2, a: 'y', b: 2 }, { _id: 3, a: 'z', b: 3 }] } });
     const out = await q({ collection: T, pipeline: [{ $match: {} }, { $out: `${T}_out` }] });
     assert.equal(out.json.ok, true, out.text);
+    // what it wrote is said, not "0 rows · Nothing matched"
+    assert.equal(out.json.affected, 3, out.text);
+    assert.match(out.json.wrote, new RegExp(`^\\$out wrote about 3 documents to ${T}_out`));
+    const merged = await q({ collection: T, pipeline: [{ $match: { _id: 1 } }, { $merge: { into: `${T}_out` } }] });
+    assert.equal(merged.json.affected, null, merged.text);
+    assert.match(merged.json.wrote, /which now holds about 3 documents/);
     assert.equal((await q({ command: { count: `${T}_out` } })).json.rows[0].n, 3);
     const find = await q({ collection: T, filter: {}, sort: { _id: 1 }, skip: 1, projection: { a: 1 } });
     assert.deepEqual(find.json.rows, [{ _id: 2, a: 'y' }, { _id: 3, a: 'z' }], find.text);
@@ -236,16 +314,150 @@ describe('DB on MongoDB', { skip: !MONGO && 'set CONDUIT_E2E_MONGO to run it' },
   });
 });
 
+describe('DB without a server', () => {
+  it('offers the example of the driver picked, and keeps what is typed into a masked URL', async () => {
+    await c.seed({ 'conduit.db.tabs.v1': { tabs: [{ id: 1, form: { driver: 'postgres', url: '', query: '' } }], activeId: 1 }, 'conduit.db.conns.v1': [] });
+    const page = await c.page(browser, { tab: 'DB' });
+    const db = page.getByRole('tabpanel', { name: 'DB' });
+    await db.getByLabel('Driver').selectOption('mongodb');
+    await db.getByText('For a local MongoDB try').waitFor();
+    await db.getByRole('button', { name: 'Fill in this example' }).click();
+    assert.equal(await db.getByLabel('Driver').inputValue(), 'mongodb');
+    assert.match(await db.locator('textarea[aria-label="Query"]:visible').inputValue(), /buildInfo/);
+
+    // revealing a masked URL selects it all, unless a key came first: the select-all would
+    // otherwise land on what the user already typed
+    await db.getByLabel('Connection URL').fill('mongodb://u:secret@127.0.0.1:1/test');
+    await db.locator('textarea[aria-label="Query"]:visible').click();
+    const url = db.getByLabel('Connection URL');
+    assert.match(await url.inputValue(), /••••/);
+    const sel = await url.evaluate(async (el) => {
+      el.focus();
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      await new Promise((r) => setTimeout(r, 100));
+      return [el.selectionStart, el.selectionEnd, el.value.length];
+    });
+    assert.ok(!(sel[0] === 0 && sel[1] === sel[2]), `still selected all: ${sel}`);
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  });
+});
+
+describe('DB on MySQL', { skip: !MY && 'set CONDUIT_E2E_MYSQL to run it' }, () => {
+  const sql = (query) => c.api('/api/db/query', { method: 'POST', body: { driver: 'mysql', url: MY, query } });
+  after(async () => {
+    await sql(`drop procedure if exists ${T}_rows`);
+    await sql(`drop table if exists ${T}_tx`);
+    await sql(`drop table if exists ${T}_my`);
+  });
+
+  // a CALL once showed "0 rows affected · Ran 2 statements" and lost its procedure's rows
+  it("shows a procedure's rows for a CALL, and a failed script's transaction as rolled back", async () => {
+    assert.equal((await sql(`create procedure ${T}_rows() begin select 'from the procedure' as s; end`)).json.ok, true);
+    const called = await sql(`call ${T}_rows()`);
+    assert.deepEqual([called.json.rows, called.json.note ?? null], [[{ s: 'from the procedure' }], null], called.text);
+    const then = await sql(`call ${T}_rows(); select 2 as n`);
+    assert.deepEqual(then.json.rows, [{ n: 2 }], then.text);
+    assert.match(then.json.note, /^Ran 2 statements; this is the last one's result/);
+
+    // the hint once said the INSERT "stays written", but the closed connection rolled it back
+    await sql(`create table ${T}_tx (n int)`);
+    const failed = await sql(`begin; insert into ${T}_tx values (1); selec 1`);
+    assert.equal(failed.json.ok, false, failed.text);
+    const hints = failed.json.detail.hints;
+    assert.ok(hints.some((h) => /rolled back the script's open transaction/.test(h)), failed.text);
+    assert.ok(!hints.some((h) => /each committed as it ran/.test(h)), failed.text);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.deepEqual((await sql(`select count(*) as c from ${T}_tx`)).json.rows, [{ c: 0 }]);
+  });
+
+  it('shows the last statement of a script, says how many ran, and how sure it is that a query writes', async () => {
+    await c.seed({ 'conduit.db.conns.v1': [{ name: 'myp', driver: 'mysql', url: MY }], 'conduit.db.tabs.v1': { tabs: [{ id: 1, form: { driver: 'mysql', url: MY, query: '' } }], activeId: 1 } });
+    const page = await c.page(browser, { tab: 'DB' });
+    const db = page.getByRole('tabpanel', { name: 'DB' });
+    const query = db.locator('textarea[aria-label="Query"]:visible');
+    await query.fill(`create table ${T}_my (n int); insert into ${T}_my values (1), (2); select count(*) as c from ${T}_my`);
+    await db.getByText('This changes data (3 statements): Run asks once more.').waitFor();
+    await db.locator('button:visible', { hasText: /^Run$/ }).click();
+    await page.waitForTimeout(700);
+    await db.getByRole('button', { name: /^Click again to run 3 statements on 127\.0\.0\.1:\d+\// }).click();
+    await db.getByText(/^Ran 3 statements; this is the last one's result/).waitFor({ timeout: 10000 });
+    assert.equal(await db.locator('table.data-table td').first().textContent(), '2');
+
+    // a typo is not called a change, only something it could not tell is a read
+    await query.fill('SELEC 1');
+    await db.getByText('Could not tell that this only reads ("SELEC"): Run asks once more.').waitFor();
+
+    // the timeout takes 1 to 1800 seconds, and is kept on the server too
+    const timeout = db.getByLabel('Timeout');
+    await timeout.fill('0');
+    await db.getByText('Timeout is 1 to 1800 seconds (half an hour).').waitFor();
+    assert.equal(await db.locator('button:visible', { hasText: /^Run$/ }).isDisabled(), true);
+    await timeout.fill('1');
+    await query.fill('select sleep(5) as s');
+    await db.locator('button:visible', { hasText: /^Run$/ }).click();
+    await page.waitForTimeout(700);
+    await db.getByRole('button', { name: /^Click again to run/ }).click();
+    await db.getByText(/Stopped after 1 s/).first().waitFor({ timeout: 10000 });
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  });
+
+  it('scrolls a wide result sideways on a phone, exports CSV Excel reads as UTF-8, and says what a reload did not keep', async () => {
+    await c.seed({ 'conduit.db.conns.v1': [{ name: 'myp', driver: 'mysql', url: MY }], 'conduit.db.tabs.v1': { tabs: [{ id: 1, form: { driver: 'mysql', url: MY, query: '' } }], activeId: 1 } });
+    const page = await c.page(browser, { tab: 'DB', width: 375, height: 740 });
+    const db = page.getByRole('tabpanel', { name: 'DB' });
+    const cols = Array.from({ length: 8 }, (_, i) => `concat('张三 ', repeat('x', 40)) as wide_column_${i}`).join(', ');
+    await db.locator('textarea[aria-label="Query"]:visible').fill(`select ${cols}`);
+    await db.locator('button:visible', { hasText: /^Run$/ }).click();
+    const table = db.locator('table.data-table');
+    await table.waitFor({ timeout: 10000 });
+    const m = await table.evaluate((t) => ({
+      cell: t.querySelector('tbody td').getBoundingClientRect().height,
+      wide: t.parentElement.scrollWidth > t.parentElement.clientWidth,
+      page: document.documentElement.scrollWidth,
+    }));
+    assert.ok(m.cell < 40, `a value broke over lines: ${m.cell}px`);
+    assert.ok(m.wide, 'the result does not scroll sideways');
+    assert.ok(m.page <= 375, `the page scrolls sideways: ${m.page}`);
+
+    const [download] = await Promise.all([page.waitForEvent('download'), db.getByRole('button', { name: 'Export CSV' }).click()]);
+    const bytes = await readFile(await download.path());
+    assert.deepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf], 'no UTF-8 byte order mark');
+    assert.match(bytes.toString('utf8'), /张三/);
+
+    await page.waitForTimeout(1500);
+    await page.reload();
+    await db.getByText(/The last Run here \(.*\): 1 row\. Rows are not kept after Conduit restarts/).waitFor({ timeout: 10000 });
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  });
+});
+
+describe('DB on ClickHouse', { skip: !CH && 'set CONDUIT_E2E_CLICKHOUSE to run it' }, () => {
+  const sql = (query) => c.api('/api/db/query', { method: 'POST', body: { driver: 'clickhouse', url: CH, query } });
+  after(async () => sql(`drop table if exists ${T}_ch`));
+
+  it('tells a CREATE and an INSERT by what they wrote, not as a SELECT that matched nothing', async () => {
+    const created = await sql(`create table ${T}_ch (n UInt32) engine = Memory`);
+    assert.equal(created.json.affected, 0, created.text);
+    const inserted = await sql(`insert into ${T}_ch values (1), (2), (3)`);
+    assert.equal(inserted.json.affected, 3, inserted.text);
+    const empty = await sql(`select n from ${T}_ch where n > 9`);
+    assert.deepEqual([empty.json.affected, empty.json.columns], [null, ['n']], empty.text);
+  });
+});
+
 describe('Redis', { skip: !REDIS && 'set CONDUIT_E2E_REDIS to run it' }, () => {
   const cmd = (args) => c.api('/api/redis/cmd', { method: 'POST', body: { url: REDIS, args } });
   const key = `${T}:session`;
   after(async () => {
-    await cmd(['DEL', key, `${T}:big`, `${T}:q`]);
+    await cmd(['DEL', key, `${T}:big`, `${T}:q`, `${T}:s`, `${T}:n:1`, `${T}:n:2`, `${T}:n:10`, `${T}:n:100`]);
   });
 
-  /** The Redis panel on the sandbox server. */
-  const open = async () => {
-    const page = await c.page(browser, { tab: 'Redis' });
+  /** The Redis panel on the sandbox server; `watch(page)` listens from its first request on. */
+  const open = async (watch) => {
+    const page = await c.page(browser, { tab: 'Redis', watch });
     const r = page.getByRole('tabpanel', { name: 'Redis' });
     await r.getByLabel('Host').fill(REDIS);
     return { page, r };
@@ -300,7 +512,7 @@ describe('Redis', { skip: !REDIS && 'set CONDUIT_E2E_REDIS to run it' }, () => {
     await r.getByLabel('Commands', { exact: true }).fill(`BLPOP ${T}:q 0\nPING`);
     await r.getByRole('button', { name: 'Run', exact: true }).click();
     await page.waitForTimeout(700);
-    await r.getByRole('button', { name: /^Run BLPOP/ }).click();
+    await r.getByRole('button', { name: /^Click again to run BLPOP on / }).click();
     await page.waitForTimeout(500);
     await r.getByRole('button', { name: 'Cancel' }).click();
     await r.getByText(/Cancelled: 0 of 2 commands ran/).waitFor({ timeout: 5000 });
@@ -320,16 +532,27 @@ describe('Redis', { skip: !REDIS && 'set CONDUIT_E2E_REDIS to run it' }, () => {
   });
 
   it('subscribes without the URL in the stream address, and the assistant cannot read past the bounds', async () => {
-    const { page, r } = await open();
-    await r.getByRole('tab', { name: 'Pub / Sub' }).click();
+    // the stream rides the window's WebSocket: what it opens is a channel's path, sent as a frame
     const streams = [];
-    page.on('request', (q) => q.url().includes('/api/redis/subscribe') && q.method() === 'GET' && streams.push(q.url()));
+    const { page, r } = await open((p) =>
+      p.on('websocket', (ws) =>
+        ws.on('framesent', (f) => {
+          try {
+            const m = JSON.parse(f.payload);
+            if (m.op === 'open' && m.path.startsWith('/api/redis/subscribe')) streams.push(m.path + JSON.stringify(m.headers ?? {}) + (m.body ?? ''));
+          } catch {
+            /* a binary frame */
+          }
+        }),
+      ),
+    );
+    await r.getByRole('tab', { name: 'Pub / Sub' }).click();
     await r.getByLabel('Channels to subscribe to').fill(`${T}-ch`);
     await r.getByRole('button', { name: 'Connect' }).click();
     await r.getByText(`Listening on ${T}-ch`).waitFor({ timeout: 5000 });
     await cmd(['PUBLISH', `${T}-ch`, 'hello-sub']);
     await r.getByText('hello-sub').waitFor({ timeout: 5000 });
-    assert.ok(streams.length && streams.every((u) => !u.includes('redis%3A') && /token=/.test(u)), streams.join(' '));
+    assert.ok(streams.length && streams.every((u) => !/redis(%3A|:)/i.test(u) && /token=/.test(u)), streams.join(' '));
     await page.context().close();
 
     await c.seed({ 'conduit.redis.conns.v3': [{ name: 'rr', host: '', port: '', password: '', db: '', url: REDIS, aiRead: true }] });
@@ -339,5 +562,92 @@ describe('Redis', { skip: !REDIS && 'set CONDUIT_E2E_REDIS to run it' }, () => {
     assert.ok(mget.error && /more than 1048576/.test(mget.text), mget.text);
     const enc = await c.mcp('redis_read', { connection: 'rr', command: ['OBJECT', 'ENCODING', key] });
     assert.equal(enc.error, false, enc.text);
+  });
+  it('refuses a quote left open, names every database for FLUSHALL, and lets go of a deleted key', async () => {
+    await cmd(['SET', key, 'v']);
+    const { page, r } = await open();
+    await r.getByRole('tab', { name: 'Commands' }).click();
+    const box = r.getByLabel('Commands', { exact: true });
+    const run = r.getByRole('button', { name: 'Run', exact: true });
+    await box.fill(`PING\nSET ${T}:q "unterminated`);
+    await r.getByText('Invalid argument(s) on line 2: the double quote at column').waitFor();
+    assert.ok(await run.isDisabled(), 'a line redis-cli refuses is never sent');
+    // FLUSHALL clears every database whatever the URL says: the second click says so (never given)
+    await r.getByLabel('Host').fill(`${REDIS}/3`);
+    await box.fill('FLUSHALL');
+    await run.click();
+    await r.getByRole('button', { name: /^Click again to run FLUSHALL on every database of 127\.0\.0\.1:\d+$/ }).waitFor();
+    await r.getByText('FLUSHALL empties every database on the server').waitFor();
+    await box.fill('');
+    // Delete key: Target key lets go of it
+    await r.getByLabel('Host').fill(REDIS);
+    await r.getByLabel('Key or prefix').fill(key);
+    await r.getByRole('button', { name: 'Scan' }).click();
+    await r.getByRole('tab', { name: 'Commands' }).click();
+    assert.equal(await r.getByLabel('Target key').inputValue(), key);
+    await r.getByRole('tab', { name: 'Value' }).click();
+    await r.getByRole('button', { name: 'Delete key' }).click();
+    await page.waitForTimeout(700);
+    await r.getByRole('button', { name: 'Click again to delete' }).click();
+    await r.getByText(`Deleted ${key}`).waitFor({ timeout: 5000 });
+    await r.getByRole('tab', { name: 'Commands' }).click();
+    assert.equal(await r.getByLabel('Target key').inputValue(), '', 'a deleted key is no target');
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  });
+
+  it('sorts numbers in key names as numbers, adds stream entries, and says a refused password in words', async () => {
+    for (const n of ['1', '2', '10', '100']) await cmd(['SET', `${T}:n:${n}`, n]);
+    await cmd(['XADD', `${T}:s`, '*', 'a', '1']);
+    const { page, r } = await open();
+    await r.getByLabel('Key or prefix').fill(`${T}:n:`);
+    await r.getByRole('button', { name: 'Scan' }).click();
+    await r.getByText('4 entries under').waitFor({ timeout: 5000 });
+    const names = await r.locator('.keyrow .kname').allTextContents();
+    assert.deepEqual(names, ['1', '2', '10', '100']);
+    await r.getByLabel('Key or prefix').fill(`${T}:s`);
+    await r.getByRole('button', { name: 'Scan' }).click();
+    await r.getByLabel('Field 1', { exact: true }).fill('order');
+    await r.getByLabel('Value 1', { exact: true }).fill('42');
+    await r.getByRole('button', { name: '+ Field' }).click();
+    await r.getByLabel('Field 2', { exact: true }).fill('state');
+    await r.getByLabel('Value 2', { exact: true }).fill('paid');
+    await r.getByRole('button', { name: 'XADD' }).click();
+    await r.getByText(/^Added entry \d+-\d+$/).waitFor({ timeout: 5000 });
+    const entries = (await cmd(['XRANGE', `${T}:s`, '-', '+'])).json.reply;
+    assert.deepEqual(entries.at(-1)[1], ['order', '42', 'state', 'paid']);
+    // the stream's header is not drawn in the error colour
+    const [head, bad, pink] = await r.locator('#redis-view-value .status').first().evaluate((el) => {
+      const probe = (c) => {
+        const s = document.createElement('span');
+        s.style.color = c;
+        document.body.append(s);
+        const v = getComputedStyle(s).color;
+        s.remove();
+        return v;
+      };
+      return [getComputedStyle(el).color, probe('var(--bad)'), probe('var(--pink)')];
+    });
+    assert.ok(head !== bad && head !== pink, `stream header ${head}`);
+    // a password the server refuses: in words, the URL masked as in DB
+    await r.getByLabel('Password').fill('wrong-pass');
+    await r.getByRole('button', { name: 'Ping' }).click();
+    await r.getByText(/Authentication failed: this server has no password set|Authentication failed: the server did not accept the password/).waitFor({ timeout: 5000 });
+    assert.equal(await r.getByText('AuthenticationFailed').count(), 0);
+    await r.getByText(':••••@').waitFor();
+    await page.context().close();
+  });
+
+  it('picks the saved connection again after a reload, with its AI can read switch', async () => {
+    await c.seed({ 'conduit.redis.conns.v3': [{ name: 'sandbox', host: REDIS, port: '', password: '', db: '', url: REDIS }] });
+    const { page, r } = await open();
+    await r.getByLabel('Saved connections').selectOption('sandbox');
+    await r.getByText('AI can read').first().waitFor();
+    await page.reload();
+    const again = page.getByRole('tabpanel', { name: 'Redis' });
+    await page.getByRole('tab', { name: 'Redis', exact: true }).click();
+    assert.equal(await again.getByLabel('Saved connections').inputValue(), 'sandbox');
+    await again.getByText('AI can read').first().waitFor();
+    await page.context().close();
   });
 });

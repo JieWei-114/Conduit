@@ -3,16 +3,20 @@ import { useFlash } from '../../hooks/useFlash';
 import { CopyButton } from '../../components/AttemptLog';
 import { Empty, PanelHead, SavedStart, Section } from '../../components/ui';
 import { LS_COMMANDS, RegisteredCommandPicker, SavedBar, loadJson as load, placeholders, useRegistered, useSavedSources, type Registered } from '../../components/SavedSources';
-import { downloadText } from '../../lib/share';
+import { downloadText, isSensitiveHeader } from '../../lib/share';
 import { filterOf, parseLine, type Level, type Parsed } from './logParse';
 import { parseJson, stringifyJson } from '../../lib/json';
 import { KubeFields } from '../../components/KubeTarget';
 import { OPEN_LOG } from '../../lib/nav';
 import { localInputToMs, msToLocalInput } from '../../lib/feed';
-import { sinceSeconds, slsWindowProblem } from './logSource';
+import { keptParams, reopensByItself, sinceSeconds, slsWindowProblem } from './logSource';
+import { StreamSource } from '../../lib/streams';
+import { plural } from '../../lib/text';
 
 const LS_SOURCES = 'conduit.logs.sources.v1';
 const LS_FORM = 'conduit.logs.form.v1';
+/** The sources open in tabs and the one shown (not their lines), reopened after a reload. */
+const LS_OPEN = 'conduit.logs.open.v1';
 /** Lines each open source keeps; older ones drop off the top. */
 const LINES_MAX = 50_000;
 /** One row's height in the list, in px: rows are drawn only where they show. */
@@ -69,7 +73,12 @@ interface Row {
   err?: boolean;
   /** something about the source itself (it was rotated, a pod went away), not a line it printed */
   sys?: boolean;
+  /** the pod that wrote it, when a source follows every pod of a Deployment */
+  pod?: string;
 }
+
+/** A row as text: its pod in front when it has one, as `kubectl logs --prefix` writes it. */
+const rowText = (r: Row) => (r.pod ? `${r.pod} | ${r.text}` : r.text);
 
 interface Opened {
   key: string;
@@ -124,13 +133,21 @@ const SLS_WINDOWS: [string, string][] = [
   ['custom', 'Custom…'],
 ];
 
+/** Every offset from UTC a place keeps, in minutes: the whole hours from −12 to +14 and the
+ *  half and three-quarter ones (India +05:30, Nepal +05:45, Adelaide +09:30, Newfoundland −03:30…). */
+const OFFSETS = [
+  ...Array.from({ length: 27 }, (_, i) => (i - 12) * 60),
+  -570, -210, 210, 270, 330, 345, 390, 525, 570, 630, 765,
+].sort((a, b) => a - b);
+
 /** The zones a source's times may be written in, when they name none. */
 const ZONES: [string, string][] = [
   ['local', 'Local time (this Mac)'],
   ['0', 'UTC'],
-  ...Array.from({ length: 26 }, (_, i) => i - 12)
-    .filter((h) => h !== 0)
-    .map((h): [string, string] => [String(h * 60), `UTC${h > 0 ? '+' : '−'}${String(Math.abs(h)).padStart(2, '0')}:00`]),
+  ...OFFSETS.filter((m) => m !== 0).map((m): [string, string] => {
+    const a = Math.abs(m);
+    return [String(m), `UTC${m > 0 ? '+' : '−'}${String(Math.floor(a / 60)).padStart(2, '0')}:${String(a % 60).padStart(2, '0')}`];
+  }),
 ];
 
 /** Where a row sorts on the merged timeline: the time it is placed at, then its arrival order. */
@@ -190,7 +207,7 @@ export default function LogsPanel() {
   const [paused, setPaused] = useState<number | null>(null);
   const [selected, setSelected] = useState<Row | null>(null);
 
-  const streams = useRef(new Map<string, EventSource>());
+  const streams = useRef(new Map<string, StreamSource>());
   const pending = useRef(new Map<string, Row[]>());
   const frame = useRef(0);
   const seq = useRef(0);
@@ -253,13 +270,13 @@ export default function LogsPanel() {
       }),
     );
   };
-  const addRow = (key: string, text: string, at: number, err?: boolean, sys?: boolean) => {
+  const addRow = (key: string, text: string, at: number, err?: boolean, sys?: boolean, pod?: string) => {
     const list = pending.current.get(key) ?? [];
     const zone = openedNow.current.find((o) => o.key === key)?.form.zone ?? 'local';
     // a notice is placed at when it happened, and its text is never read for a time or a level
     const p: Parsed = sys ? { ts: null, level: null, message: text, fields: null } : parseLine(text, zone === 'local' ? 'local' : Number(zone));
     if (p.ts != null) lastTime.current.set(key, p.ts);
-    list.push({ n: seq.current++, src: key, at, t: sys ? at : (p.ts ?? lastTime.current.get(key) ?? null), text, p, err, sys });
+    list.push({ n: seq.current++, src: key, at, t: sys ? at : (p.ts ?? lastTime.current.get(key) ?? null), text, p, err, sys, pod });
     pending.current.set(key, list);
     if (!frame.current) frame.current = requestAnimationFrame(flushRows);
   };
@@ -316,7 +333,7 @@ export default function LogsPanel() {
       if (!r.ok) return update(key, { running: false, error: r.error });
       url = `/api/commands/stream?id=${encodeURIComponent(r.id)}`;
     }
-    const es = new EventSource(url);
+    const es = new StreamSource(url);
     streams.current.set(key, es);
     const end = (fields: Partial<Opened>) => {
       es.close();
@@ -335,7 +352,8 @@ export default function LogsPanel() {
     };
     es.addEventListener('line', (e) => {
       const d = data(e);
-      if (d && typeof d.text === 'string') addRow(key, d.text, d.at ?? Date.now(), d.stream === 'err');
+      // a Deployment's pod comes apart from its line, so the line's own JSON, level and time are read
+      if (d && typeof d.text === 'string') addRow(key, d.text, d.at ?? Date.now(), d.stream === 'err', false, typeof d.pod === 'string' ? d.pod : undefined);
     });
     // something about the source (rotated, a pod gone, a look that failed): a row of its own on
     // the timeline, so an earlier one is never replaced by a later one
@@ -434,6 +452,7 @@ export default function LogsPanel() {
     });
     setView(key);
     setPaused(null);
+    setRestored(null);
     following.current = true;
     void start(key, f, savedName);
   };
@@ -457,10 +476,68 @@ export default function LogsPanel() {
     flash(`Saved "${name}"`);
   };
 
+  // the tabs open, reopened after a reload: their lines were in memory only, so a file starts again
+  // from its last lines; a command, an SLS query or a pod waits for Restart (reopensByItself)
+  const [restored, setRestored] = useState<{ tabs: number; waiting: number } | null>(null);
+  const startNow = useRef(start);
+  startNow.current = start;
+  useEffect(() => {
+    const kept = load<{ tabs?: Pick<Opened, 'key' | 'label' | 'color' | 'saved' | 'form'>[]; view?: string }>(LS_OPEN, {});
+    const tabs = (kept.tabs ?? []).filter((t) => t && typeof t.key === 'string' && t.form && typeof t.form.kind === 'string');
+    if (!tabs.length) return;
+    const keyNumbers = tabs.map((t) => Number(t.key.slice(2))).filter((n) => Number.isFinite(n));
+    seq.current = Math.max(seq.current, ...keyNumbers.map((n) => n + 1));
+    colors.current = Math.max(colors.current, ...tabs.map((t) => (Number(t.color) || 0) + 1));
+    const registered = load<Registered[]>(LS_COMMANDS, []);
+    const all: Opened[] = tabs.map((t) => {
+      const form = { ...BLANK, ...t.form };
+      // a parameter left out of the save (its name says credential) has to be typed again
+      const reg = form.kind === 'command' ? registered.find((x) => x.name === form.command) : undefined;
+      const notKept = reg ? placeholders(reg.command).filter((p) => !(p in (form.params ?? {}))) : [];
+      const error = notKept.length
+        ? `${notKept.join(', ')} ${notKept.length === 1 ? 'was' : 'were'} not kept over the reload (a credential is never saved): open the command again from the form`
+        : undefined;
+      return { ...t, form, rows: [], dropped: 0, running: reopensByItself(form.kind), ...(error ? { error } : {}) };
+    });
+    setOpened(all);
+    openedNow.current = all;
+    if (kept.view && (kept.view === MERGED || all.some((o) => o.key === kept.view))) setView(kept.view);
+    for (const o of all) if (o.running) void startNow.current(o.key, o.form, o.saved);
+    setRestored({ tabs: all.length, waiting: all.filter((o) => !o.running).length });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const openKept = JSON.stringify(
+    opened.map(({ key, label, color, saved, form }) => ({
+      key,
+      label,
+      color,
+      saved,
+      form: form.kind === 'command' ? { ...form, params: keptParams(form.params, isSensitiveHeader) } : form,
+    })),
+  );
+  useEffect(() => {
+    try {
+      localStorage.setItem(LS_OPEN, JSON.stringify({ tabs: JSON.parse(openKept), view }));
+    } catch {
+      /* storage full or off: the tabs are simply not reopened */
+    }
+  }, [openKept, view]);
+
   // ---------- the view ----------
 
   const shown = opened.find((o) => o.key === view) ?? (view === MERGED ? null : opened[0] ?? null);
   const merged = view === MERGED;
+  // the line open below belongs to what is shown: another source's tab closes it (Merged, which
+  // holds every source's lines, keeps it)
+  const shownKey = shown?.key;
+  useEffect(() => {
+    setSelected((s) => (s && (merged || s.src === shownKey) ? s : null));
+  }, [shownKey, merged]);
+  // a line opened is brought into view: its detail sits under the list, often below the fold
+  const detailRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (selected) detailRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [selected?.n]);
   const colorOf = (key: string) => opened.find((o) => o.key === key)?.color ?? 0;
   const labelOf = (key: string) => opened.find((o) => o.key === key)?.label ?? key;
   const settledInclude = useSettled(include);
@@ -476,7 +553,7 @@ export default function LogsPanel() {
 
   const rows = useMemo(() => {
     // a notice about a source is shown whatever the level chips say: it explains the lines around it
-    const visible = all.filter((r) => (r.sys || !hidden.has(r.p.level ?? 'none')) && filter.test(r.text));
+    const visible = all.filter((r) => (r.sys || !hidden.has(r.p.level ?? 'none')) && filter.test(rowText(r)));
     // paused: the view stays as it was; what arrives since waits below
     return paused == null ? visible : visible.filter((r) => r.n < paused);
   }, [all, hidden, filter, paused]);
@@ -499,7 +576,7 @@ export default function LogsPanel() {
 
   const first = Math.max(0, Math.floor(scroll.top / ROW) - 20);
   const last = Math.min(rows.length, Math.ceil((scroll.top + scroll.height) / ROW) + 20);
-  const text = () => rows.map((r) => `${merged ? `[${labelOf(r.src)}] ` : ''}${r.sys ? '-- ' : ''}${r.text}`).join('\n');
+  const text = () => rows.map((r) => `${merged ? `[${labelOf(r.src)}] ` : ''}${r.sys ? '-- ' : ''}${rowText(r)}`).join('\n');
   const levelCounts = useMemo(() => {
     const c: Record<string, number> = {};
     for (const r of all) if (!r.sys) c[r.p.level ?? 'none'] = (c[r.p.level ?? 'none'] ?? 0) + 1;
@@ -815,9 +892,22 @@ export default function LogsPanel() {
           />
         ) : (
           <>
+            {restored && (
+              <div className="hint m-0 inline" role="note">
+                <span className="grow">
+                  Reopened {restored.tabs === 1 ? 'the tab' : `${restored.tabs} tabs`} open before the reload. Not kept: the lines shown before it (they were in memory only)
+                  {restored.waiting
+                    ? `; ${restored.waiting === 1 ? 'one waits' : `${restored.waiting} wait`} for Restart (a command, an SLS query or a pod is not opened again unasked)`
+                    : ''}.
+                </span>
+                <button className="btn-ghost btn-sm" onClick={() => setRestored(null)}>
+                  Dismiss
+                </button>
+              </div>
+            )}
             <div className="tabs" role="tablist" aria-label="Open logs">
               {opened.map((o) => (
-                <span key={o.key} className={`tab ${(shown?.key === o.key && !merged) ? 'active' : ''}`}>
+                <span key={o.key} role="presentation" className={`tab ${(shown?.key === o.key && !merged) ? 'active' : ''}`}>
                   <button role="tab" aria-selected={shown?.key === o.key && !merged} className="tab-name" onClick={() => setView(o.key)}>
                     <span className={`log-dot log-c${colorOf(o.key)}`} aria-hidden />
                     {o.label}
@@ -829,7 +919,7 @@ export default function LogsPanel() {
                 </span>
               ))}
               {opened.length > 1 && (
-                <span className={`tab ${merged ? 'active' : ''}`}>
+                <span role="presentation" className={`tab ${merged ? 'active' : ''}`}>
                   <button role="tab" aria-selected={merged} className="tab-name" onClick={() => setView(MERGED)}>
                     Merged
                   </button>
@@ -873,7 +963,7 @@ export default function LogsPanel() {
                   {shown.dropped > 0 && (
                     <>
                       <span className="sep">·</span>
-                      <span>{shown.dropped} older lines dropped</span>
+                      <span>{plural(shown.dropped, 'older line')} dropped</span>
                     </>
                   )}
                   <span className="grow" />
@@ -882,8 +972,12 @@ export default function LogsPanel() {
                       Stop
                     </button>
                   ) : (
-                    <button className="btn-ghost btn-sm" title="Start it again from the beginning: what it showed is cleared first" onClick={() => restart(shown.key)}>
-                      Restart
+                    <button
+                      className="btn-ghost btn-sm"
+                      title={shown.error ? 'Try to open it again' : 'Start it again from the beginning: what it showed is cleared first'}
+                      onClick={() => restart(shown.key)}
+                    >
+                      {shown.error ? 'Retry' : 'Restart'}
                     </button>
                   )}
                 </div>
@@ -925,7 +1019,7 @@ export default function LogsPanel() {
                 </button>
               ))}
               <span className="hint m-0">
-                {rows.length} of {all.length} lines
+                {rows.length} of {plural(all.length, 'line')}
               </span>
             </div>
 
@@ -972,15 +1066,17 @@ export default function LogsPanel() {
                     {merged && <span className={`log-src log-c${colorOf(r.src)}`}>{labelOf(r.src)}</span>}
                     {r.sys && <span className="log-lv">notice</span>}
                     {r.p.level && <span className={`log-lv log-lv-${r.p.level}`}>{r.p.level}</span>}
+                    {r.pod && <span className="log-pod">{r.pod}</span>}
                     <span className="log-msg">{r.p.message || ' '}</span>
                   </button>
                 ))}
               </div>
             </div>
             {selected && (
-              <div className="log-detail mt-2">
+              <div className="log-detail mt-2" ref={detailRef}>
                 <div className="inline">
                   <b>{merged ? labelOf(selected.src) : 'Line'}</b>
+                  {selected.pod && <span className="log-pod">{selected.pod}</span>}
                   <span className="hint m-0">
                     {selected.sys ? `a notice about the source, ${new Date(selected.at).toLocaleString()}` : selected.p.ts == null ? `says no time; arrived ${new Date(selected.at).toLocaleString()}` : `says ${new Date(selected.p.ts).toLocaleString()}`}
                   </span>

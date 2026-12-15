@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { randomText } from './random';
+import { randomText, sizeProblem } from './random';
 
 describe('random values', () => {
   it('gives n bytes in each encoding, as openssl rand does', () => {
@@ -26,5 +26,18 @@ describe('random values', () => {
 
   it('refuses a size it cannot give', () => {
     for (const n of [0, -1, 1.5, 5000]) expect(() => randomText('hex', n)).toThrow();
+  });
+});
+
+describe('the size typed for Random', () => {
+  it('says why 0, 5000 or nothing cannot be generated, so Generate stays off rather than failing', () => {
+    expect(sizeProblem('0', false)).toBe('0 bytes is out of range: from 1 to 4096.');
+    expect(sizeProblem('5000', true)).toBe('5000 characters is out of range: from 1 to 4096.');
+    expect(sizeProblem('', false)).toContain('from 1 to 4096');
+    expect(sizeProblem('32', false)).toBe('');
+    expect(sizeProblem('4096', false)).toBe('');
+    // typed as written, never read as another number
+    expect(sizeProblem('1e3', false)).toBe('1e3 is not a whole number of bytes: from 1 to 4096.');
+    expect(sizeProblem('16.5', true)).toBe('16.5 is not a whole number of characters: from 1 to 4096.');
   });
 });

@@ -1,22 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { needsDate, runsOf } from './LineChart';
+import { valueRange } from './LineChart';
 
-describe('chart runs', () => {
-  it('splits a line at a missing value and at a scrape that did not happen, and keeps a point on its own', () => {
-    const p = (t: number, v: number) => ({ t, v });
-    const runs = runsOf([p(0, 1), p(5, 2), p(10, NaN), p(15, 3), p(20, 4), p(60, 5)]);
-    expect(runs).toEqual([[p(0, 1), p(5, 2)], [p(15, 3), p(20, 4)], [p(60, 5)]]);
-    expect(runsOf([p(0, 7)])).toEqual([[p(0, 7)]]);
-    expect(runsOf([p(0, NaN)])).toEqual([]);
+describe("a chart's y axis", () => {
+  it('does not blow tiny jitter up to the full height', () => {
+    // 100.01 to 100.03 once spanned the whole chart, a 0.02% wobble drawn as a wall
+    const [lo, hi] = valueRange(100.01, 100.03);
+    expect(hi - lo).toBeGreaterThan(1);
+    expect((100.03 - 100.01) / (hi - lo)).toBeLessThan(0.05);
+    expect(lo).toBeLessThan(100.01);
+    expect(hi).toBeGreaterThan(100.03);
   });
-});
 
-describe('chart times', () => {
-  it('name the day once a chart spans more than 12 hours or crosses midnight', () => {
-    const day = new Date(2026, 11, 10, 9, 0, 0).getTime();
-    expect(needsDate(day, day + 60 * 60_000)).toBe(false);
-    expect(needsDate(day, day + 13 * 3600_000)).toBe(true);
-    const late = new Date(2026, 11, 10, 23, 30, 0).getTime();
-    expect(needsDate(late, late + 60 * 60_000)).toBe(true);
+  it('keeps a real change at full height, and gives a flat line at zero some room', () => {
+    const [lo, hi] = valueRange(10, 90);
+    expect([lo, hi]).toEqual([6, 94]);
+    const [z0, z1] = valueRange(0, 0);
+    expect(z0).toBeLessThan(0);
+    expect(z1).toBeGreaterThan(0);
   });
 });

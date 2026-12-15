@@ -1,6 +1,7 @@
 import { memo, useCallback, useMemo, useRef, useState } from 'react';
 import { useFlash } from '../../hooks/useFlash';
-import { useArmedConfirm } from '../../hooks/useArmedConfirm';
+import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
+import { csvFile, lastRunText, resultText, savedForm, timeoutProblem, TIMEOUT_DEFAULT_S, TIMEOUT_MAX_S, type Driver } from './dbText';
 import { mongoChange, sqlChange, targetOf } from '../../lib/queryChanges';
 import { SaveAs } from '../../components/SaveAs';
 import { rowKeyDown, rowTabIndex } from '../../lib/rowNav';
@@ -23,12 +24,13 @@ const LS_CONNS = 'conduit.db.conns.v1';
 const LS_HISTORY = 'conduit.db.history.v1';
 const HISTORY_MAX = 40;
 
-type Driver = 'postgres' | 'mysql' | 'mongodb' | 'clickhouse';
 
 interface DbForm {
   driver: Driver;
   url: string;
   query: string;
+  /** how long a Run may take, in seconds (1 to 1800) */
+  timeoutS: string;
 }
 interface SavedConn {
   name: string;
@@ -54,6 +56,7 @@ const PLACEHOLDER_URL: Record<Driver, string> = {
   mongodb: 'mongodb://user:pass@localhost:27017/mydb',
   clickhouse: 'http://user:pass@localhost:8123/mydb',
 };
+const DRIVER_NAME: Record<Driver, string> = { postgres: 'PostgreSQL', mysql: 'MySQL', mongodb: 'MongoDB', clickhouse: 'ClickHouse' };
 const PLACEHOLDER_QUERY: Record<Driver, string> = {
   postgres: 'SELECT * FROM users LIMIT 20',
   mysql: 'SELECT * FROM users LIMIT 20',
@@ -61,7 +64,7 @@ const PLACEHOLDER_QUERY: Record<Driver, string> = {
   clickhouse: 'SELECT * FROM events LIMIT 20',
 };
 
-const DEFAULTS: DbForm = { driver: 'postgres', url: '', query: '' };
+const DEFAULTS: DbForm = { driver: 'postgres', url: '', query: '', timeoutS: String(TIMEOUT_DEFAULT_S) };
 
 interface DbRes {
   ok: boolean;
@@ -77,6 +80,8 @@ interface DbRes {
   truncated?: boolean;
   /** how it ran, worth knowing ("no database in the URL: using test", a script's last result) */
   note?: string | null;
+  /** what a write that returns no rows did, when a count does not say it (MongoDB's $out, $merge) */
+  wrote?: string | null;
   /** Cancel stopped it */
   cancelled?: boolean;
   durationMs?: number;
@@ -110,19 +115,9 @@ interface SchemaOutcome {
 
 /** Rows the server hands back per query (and so the most a CSV export can hold). */
 const ROWS_CAP = 500;
-/** How long the server lets one query run before it stops it. */
-const QUERY_LIMIT_S = 60;
 const RUN_KEY = navigator.platform.includes('Mac') ? '⌘↵' : 'Ctrl↵';
 /** Ids for runs, so Cancel names the one to stop. */
 let runSeq = 0;
-
-/** What a query came to, in one line: "20 rows", "First 500 of 1234 rows", "3 rows affected". */
-function resultText(r: DbRes): string {
-  if (r.affected != null) return `${plural(r.affected, 'row')} affected`;
-  const n = r.rowCount ?? r.rows?.length ?? 0;
-  if (!r.truncated) return plural(n, 'row');
-  return r.totalRows != null ? `First ${n} of ${r.totalRows} rows` : `First ${n} rows, more not fetched`;
-}
 
 function resOutcome(r: DbRes): Outcome {
   return r.ok
@@ -176,6 +171,9 @@ interface DbTab {
    *  that connection is AI can read and the tab still runs on it, else only how it went. `query` is
    *  the text it prepared: a different query the user runs is not reported as its own */
   ai?: AiTag & { conn: string; query: string };
+  /** the last Run's outcome in a line, kept across a restart; its rows are not (they can be large
+   *  and hold anything), so a reopened tab says what it showed and offers to run it again */
+  lastRun?: { at: string; text: string };
 }
 function loadTabs(): { tabs: DbTab[]; activeId: number } {
   try {
@@ -183,8 +181,9 @@ function loadTabs(): { tabs: DbTab[]; activeId: number } {
     if (raw && Array.isArray(raw.tabs) && raw.tabs.length) {
       const tabs: DbTab[] = raw.tabs.map((t: any, i: number) => ({
         id: t.id ?? i + 1,
-        form: { ...DEFAULTS, ...(t.form ?? {}) },
+        form: savedForm(DEFAULTS, t.form),
         ...(typeof t.picked === 'string' ? { picked: t.picked } : {}),
+        ...(t.lastRun && typeof t.lastRun.at === 'string' && typeof t.lastRun.text === 'string' ? { lastRun: { at: t.lastRun.at, text: t.lastRun.text } } : {}),
       }));
       const activeId = tabs.some((t) => t.id === raw.activeId) ? raw.activeId : tabs[0].id;
       return { tabs, activeId };
@@ -193,21 +192,13 @@ function loadTabs(): { tabs: DbTab[]; activeId: number } {
     /* fall through */
   }
   const old = loadJson<Partial<DbForm>>(LS_FORM, {});
-  return { tabs: [{ id: 1, form: { ...DEFAULTS, ...old } }], activeId: 1 };
+  return { tabs: [{ id: 1, form: savedForm(DEFAULTS, old) }], activeId: 1 };
 }
 
 /** click a table name → a sensible default query for the driver, the name quoted as SQL needs */
 function queryForTable(driver: Driver, t: TableItem): string {
   if (driver === 'mongodb') return JSON.stringify({ collection: t.name, filter: {}, limit: 20 });
   return `SELECT * FROM ${t.ref} LIMIT 50`;
-}
-
-function toCsv(rows: Record<string, unknown>[], cols: string[]): string {
-  const esc = (v: unknown) => {
-    const s = v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
-    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-  };
-  return [cols.map(esc).join(','), ...rows.map((r) => cols.map((c) => esc(r[c])).join(','))].join('\n');
 }
 
 export default function DbPanel() {
@@ -271,7 +262,7 @@ export default function DbPanel() {
   const addTab = () => {
     const id = Math.max(0, ...tabs.map((t) => t.id)) + 1;
     // clone current connection so a new tab is ready to query the same DB
-    setTabs((ts) => [...ts, { id, form: { ...DEFAULTS, driver: form.driver, url: form.url } }]);
+    setTabs((ts) => [...ts, { id, form: { ...DEFAULTS, driver: form.driver, url: form.url, timeoutS: form.timeoutS } }]);
     setActiveId(id);
   };
   const closeTab = (id: number) => {
@@ -295,6 +286,13 @@ export default function DbPanel() {
 
   const [flashMsg, flash] = useFlash();
   const [urlFocus, setUrlFocus] = useState(false);
+  // the select-all that follows revealing a masked URL: dropped once the user types or moves the
+  // caret first, so it never swallows what they already typed
+  const revealSelect = useRef(0);
+  const dropRevealSelect = () => {
+    cancelAnimationFrame(revealSelect.current);
+    revealSelect.current = 0;
+  };
   const driverHist = hist.filter((h) => (h.driver ?? 'postgres') === form.driver);
 
   const loadTables = async () => {
@@ -370,8 +368,9 @@ export default function DbPanel() {
   now.current = { tabs, conns };
   // whether the assistant sees what a tab's query returns: its saved connection, as the tab runs it now
   const aiReads = (t: DbTab) => !!t.ai && now.current.conns.some((c) => c.name === t.ai!.conn && c.aiRead && c.driver === t.form.driver && c.url === t.form.url);
+  const timeoutBad = timeoutProblem(form.timeoutS);
   const runChecked = () => {
-    if (!form.url.trim() || !form.query.trim()) return;
+    if (!form.url.trim() || !form.query.trim() || timeoutBad) return;
     if (change && !runConfirm.isArmed(runKey)) return runConfirm.arm(runKey);
     runConfirm.disarm();
     run();
@@ -387,7 +386,7 @@ export default function DbPanel() {
   });
 
   const run = async (q = form.query) => {
-    if (!form.url.trim() || !q.trim() || busyMap[active.id]) return; // no-op while a query runs
+    if (!form.url.trim() || !q.trim() || busyMap[active.id] || timeoutProblem(form.timeoutS)) return; // no-op while a query runs
     const tid = active.id; // pin the originating tab
     const driver = form.driver;
     setBusyMap((m) => ({ ...m, [tid]: true }));
@@ -399,7 +398,7 @@ export default function DbPanel() {
       r = await fetch('/api/db/query', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ ...form, query: q, id }),
+        body: JSON.stringify({ driver: form.driver, url: form.url, query: q, id, timeoutS: Number(form.timeoutS) }),
       }).then((x) => x.json());
     } catch (e) {
       r = { ok: false, error: String(e) };
@@ -408,6 +407,9 @@ export default function DbPanel() {
     setCancelling((m) => ({ ...m, [tid]: false }));
     r.secrets = urlSecrets(form.url);
     setResMap((m) => ({ ...m, [tid]: r }));
+    // only the outcome's shape is kept: an error's text can quote the data or the URL
+    const lastRun = { at: new Date().toISOString(), text: r.ok ? resultText(r) : r.cancelled ? 'cancelled' : 'an error' };
+    setTabs((ts) => ts.map((t) => (t.id === tid ? { ...t, lastRun } : t)));
     // the assistant's query, reported once: the rows (and the count, the error) only while the tab
     // runs on a connection it may read, since an error or a count can carry data out as well
     const tab = now.current.tabs.find((t) => t.id === tid);
@@ -458,7 +460,7 @@ export default function DbPanel() {
 
   const exportRows = (fmt: 'csv' | 'json') => {
     if (!res?.ok || !res.rows) return;
-    if (fmt === 'csv') downloadText('db', 'rows', 'csv', toCsv(res.rows, cols), 'text/csv');
+    if (fmt === 'csv') downloadText('db', 'rows', 'csv', csvFile(res.rows, cols), 'text/csv;charset=utf-8');
     else downloadJson('db', 'rows', res.rows);
     if (res.truncated) flash(`The file holds the first ${res.rows.length} rows only (results are capped at ${ROWS_CAP})`);
   };
@@ -477,8 +479,10 @@ export default function DbPanel() {
     await fetch('/api/db/cancel', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }) }).catch(() => {});
   };
 
-  const loadExample = (ex: typeof EXAMPLES.db) => {
-    const fields = { driver: ex.driver, url: ex.url, query: ex.query };
+  // a saved connection or history entry can still carry a driver this version does not know
+  const example = EXAMPLES.db[form.driver] ?? EXAMPLES.db[DEFAULTS.driver];
+  const loadExample = (ex: (typeof EXAMPLES.db)[Driver]) => {
+    const fields = { driver: ex.driver as Driver, url: ex.url, query: ex.query };
     if (!form.url.trim() && !form.query.trim()) {
       setForm((f) => ({ ...f, ...fields }));
       setTables([]);
@@ -569,7 +573,7 @@ export default function DbPanel() {
               onMouseLeave={connDelete.disarm}
               onBlur={connDelete.disarm}
             >
-              {connDelete.showsArmed(picked) ? 'Click again to delete' : 'Delete'}
+              {connDelete.showsArmed(picked) ? confirmLabel('delete') : 'Delete'}
             </button>
           </div>
           {picked && conns.some((c) => c.name === picked) && (
@@ -592,10 +596,8 @@ export default function DbPanel() {
                   const next = e.target.value as Driver;
                   setForm((f) => {
                     const prev = f.driver;
-                    const urlIsDefault =
-                      !f.url.trim() || f.url.trim() === PLACEHOLDER_URL[prev] || (prev === EXAMPLES.db.driver && f.url.trim() === EXAMPLES.db.url);
-                    const queryIsDefault =
-                      !f.query.trim() || f.query.trim() === PLACEHOLDER_QUERY[prev] || (prev === EXAMPLES.db.driver && f.query.trim() === EXAMPLES.db.query);
+                    const urlIsDefault = !f.url.trim() || f.url.trim() === PLACEHOLDER_URL[prev] || f.url.trim() === EXAMPLES.db[prev]?.url;
+                    const queryIsDefault = !f.query.trim() || f.query.trim() === PLACEHOLDER_QUERY[prev] || f.query.trim() === EXAMPLES.db[prev]?.query;
                     return {
                       ...f,
                       driver: next,
@@ -626,10 +628,22 @@ export default function DbPanel() {
                   const el = e.currentTarget;
                   const masked = maskDbPassword(form.url) !== form.url;
                   setUrlFocus(true);
-                  if (masked) requestAnimationFrame(() => el.select());
+                  if (masked)
+                    revealSelect.current = requestAnimationFrame(() => {
+                      revealSelect.current = 0;
+                      el.select();
+                    });
                 }}
-                onBlur={() => setUrlFocus(false)}
-                onChange={(v) => urlFocus && set('url', v)}
+                onKeyDown={dropRevealSelect}
+                onMouseDown={dropRevealSelect}
+                onBlur={() => {
+                  dropRevealSelect();
+                  setUrlFocus(false);
+                }}
+                onChange={(v) => {
+                  dropRevealSelect();
+                  if (urlFocus) set('url', v);
+                }}
               />
             </div>
             <div className="hint">
@@ -730,9 +744,9 @@ export default function DbPanel() {
             hint={
               form.driver === 'mongodb'
                 ? 'JSON: {collection, filter?, projection?, sort?, skip?, limit?} · {collection, pipeline} · {command}. Results are capped at 500 documents.'
-                : form.driver === 'postgres'
-                  ? 'Plain SQL. Several statements run together; the last one shows. Each Run is its own connection, so SET and BEGIN last for that Run only. Results are capped at 500 rows.'
-                  : 'Plain SQL for this driver. Each Run is its own connection. Results are capped at 500 rows.'
+                : form.driver === 'clickhouse'
+                  ? 'Plain SQL, one statement per Run (ClickHouse runs no more over HTTP). Results are capped at 500 rows.'
+                  : 'Plain SQL. Several statements run together; the last one shows. Each Run is its own connection, so SET and BEGIN last for that Run only. Results are capped at 500 rows.'
             }
           >
             <textarea
@@ -794,7 +808,7 @@ export default function DbPanel() {
               <button
                 className="btn-secondary"
                 disabled={!!cancelling[active.id]}
-                title="Stop this query: the database is asked to stop it (MongoDB stops a find or aggregate on its own within 60 s)"
+                title="Stop this query: the database is asked to stop it (MongoDB stops a find or aggregate on its own once the timeout passes)"
                 onClick={cancelRun}
               >
                 {cancelling[active.id] ? 'Cancelling…' : 'Cancel'}
@@ -802,35 +816,50 @@ export default function DbPanel() {
             ) : (
               <button
                 className={`btn-primary ${runConfirm.showsArmed(runKey) ? 'btn-danger btn-on btn-wrap' : ''}`}
-                disabled={!form.url.trim() || !form.query.trim()}
+                disabled={!form.url.trim() || !form.query.trim() || !!timeoutBad}
                 onClick={runChecked}
                 onBlur={runConfirm.disarm}
                 onMouseLeave={runConfirm.disarm}
               >
-                {runConfirm.showsArmed(runKey) ? `Run ${change} on ${targetOf(form.url)}?` : 'Run'}
+                {runConfirm.showsArmed(runKey) && change ? confirmLabel(`run ${change.what}`, targetOf(form.url)) : 'Run'}
               </button>
             )}
             {!form.url.trim() ? (
               <span className="hint">Enter a connection URL first.</span>
             ) : !form.query.trim() ? (
               <span className="hint">Write a query first.</span>
+            ) : timeoutBad ? (
+              <span className="hint text-bad">{timeoutBad}</span>
+            ) : change?.sure ? (
+              <span className="hint text-warn">This changes data ({change.what}): Run asks once more.</span>
             ) : change ? (
-              <span className="hint text-warn">This changes data ({change}): Run asks once more.</span>
+              <span className="hint text-warn">Could not tell that this only reads ({change.what}): Run asks once more.</span>
             ) : (
               <span className="hint">
                 <kbd>{RUN_KEY}</kbd> in the query also runs it
               </span>
             )}
             <span className="spacer" />
-            <span className="hint">Stops after {QUERY_LIMIT_S} s</span>
+            <label className="check" title={`How long a Run may take before it is stopped, on the database too: 1 to ${TIMEOUT_MAX_S} seconds`}>
+              Timeout
+              <input
+                id="db-timeout"
+                className="w-xs"
+                value={form.timeoutS}
+                inputMode="numeric"
+                aria-invalid={!!timeoutBad}
+                onChange={(e) => set('timeoutS', e.target.value)}
+              />
+              <span className="faint">s</span>
+            </label>
           </div>
         </div>
 
         <div className="right">
           <OutcomeView o={outcome} secrets={res?.secrets ?? []} />
-          {res?.note && <div className="hint">{res.note}</div>}
+          {res?.note && <div className="hint result-note">{res.note}</div>}
           <div className={busy && res ? 'stale' : undefined}>
-          {res?.ok && res.affected == null && (
+          {res?.ok && res.affected == null && !res.wrote && (
             <div className="result-bar">
               <div className="seg seg-sm" role="group" aria-label="Result view">
                 {(['table', 'json'] as const).map((v) => (
@@ -857,7 +886,7 @@ export default function DbPanel() {
                     type="button"
                     className="btn-ghost btn-sm"
                     onClick={() => exportRows('csv')}
-                    title={`Save the rows shown as a CSV file (at most ${ROWS_CAP})`}
+                    title={`Save the rows shown as a CSV file (at most ${ROWS_CAP}). It starts with a UTF-8 byte order mark so Excel reads it right; for a script, Export JSON or read it as utf-8-sig`}
                   >
                     Export CSV
                   </button>
@@ -895,27 +924,37 @@ export default function DbPanel() {
               title="No rows yet"
               hint={
                 <>
-                  Paste a connection URL on the left, then click a table or write a query and press <kbd>Run</kbd>.
-                  For a local Postgres try <code>postgres://postgres:postgres@localhost:5432/postgres</code> with{' '}
-                  <code>SELECT now()</code>.
+                  {active.lastRun ? (
+                    <>
+                      {lastRunText(active.lastRun.at, active.lastRun.text)} Rows are not kept after Conduit restarts: press <kbd>Run</kbd> to
+                      see them again.
+                    </>
+                  ) : (
+                    <>
+                      Paste a connection URL on the left, then click {form.driver === 'mongodb' ? 'a collection' : 'a table'} or write a query and
+                      press <kbd>Run</kbd>. For a local {DRIVER_NAME[form.driver] ?? form.driver} try <code>{example.url}</code> with <code>{example.query}</code>.
+                    </>
+                  )}
                 </>
               }
             >
-              <button className="btn-secondary btn-sm" onClick={() => loadExample(EXAMPLES.db)}>
+              <button className="btn-secondary btn-sm" onClick={() => loadExample(example)}>
                 Fill in this example
               </button>
             </Empty>
           )}
 
-          {res?.ok && res.affected != null && (
+          {res?.ok && (res.affected != null || res.wrote) && (
             <div className="hint">
               {form.driver === 'postgres'
                 ? 'The statement returned no rows. Add RETURNING, or run a SELECT, to see the data.'
-                : 'The statement returned no rows. Run a SELECT to see the data.'}
+                : form.driver === 'mongodb'
+                  ? 'The pipeline wrote and returned no documents. Run a find on the collection it wrote to, to see them.'
+                  : 'The statement returned no rows. Run a SELECT to see the data.'}
             </div>
           )}
-          {res?.ok && res.affected == null && view === 'json' && <pre>{JSON.stringify(res.rows, null, 2)}</pre>}
-          {res?.ok && res.affected == null && view === 'table' &&
+          {res?.ok && res.affected == null && !res.wrote && view === 'json' && <pre>{JSON.stringify(res.rows, null, 2)}</pre>}
+          {res?.ok && res.affected == null && !res.wrote && view === 'table' &&
             (cols.length === 0 ? (
               <Empty
                 compact

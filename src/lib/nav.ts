@@ -49,10 +49,39 @@ export interface OpenHttp {
   headers: string;
   authorization?: string;
   body: string;
+  /** the URL's scheme and host are a stand-in (where a webhook call arrived): the tab says to change them */
+  placeholderOrigin?: string;
 }
 
 export function openHttp(req: OpenHttp) {
   goTo('http');
   // after the panel is shown, so its listener (mounted with every panel) gets it in place
   window.dispatchEvent(new CustomEvent(OPEN_HTTP, { detail: req }));
+}
+
+/** Something saved in a panel, or one of its tools, for that panel to open (⌘K): a WS/SSE
+ *  connection, a gRPC target, a recipe, a health board, a Utils tool. */
+export type OpenItem =
+  | { kind: 'ws'; name: string }
+  | { kind: 'grpc-target'; name: string }
+  | { kind: 'recipe'; name: string }
+  | { kind: 'health-board'; name: string }
+  | { kind: 'utils-tool'; name: string };
+export const OPEN_ITEM = 'conduit:open-item';
+const ITEM_PANEL: Record<OpenItem['kind'], string> = { ws: 'ws', 'grpc-target': 'grpc', recipe: 'utils', 'health-board': 'diag', 'utils-tool': 'utils' };
+
+export function openItem(item: OpenItem) {
+  goTo(ITEM_PANEL[item.kind]);
+  // after the panel is shown, so its listener (mounted with every panel) gets it in place
+  window.dispatchEvent(new CustomEvent(OPEN_ITEM, { detail: item }));
+}
+
+/** Calls `on` with each item of `kind` opened from elsewhere, while the calling panel is mounted. */
+export function onOpenItem(kind: OpenItem['kind'], on: (name: string) => void): () => void {
+  const listener = (e: Event) => {
+    const d = (e as CustomEvent<OpenItem>).detail;
+    if (d.kind === kind) on(d.name);
+  };
+  window.addEventListener(OPEN_ITEM, listener);
+  return () => window.removeEventListener(OPEN_ITEM, listener);
 }

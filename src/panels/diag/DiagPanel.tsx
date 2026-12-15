@@ -8,6 +8,9 @@ import { plural } from '../../lib/text';
 import { splitTarget } from './hostInput';
 import { SavedBar, loadJson, useSavedSources } from '../../components/SavedSources';
 import { useFlash } from '../../hooks/useFlash';
+import { healthRows, isHttpUrl } from './healthRows';
+import { onOpenItem } from '../../lib/nav';
+import { activeEnv, maskSecrets, NO_REQUEST_VARS, resolve, useEnvs } from '../../lib/vars';
 
 const LS = 'conduit.diag.v1';
 /** Health boards saved by name: a set of URLs per environment. */
@@ -152,7 +155,17 @@ export default function DiagPanel() {
   const [auto, setAuto] = useState(false);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
   const boards = useSavedSources<{ urls: string }>(LS_BOARDS, { urls: '' });
-  const [flashMsg, flash] = useFlash();
+  // a board opened from ⌘K: the health board, with its URLs
+  useEffect(() =>
+    onOpenItem('health-board', (name) => {
+      const b = boards.saved.find((x) => x.name === name);
+      if (!b) return;
+      setSel('health');
+      boards.setPicked(name);
+      setF((s) => ({ ...s, urls: b.urls }));
+    }),
+  );
+  const [flashMsg, flash, flashMsgBad] = useFlash();
   /** the panel's outermost element: polling skips its rounds while the panel is not shown */
   const root = useRef<HTMLDivElement>(null);
 
@@ -246,16 +259,19 @@ export default function DiagPanel() {
     void runCheck('dns', setDns, { host: dnsHost }, (r) => r?.ok === true);
   };
 
-  const urlList = () =>
-    f.urls
-      .split('\n')
-      .map((u) => u.trim())
-      .filter((u) => /^https?:\/\//i.test(u));
+  const rows = healthRows(f.urls);
+  const urlList = () => rows.urls;
+  const envs = useEnvs();
+  const env = activeEnv(envs);
+  // the secret values a round filled in, masked out of what the board shows
+  const [healthSecrets, setHealthSecrets] = useState<string[]>([]);
 
   // read the latest URLs from a ref so the interval doesn't need f.urls in deps
   // (which would tear down + re-ping on every keystroke).
   const urlsRef = useRef(f.urls);
   urlsRef.current = f.urls;
+  const envRef = useRef(env);
+  envRef.current = env;
   const [checking, setChecking] = useState(false);
   const healthRunning = useRef(false);
   /** One round over the URLs; `pressed`: the user pressed Check (the assistant gets only such a round). */
@@ -264,17 +280,32 @@ export default function DiagPanel() {
     healthRunning.current = true;
     const n = ++seq.current.health;
     const tag = pressed && aiRef.current?.check === 'health' ? aiRef.current.tag : null;
-    const urls = urlsRef.current.split('\n').map((u) => u.trim()).filter((u) => /^https?:\/\//i.test(u));
+    const urls = healthRows(urlsRef.current).urls;
     const got: Record<string, any> = {};
     setChecking(true);
     try {
+      const secrets: string[] = [];
       await Promise.all(
         urls.map(async (u) => {
-          const r = await post('ping', { url: u });
+          // {{name}} from the active environment, each line on its own: one unknown name fails its row only
+          let url = u;
+          let r: any;
+          if (u.includes('{{')) {
+            try {
+              const filled = await resolve({ url: u }, NO_REQUEST_VARS, envRef.current);
+              url = filled.rendered.url;
+              secrets.push(...filled.secrets);
+            } catch (e: any) {
+              r = { ok: false, error: `variables: ${e?.message ?? e}` };
+            }
+          }
+          if (!r && !isHttpUrl(url)) r = { ok: false, error: `filled in, it is not an http:// or https:// URL` };
+          r ??= await post('ping', { url });
           got[u] = r;
           if (seq.current.health === n) setHealth((h) => ({ ...h, [u]: r }));
         }),
       );
+      if (seq.current.health === n) setHealthSecrets(secrets);
     } finally {
       healthRunning.current = false;
       setChecking(false);
@@ -550,17 +581,38 @@ export default function DiagPanel() {
               onOpen={(b) => set('urls', b.urls)}
               onMessage={flash}
             />
-            {flashMsg && <div className="toast">{flashMsg}</div>}
+            {flashMsg && <div className={`toast ${flashMsgBad ? 'toast-bad' : ''}`} role={flashMsgBad ? 'alert' : 'status'}>{flashMsg}</div>}
             <label htmlFor="diag-urls">URLs</label>
             <textarea id="diag-urls" rows={4} value={f.urls} spellCheck={false} placeholder={'https://api.example.com/health\nhttps://other.internal/healthz'} onChange={(e) => set('urls', e.target.value)} />
-            <div className="hint">One per line. Lines without an http:// or https:// scheme are ignored.</div>
+            <div className="hint">
+              One http:// or https:// URL per line. <code>{'{{name}}'}</code> takes a value from the active environment
+              {env ? <> (<b>{env.name}</b>)</> : ' (none is active: pick one in HTTP, gRPC or WS/SSE → Variables)'}.
+            </div>
+            {rows.skipped.length > 0 && (
+              <div className="hint text-warn" role="status">
+                Not checked:{' '}
+                {rows.skipped.map((x, i) => (
+                  <span key={x.line}>
+                    {i > 0 && '; '}line {x.line} (<code>{x.text.length > 60 ? `${x.text.slice(0, 60)}…` : x.text}</code>): {x.why}
+                  </span>
+                ))}
+                .
+              </div>
+            )}
             <div className="inline mt-3">
               <button className="btn-primary" disabled={checking || urlList().length === 0} onClick={() => runHealth(true)}>
                 {checking ? 'Checking…' : 'Check'}
               </button>
-              <button className={`btn-secondary ${auto ? 'btn-on' : ''}`} aria-pressed={auto} title="Check again every 10 s while this panel is shown" onClick={() => setAuto(!auto)}>
-                Poll every 10 s
+              <button
+                className={`btn-secondary ${auto ? 'btn-on' : ''}`}
+                aria-pressed={auto}
+                disabled={!auto && urlList().length === 0}
+                title={auto ? 'Stop checking every 10 s' : 'Check again every 10 s while this panel is shown'}
+                onClick={() => setAuto(!auto)}
+              >
+                {auto ? 'Stop polling' : 'Poll every 10 s'}
               </button>
+              {auto && <span className="hint m-0">Polling every 10 s</span>}
               {urlList().length === 0 && <span className="hint m-0">Add a URL first.</span>}
               <span className="spacer" />
               {urlList().some((u) => health[u]) && (
@@ -610,8 +662,8 @@ export default function DiagPanel() {
                           {u}
                           {h === 'redirect' && <div className="faint">→ {r.location || '(no Location header)'}</div>}
                           {h === 'error' && (
-                            <div className="text-bad one-line" title={r.error || undefined}>
-                              {r.detail?.message || r.error || 'Unknown error'}
+                            <div className="text-bad one-line" title={r.error ? maskSecrets(r.error, healthSecrets) : undefined}>
+                              {maskSecrets(r.detail?.message || r.error || 'Unknown error', healthSecrets)}
                             </div>
                           )}
                         </td>
@@ -626,7 +678,7 @@ export default function DiagPanel() {
                 return (
                   <details key={u} className="mt-2">
                     <summary className="break">Why {u} failed</summary>
-                    <OutcomeView o={outcomeOf(r, false, '')} secrets={[]} />
+                    <OutcomeView o={outcomeOf(r, false, '')} secrets={healthSecrets} />
                   </details>
                 );
               })}

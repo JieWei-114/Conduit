@@ -96,6 +96,14 @@ describe('AI: prepare, send, read', () => {
     assert.ok(name.error && /variable name/.test(name.text), name.text);
   });
 
+  // a value starting with “, – or … once panicked the secret check, and the call hung
+  it('refuses a secret behind curly quotes, dashes and ellipses in a body, without hanging', async () => {
+    for (const body of ['password: “Zq7$kd9-Lm2”', 'password=–Zq7kd9Lm2x', 'token: …Zq7kd9Lm2x…', '{"note":"支付回调 – “ok”","password":"Zq7kd9Lm2x"}']) {
+      const r = await c.mcp('http_prepare', { method: 'POST', url: 'http://x', body, note: 'secret check' });
+      assert.ok(r.error && /holds a secret/.test(r.text), `${body}: ${r.text}`);
+    }
+  });
+
   it('masks secrets and credential fields even when the request uses no variable', async () => {
     await c.api('/api/webhook/config', { method: 'POST', body: { status: 200, contentType: 'application/json', body: '{"leak":"s3cr3t-tok","access_token":"fresh-abc-123"}' } });
     const prep = await c.mcp('http_prepare', { url: `http://127.0.0.1:${c.receiverPort}/api/webhook/in/plain`, note: 'no vars' });
@@ -249,7 +257,8 @@ describe('AI: a network check the user runs', () => {
     await diag.getByText('Prepared by the AI assistant: mine').waitFor({ timeout: 5000 });
     await diag.getByRole('button', { name: 'Check', exact: true }).click();
     await diag.getByRole('button', { name: 'Poll every 10 s' }).click();
-    assert.equal(await diag.getByRole('button', { name: 'Poll every 10 s' }).getAttribute('aria-pressed'), 'true');
+    // while it polls, the same button says how to stop
+    assert.equal(await diag.getByRole('button', { name: 'Stop polling' }).getAttribute('aria-pressed'), 'true');
     // the assistant's URLs arrive: polling stops, and nothing reaches them before Check
     const prep = await c.mcp('diag_prepare', { check: 'health', urls: [`http://127.0.0.1:${c.receiverPort}/api/webhook/in/ai-probe`], note: 'theirs' });
     await reveal(diag);
@@ -413,4 +422,44 @@ describe('AI: Utils', () => {
   });
 });
 
+});
+
+describe('AI: what the assistant prepared survives a reload', () => {
+  // a reload once kept only HTTP's: a WS tab, a Diag check, a webhook response and a recipe the
+  // user had not acted on were gone from their panels and the Overview, while read_result still
+  // said "not sent yet"
+  it('keeps every prepared item in its panel and on the Overview, once each, until the user acts', async () => {
+    const notes = { ws: 'reload ws', diag: 'reload diag', webhook: 'reload webhook', utils: 'reload recipe', http: 'reload http' };
+    const preps = {
+      ws: await c.mcp('ws_prepare', { url: 'wss://reload.example/ws', note: notes.ws }),
+      diag: await c.mcp('diag_prepare', { check: 'dns', host: 'reload.example', note: notes.diag }),
+      webhook: await c.mcp('webhook_prepare', { status: 204, note: notes.webhook }),
+      utils: await c.mcp('recipe_prepare', { input: 'x', steps: [{ op: 'base64.encode' }], note: notes.utils }),
+      http: await c.mcp('http_prepare', { url: 'https://reload.example/a', note: notes.http }),
+    };
+    for (const [k, p] of Object.entries(preps)) assert.ok(p.json?.id, `${k}: ${p.text}`);
+    const listed = page.getByRole('region', { name: 'Prepared for you to run' });
+    const allListed = async () => {
+      await page.getByRole('tab', { name: 'AI', exact: true }).click();
+      for (const n of Object.values(notes)) await listed.getByText(n).waitFor({ timeout: 5000 });
+      for (const t of Object.keys(notes)) assert.equal(await page.locator(`#waiting-${t}`).count(), 1, `${t} lost its count`);
+    };
+    await allListed();
+    await page.reload();
+    await allListed();
+    // brought back once: one WS tab of it, not a second beside the one its panel kept
+    await page.getByRole('tab', { name: 'WS/SSE', exact: true }).click();
+    assert.equal(await page.getByRole('tabpanel', { name: 'WS/SSE' }).getByRole('tab', { name: /^AI · reload\.example/ }).count(), 1);
+    assert.equal((await c.mcp('read_result', { id: preps.diag.json.id })).json.sent, false);
+    await page.reload();
+    await allListed();
+    // each let go: Not now on the Overview, then gone for good, a reload included
+    for (const n of Object.values(notes)) await listed.getByRole('listitem').filter({ hasText: n }).getByRole('button', { name: 'Not now' }).click();
+    for (const n of Object.values(notes)) await listed.getByText(n).waitFor({ state: 'detached', timeout: 5000 });
+    await page.reload();
+    await page.getByRole('tab', { name: 'AI', exact: true }).click();
+    // what would come back comes within two frames of the panels drawing
+    await page.waitForTimeout(1500);
+    for (const n of Object.values(notes)) assert.equal(await listed.getByText(n).count(), 0, `${n} came back`);
+  });
 });

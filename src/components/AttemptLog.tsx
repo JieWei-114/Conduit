@@ -154,7 +154,7 @@ export function AttemptLogBar({
         title="Copy the record as JSON, with credentials and secret values masked"
         onClick={() => copy(JSON.stringify(shown, null, 2))}
       >
-        {copied ?? 'Copy as log'}
+        <CopyLabel label="Copy as log" copied={copied} />
       </button>
       {open && (
         <div className="attempt-log">
@@ -198,7 +198,8 @@ export const OutcomeView = memo(function OutcomeView({ o, secrets }: { o?: Outco
           </>
         )}
       </div>
-      {!o.ok && (o.detail ? <FailureDetail detail={o.detail} /> : o.text ? <div className="error break">{o.text}</div> : null)}
+      {/* still running is not a failure: its text is the status line alone, never again as an error */}
+      {!o.ok && !o.busy && (o.detail ? <FailureDetail detail={o.detail} /> : o.text ? <div className="error break">{o.text}</div> : null)}
       {o.log && (
         <div className="result-bar">
           <AttemptLogBar log={o.log} secrets={secrets} />
@@ -239,17 +240,46 @@ export function useCopy(): [string | null, (text: string | Promise<string>) => v
   return [label, copy];
 }
 
+/**
+ * A button label that turns into "Copied" (or "Copy failed") for a moment without changing the
+ * button's width: every wording is laid in the same cell and only the current one is visible, so
+ * the toolbar beside it does not jump.
+ */
+export function CopyLabel({ label, copied }: { label: string; copied: string | null }) {
+  const shown = copied ?? label;
+  return (
+    <span className="swap-label">
+      {[label, 'Copied', 'Copy failed'].map((l) => (
+        <span key={l} aria-hidden={l !== shown} className={l === shown ? undefined : 'swap-off'}>
+          {l}
+        </span>
+      ))}
+    </span>
+  );
+}
+
 /** A button that copies `text` and says whether it worked. */
-export function CopyButton({ text, label = 'Copy', title }: { text: string | (() => string | Promise<string>); label?: string; title?: string }) {
+export function CopyButton({
+  text,
+  label = 'Copy',
+  title,
+  disabled,
+}: {
+  text: string | (() => string | Promise<string>);
+  label?: string;
+  title?: string;
+  disabled?: boolean;
+}) {
   const [copied, copy] = useCopy();
   return (
     <button
       type="button"
       className="btn-ghost btn-sm"
       title={title}
+      disabled={disabled}
       onClick={() => copy(typeof text === 'function' ? text() : text)}
     >
-      {copied ?? label}
+      <CopyLabel label={label} copied={copied} />
     </button>
   );
 }

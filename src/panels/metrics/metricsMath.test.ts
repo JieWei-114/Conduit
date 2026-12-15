@@ -49,6 +49,10 @@ describe('metrics arithmetic', () => {
     expect(h.points(a, 2500).map((p) => p.t)).toEqual([3000, 4000]);
     // a gap breaks a counter's rate rather than bridging it
     expect(rates(h.points(b)).map((p) => p.v)).toEqual([NaN, 10]);
+    // a series that says NaN is shown as NaN, not as a blank like a missed scrape
+    h.add(5000, [{ name: 'a', labels: {}, v: NaN }], 60_000);
+    expect(h.last(a)).toBeNaN();
+    expect(h.last(b)).toBeUndefined();
   });
 
   it('resizes without losing the newest scrapes, and drops a series no scrape has had for the kept time', () => {

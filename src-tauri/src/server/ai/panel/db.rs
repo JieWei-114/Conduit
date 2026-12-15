@@ -1,6 +1,6 @@
 //! The AI panel's store: one SQLite file, `conduit-ai.db`, in the data folder. SQLite rather than
 //! a JSON file because the panel's lists grow (history, activity) and are searched (FTS5 over
-//! tasks, memory and skills), and because two Conduit processes on one folder (the app and a
+//! tasks, notes and skills), and because two Conduit processes on one folder (the app and a
 //! development server) then share it safely instead of overwriting each other.
 //!
 //! The schema is versioned with `PRAGMA user_version`: each version's statements run once, in
@@ -428,6 +428,131 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE tasks ADD COLUMN snooze_until TEXT;
     "#,
+    // 14: never shipped. It kept a CJK copy of the text in the index through an SQL function
+    // only Conduit registers, so an older Conduit, `sqlite3` or DB Browser could no longer write a
+    // task, a note or a skill; 15 puts the plain index back for a store that ran it. Nothing to do
+    // here
+    "SELECT 1;",
+    // 15: the search index is SQLite's own again (`content=` tables kept by plain triggers), so
+    // any program that opens the store can write to it; Chinese and Japanese are found by
+    // substring instead ([`super::tasks::cjk_words`]). Built again natively: quick even for a
+    // large store, which matters since the write lock is held meanwhile
+    r#"
+    DROP TRIGGER IF EXISTS tasks_ai;
+    DROP TRIGGER IF EXISTS tasks_ad;
+    DROP TRIGGER IF EXISTS tasks_au;
+    DROP TABLE IF EXISTS tasks_fts;
+    CREATE VIRTUAL TABLE tasks_fts USING fts5(title, details, resolution, content='tasks', content_rowid='rowid');
+    INSERT INTO tasks_fts(tasks_fts) VALUES ('rebuild');
+    CREATE TRIGGER tasks_ai AFTER INSERT ON tasks BEGIN
+        INSERT INTO tasks_fts(rowid, title, details, resolution) VALUES (new.rowid, new.title, new.details, new.resolution);
+    END;
+    CREATE TRIGGER tasks_ad AFTER DELETE ON tasks BEGIN
+        INSERT INTO tasks_fts(tasks_fts, rowid, title, details, resolution) VALUES ('delete', old.rowid, old.title, old.details, old.resolution);
+    END;
+    CREATE TRIGGER tasks_au AFTER UPDATE OF title, details, resolution ON tasks BEGIN
+        INSERT INTO tasks_fts(tasks_fts, rowid, title, details, resolution) VALUES ('delete', old.rowid, old.title, old.details, old.resolution);
+        INSERT INTO tasks_fts(rowid, title, details, resolution) VALUES (new.rowid, new.title, new.details, new.resolution);
+    END;
+    DROP TRIGGER IF EXISTS skills_ai;
+    DROP TRIGGER IF EXISTS skills_ad;
+    DROP TRIGGER IF EXISTS skills_au;
+    DROP TABLE IF EXISTS skills_fts;
+    CREATE VIRTUAL TABLE skills_fts USING fts5(name, description, body, content='skills', content_rowid='rowid');
+    INSERT INTO skills_fts(skills_fts) VALUES ('rebuild');
+    CREATE TRIGGER skills_ai AFTER INSERT ON skills BEGIN
+        INSERT INTO skills_fts(rowid, name, description, body) VALUES (new.rowid, new.name, new.description, new.body);
+    END;
+    CREATE TRIGGER skills_ad AFTER DELETE ON skills BEGIN
+        INSERT INTO skills_fts(skills_fts, rowid, name, description, body) VALUES ('delete', old.rowid, old.name, old.description, old.body);
+    END;
+    CREATE TRIGGER skills_au AFTER UPDATE OF name, description, body ON skills BEGIN
+        INSERT INTO skills_fts(skills_fts, rowid, name, description, body) VALUES ('delete', old.rowid, old.name, old.description, old.body);
+        INSERT INTO skills_fts(rowid, name, description, body) VALUES (new.rowid, new.name, new.description, new.body);
+    END;
+    DROP TRIGGER IF EXISTS notes_ai;
+    DROP TRIGGER IF EXISTS notes_ad;
+    DROP TRIGGER IF EXISTS notes_au;
+    DROP TABLE IF EXISTS notes_fts;
+    CREATE VIRTUAL TABLE notes_fts USING fts5(title, body, answer, content='notes', content_rowid='rowid');
+    INSERT INTO notes_fts(notes_fts) VALUES ('rebuild');
+    CREATE TRIGGER notes_ai AFTER INSERT ON notes BEGIN
+        INSERT INTO notes_fts(rowid, title, body, answer) VALUES (new.rowid, new.title, new.body, new.answer);
+    END;
+    CREATE TRIGGER notes_ad AFTER DELETE ON notes BEGIN
+        INSERT INTO notes_fts(notes_fts, rowid, title, body, answer) VALUES ('delete', old.rowid, old.title, old.body, old.answer);
+    END;
+    CREATE TRIGGER notes_au AFTER UPDATE OF title, body, answer ON notes BEGIN
+        INSERT INTO notes_fts(notes_fts, rowid, title, body, answer) VALUES ('delete', old.rowid, old.title, old.body, old.answer);
+        INSERT INTO notes_fts(rowid, title, body, answer) VALUES (new.rowid, new.title, new.body, new.answer);
+    END;
+    "#,
+    // 16: the ids prepared items were given, so read_result knows one after Conduit restarted
+    // (the window may still hold its tab and send it); the latest few thousand are kept. And
+    // what names a session, kept as its calls are recorded rather than worked out from every call
+    // each time the list is read: the tasks it wrote (`T3,T9`; NULL until worked out once from
+    // the calls of a session from before) and the topic of its first call
+    r#"
+    CREATE TABLE prepared (
+        id  TEXT PRIMARY KEY,
+        at  TEXT NOT NULL
+    );
+    ALTER TABLE sessions ADD COLUMN tasks TEXT;
+    ALTER TABLE sessions ADD COLUMN first_topic_id TEXT;
+    UPDATE sessions SET first_topic_id = (SELECT k.topic_id FROM calls k JOIN topics p ON p.id = k.topic_id WHERE k.session_id = sessions.id ORDER BY k.id LIMIT 1);
+    "#,
+    // 17: notes merged into another are kept as they were, so the user can take a merge back:
+    // their rows (JSON), and what the note they went into held before and after (JSON: its body,
+    // count, topic and whether it is hidden); the latest few hundred are kept. And which Conduit
+    // prepared an item: another one running on the same store (a development server beside the
+    // app) is the one whose window sends it
+    r#"
+    ALTER TABLE prepared ADD COLUMN pid INTEGER;
+    CREATE TABLE note_merges (
+        id       TEXT PRIMARY KEY,
+        into_id  TEXT NOT NULL,
+        notes    TEXT NOT NULL,
+        before   TEXT NOT NULL,
+        after    TEXT NOT NULL,
+        at       TEXT NOT NULL
+    );
+    "#,
+    // 18: work that carries on across sessions. A task's handoff gets a log beside its whole text:
+    // dated lines that writers append (so several at once never overwrite each other) and that
+    // Conduit adds itself when a session is cut off, compacted or ends (`kind`: note,
+    // interrupted, compact, cleared, ended); `who` names the session's project or client as it
+    // was then. When the whole text was last written, to tell which is newer. And per session:
+    // the task it is on (picked with briefing, continue, or by starting or handing off one), the
+    // project's folder (a hook names its session by it), whether it was told what needs a look
+    // (once a session, across a restart too), and the last call an interruption line covered
+    r#"
+    CREATE TABLE task_handoffs (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id     TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        at          TEXT NOT NULL,
+        by          TEXT NOT NULL,
+        who         TEXT,
+        kind        TEXT NOT NULL DEFAULT 'note',
+        text        TEXT NOT NULL,
+        session_id  TEXT
+    );
+    -- a task's latest lines (get T12, the task's page, the next step) and the trim to the latest
+    CREATE INDEX task_handoffs_by_task ON task_handoffs(task_id, id);
+    ALTER TABLE tasks ADD COLUMN handoff_set_at TEXT;
+    UPDATE tasks SET handoff_set_at = handoff_at;
+    ALTER TABLE sessions ADD COLUMN task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL;
+    ALTER TABLE sessions ADD COLUMN project_path TEXT;
+    ALTER TABLE sessions ADD COLUMN looked INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE sessions ADD COLUMN marked_call INTEGER NOT NULL DEFAULT 0;
+    "#,
+    // 19: per session, the client's process as its connection named it (Claude Code's pid, from
+    // the header its headers helper adds; the hooks send the same), so a hook lands on the session
+    // that sent it and a client gone for good is told from one not back yet; and why it ended
+    // (`Ended`), so one Conduit ended takes its client back while one the user ended refuses
+    r#"
+    ALTER TABLE sessions ADD COLUMN client_pid INTEGER;
+    ALTER TABLE sessions ADD COLUMN ended_why TEXT;
+    "#,
 ];
 
 /// The open store, and the file it is.
@@ -455,11 +580,25 @@ fn store_path() -> PathBuf {
 fn open_at(path: &Path) -> Result<Db, String> {
     let conn = Connection::open(path)
         .map_err(|e| format!("{} could not be opened ({e})", path.display()))?;
-    // WAL: readers do not wait for a writer; another process on the same file waits its turn
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;",
-    )
-    .map_err(|e| format!("{} could not be set up ({e})", path.display()))?;
+    // WAL: readers do not wait for a writer; another process on the same file waits its turn.
+    // Switching a new file to WAL while another connection does the same can answer "database is
+    // locked" at once, without the busy wait (SQLite does so where waiting could deadlock), so
+    // that one step is tried again for as long as the busy wait would have waited
+    let setup = "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;";
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match conn.execute_batch(setup) {
+            Ok(()) => break,
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy
+                    && std::time::Instant::now() < until =>
+            {
+                // a blocking sleep: never on an async worker ([`open_off_the_workers`])
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(format!("{} could not be set up ({e})", path.display())),
+        }
+    }
     // owner-only, the store and its write-ahead files alike (they hold the same rows), new or
     // left wider by an older Conduit
     #[cfg(unix)]
@@ -474,10 +613,26 @@ fn open_at(path: &Path) -> Result<Db, String> {
     }
     migrate(&conn)
         .map_err(|e| format!("{} could not be brought up to date ({e})", path.display()))?;
+    register_functions(&conn)
+        .map_err(|e| format!("{} could not be set up ({e})", path.display()))?;
     Ok(Db {
         conn,
         path: path.to_path_buf(),
     })
+}
+
+/// `conduit_fold(text)`: the text lower-cased in every script (SQLite's own `lower` knows ASCII
+/// alone, so `ÉCOLE` or a full-width `ＡＰＩ` would never find itself), for search. On Conduit's
+/// own connection and in its queries only, never in the schema (a trigger, an index): any other
+/// program can still write the store (see migration 14).
+pub(crate) fn register_functions(conn: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    conn.create_scalar_function(
+        "conduit_fold",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| s.to_lowercase())),
+    )
 }
 
 fn migrate(conn: &Connection) -> Result<(), String> {
@@ -489,13 +644,26 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         return Err(format!("it was written by a newer Conduit (store version {at}, this one knows {}); update Conduit", MIGRATIONS.len()));
     }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(at) {
+        // the version is read again under the write lock: another connection (another Conduit
+        // process on the same store) may have run this step since the read above, and running it
+        // twice would fail on what it already made
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| e.to_string())?;
         let run = || -> rusqlite::Result<()> {
-            let tx = conn.unchecked_transaction()?;
-            tx.execute_batch(sql)?;
-            tx.pragma_update(None, "user_version", (i + 1) as i64)?;
-            tx.commit()
+            let now: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if now as usize > i {
+                return Ok(());
+            }
+            conn.execute_batch(sql)?;
+            conn.pragma_update(None, "user_version", (i + 1) as i64)
         };
-        run().map_err(|e| e.to_string())?;
+        match run() {
+            Ok(()) => conn.execute_batch("COMMIT").map_err(|e| e.to_string())?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e.to_string());
+            }
+        }
     }
     Ok(())
 }
@@ -532,6 +700,22 @@ pub fn back_up_daily() -> Result<Option<PathBuf>, String> {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
         }
+        // the search indexes find rows by rowid, which a VACUUM may number anew in tables keyed
+        // by text (tasks, notes, skills): built again from the copy's own rows, so a copy put
+        // back finds what it holds. On the copy's own connection: the store is not held meanwhile
+        let rebuilt = Connection::open(&file).and_then(|b| {
+            b.execute_batch(
+                "INSERT INTO tasks_fts(tasks_fts) VALUES ('rebuild');
+                 INSERT INTO notes_fts(notes_fts) VALUES ('rebuild');
+                 INSERT INTO skills_fts(skills_fts) VALUES ('rebuild');",
+            )
+        });
+        if let Err(e) = rebuilt {
+            eprintln!(
+                "ai panel: the search index of backup {} was not rebuilt ({e}): its rows are whole, but put back, a search may miss some",
+                file.display()
+            );
+        }
         Some(file)
     };
     let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)
@@ -551,11 +735,23 @@ pub fn back_up_daily() -> Result<Option<PathBuf>, String> {
     Ok(made)
 }
 
+/// [`open_at`] where it may wait (another process holding the file: the busy retry, a
+/// migration's write lock): on an async worker of a multi-threaded runtime, the worker's other
+/// tasks move elsewhere meanwhile (`block_in_place`) instead of stalling behind it. The open
+/// happens once, at start, but a request may be the first to need the store.
+fn open_off_the_workers(path: &Path) -> Result<Db, String> {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(|| open_at(path)),
+        _ => open_at(path),
+    }
+}
+
 pub fn with<T>(f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> Result<T, String> {
     let mut guard = DB.lock().unwrap_or_else(|e| e.into_inner());
     let want = store_path();
     if guard.as_ref().map(|d| d.path != want).unwrap_or(true) {
-        *guard = Some(open_at(&want)?);
+        *guard = Some(open_off_the_workers(&want)?);
     }
     let db = guard.as_mut().expect("opened above");
     f(&mut db.conn).map_err(|e| e.to_string())
@@ -564,8 +760,11 @@ pub fn with<T>(f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> Result
 /// Use the store at `path` from now on: tests, each with its own file.
 #[cfg(test)]
 pub fn use_at(path: &Path) -> Result<(), String> {
+    // the store's lock is held while the path changes, so a `with` on another thread opens the
+    // new file only after this has (never a second connection migrating it at the same time)
+    let mut db = DB.lock().unwrap_or_else(|e| e.into_inner());
     *TEST_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
-    *DB.lock().unwrap_or_else(|e| e.into_inner()) = Some(open_at(path)?);
+    *db = Some(open_at(path)?);
     Ok(())
 }
 
@@ -617,6 +816,36 @@ pub fn new_id() -> String {
 mod tests {
 
     #[test]
+    fn connections_opening_a_new_store_at_once_each_bring_it_up_to_date_once() {
+        // Arrange: one new store, opened by several connections at the same moment, as two
+        // Conduit processes starting together (or during an upgrade) would
+        let p = crate::server::scratch::Scratch::new("conduit-migrate", ".db");
+        let start = std::sync::Arc::new(std::sync::Barrier::new(6));
+        // Act
+        let opened: Vec<Result<Db, String>> = (0..6)
+            .map(|_| {
+                let (p, start) = (p.to_path_buf(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    open_at(&p)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        // Assert: none failed on a step another had run, and the store is at the last version
+        for o in &opened {
+            assert!(o.is_ok(), "{:?}", o.as_ref().err());
+        }
+        let c = Connection::open(&*p).unwrap();
+        let v: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    #[test]
     fn a_store_from_before_numbers_its_tasks_and_memories_in_the_order_they_were_made() {
         let c = Connection::open_in_memory().unwrap();
         for sql in &MIGRATIONS[..4] {
@@ -642,6 +871,198 @@ mod tests {
         assert_eq!(next_ref(&c, "note").unwrap(), 1);
     }
 
+    /// A store as an unreleased build left it at version 14: its index kept by triggers calling
+    /// `fts_text()`, a function only that build registered (its rows' copy in the index left out
+    /// here: SQLite checks a trigger's functions only when it runs).
+    const OLD_14: &str = r#"
+    DROP TRIGGER tasks_ai; DROP TRIGGER tasks_ad; DROP TRIGGER tasks_au; DROP TABLE tasks_fts;
+    CREATE VIRTUAL TABLE tasks_fts USING fts5(title, details, resolution);
+    CREATE TRIGGER tasks_ai AFTER INSERT ON tasks BEGIN
+        INSERT INTO tasks_fts(rowid, title, details, resolution) VALUES (new.rowid, fts_text(new.title), fts_text(new.details), fts_text(new.resolution));
+    END;
+    CREATE TRIGGER tasks_ad AFTER DELETE ON tasks BEGIN DELETE FROM tasks_fts WHERE rowid = old.rowid; END;
+    CREATE TRIGGER tasks_au AFTER UPDATE OF title, details, resolution ON tasks BEGIN
+        DELETE FROM tasks_fts WHERE rowid = old.rowid;
+        INSERT INTO tasks_fts(rowid, title, details, resolution) VALUES (new.rowid, fts_text(new.title), fts_text(new.details), fts_text(new.resolution));
+    END;
+    DROP TRIGGER skills_ai; DROP TRIGGER skills_ad; DROP TRIGGER skills_au; DROP TABLE skills_fts;
+    CREATE VIRTUAL TABLE skills_fts USING fts5(name, description, body);
+    CREATE TRIGGER skills_ai AFTER INSERT ON skills BEGIN
+        INSERT INTO skills_fts(rowid, name, description, body) VALUES (new.rowid, fts_text(new.name), fts_text(new.description), fts_text(new.body));
+    END;
+    CREATE TRIGGER skills_ad AFTER DELETE ON skills BEGIN DELETE FROM skills_fts WHERE rowid = old.rowid; END;
+    DROP TRIGGER notes_ai; DROP TRIGGER notes_ad; DROP TRIGGER notes_au; DROP TABLE notes_fts;
+    CREATE VIRTUAL TABLE notes_fts USING fts5(title, body, answer);
+    CREATE TRIGGER notes_ai AFTER INSERT ON notes BEGIN
+        INSERT INTO notes_fts(rowid, title, body, answer) VALUES (new.rowid, fts_text(new.title), fts_text(new.body), fts_text(new.answer));
+    END;
+    CREATE TRIGGER notes_ad AFTER DELETE ON notes BEGIN DELETE FROM notes_fts WHERE rowid = old.rowid; END;
+    CREATE TRIGGER notes_au AFTER UPDATE OF title, body, answer ON notes BEGIN
+        DELETE FROM notes_fts WHERE rowid = old.rowid;
+        INSERT INTO notes_fts(rowid, title, body, answer) VALUES (new.rowid, fts_text(new.title), fts_text(new.body), fts_text(new.answer));
+    END;
+    "#;
+
+    /// A store brought to `version` by the migrations before it.
+    fn store_at(version: usize) -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..version] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "user_version", version as i64)
+            .unwrap();
+        register_functions(&c).unwrap();
+        c
+    }
+
+    /// Writes and searches as a program other than Conduit would make them: plain SQL, no
+    /// function of Conduit's, on every table that has an index.
+    fn written_by_another_program(c: &Connection) {
+        c.execute_batch(
+            "INSERT INTO tasks (id, ref, title, status, created_by, created_at, updated_at) VALUES ('x', 90, 'Rollout stuck 检查支付回调', 'open', 'you', '2026-12-01', '2026-12-01');
+             UPDATE tasks SET details = 'pods crash on 退款' WHERE id = 'x';
+             INSERT INTO notes (id, ref, kind, title, created_by, created_at, updated_at) VALUES ('n', 90, 'knowledge', 'Ledger lag 对账延迟', 'you', '2026-12-01', '2026-12-01');
+             UPDATE notes SET body = 'after pulsar' WHERE id = 'n';
+             INSERT INTO skills (id, name, created_at, updated_at) VALUES ('s', 'slow-queries', '2026-12-01', '2026-12-01');
+             UPDATE skills SET body = '查慢查询' WHERE id = 's';",
+        )
+        .unwrap_or_else(|e| panic!("a plain write failed: {e}"));
+        let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(
+            n("SELECT count(*) FROM tasks_fts WHERE tasks_fts MATCH 'crash'"),
+            1
+        );
+        assert_eq!(
+            n("SELECT count(*) FROM notes_fts WHERE notes_fts MATCH 'pulsar'"),
+            1
+        );
+        assert_eq!(
+            n("SELECT count(*) FROM skills_fts WHERE skills_fts MATCH 'slow'"),
+            1
+        );
+        c.execute_batch("DELETE FROM tasks WHERE id = 'x'; DELETE FROM notes WHERE id = 'n'; DELETE FROM skills WHERE id = 's';")
+            .unwrap();
+        assert_eq!(
+            n("SELECT count(*) FROM tasks_fts WHERE tasks_fts MATCH 'crash'"),
+            0
+        );
+        // the index is whole: FTS5's own check finds nothing out of step
+        for t in ["tasks_fts", "notes_fts", "skills_fts"] {
+            c.execute(
+                &format!("INSERT INTO {t}({t}) VALUES ('integrity-check')"),
+                [],
+            )
+            .unwrap_or_else(|e| panic!("{t}: {e}"));
+        }
+    }
+
+    #[test]
+    fn the_index_needs_no_function_of_conduits_so_other_programs_can_write() {
+        // a new store
+        let c = store_at(MIGRATIONS.len());
+        let uses: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE sql LIKE '%fts_text%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(uses, 0);
+        written_by_another_program(&c);
+    }
+
+    #[test]
+    fn a_store_left_by_the_unreleased_cjk_index_is_put_back_and_writable_again() {
+        // Arrange: version 14 as the unreleased build made it, with a row in each table
+        let c = store_at(13);
+        c.execute("INSERT INTO tasks (id, ref, title, status, created_by, created_at, updated_at) VALUES ('t', 1, '检查支付回调 checkout', 'open', 'you', '2026-12-01', '2026-12-01')", []).unwrap();
+        c.execute_batch(OLD_14).unwrap();
+        c.pragma_update(None, "user_version", 14).unwrap();
+        // without the function, as any other program (or this build) has it: every write failed
+        let e = c
+            .execute("UPDATE tasks SET title = 'x' WHERE id = 't'", [])
+            .unwrap_err();
+        assert!(e.to_string().contains("fts_text"), "{e}");
+        // Act
+        migrate(&c).unwrap();
+        // Assert: the kept row is found again, and plain writes work
+        let n: i64 = c
+            .query_row(
+                "SELECT count(*) FROM tasks_fts WHERE tasks_fts MATCH 'checkout'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "kept rows are indexed again");
+        written_by_another_program(&c);
+    }
+
+    #[test]
+    fn a_store_from_before_finds_its_chinese_by_any_characters_side_by_side() {
+        let c = store_at(13);
+        c.execute("INSERT INTO tasks (id, ref, title, status, created_by, created_at, updated_at) VALUES ('t', 1, '检查支付回调', 'open', 'you', '2026-12-01', '2026-12-01')", []).unwrap();
+        migrate(&c).unwrap();
+        let hit = |q: &str| -> i64 {
+            let (cond, words) =
+                crate::server::ai::panel::tasks::cjk_filter(q, &["title", "details", "resolution"])
+                    .unwrap();
+            c.query_row(
+                &format!("SELECT count(*) FROM tasks WHERE {cond}"),
+                rusqlite::params_from_iter(words),
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(hit("支付"), 1);
+        assert_eq!(hit("付回调"), 1);
+        assert_eq!(hit("回"), 1, "one character too");
+        assert_eq!(hit("支付 回调"), 1);
+        assert_eq!(hit("退款"), 0);
+        c.execute("UPDATE tasks SET title = '退款' WHERE id = 't'", [])
+            .unwrap();
+        assert_eq!(hit("支付"), 0, "and follow an edit");
+    }
+
+    #[test]
+    fn bringing_a_large_store_up_to_date_holds_the_write_lock_only_briefly() {
+        // Arrange: 10,000 tasks and 10,000 notes, CJK and Latin, as a long-used store has
+        let c = store_at(13);
+        c.execute_batch("BEGIN").unwrap();
+        for i in 0..10_000 {
+            c.execute(
+                "INSERT INTO tasks (id, ref, title, details, status, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'open', 'you', '2026-12-01', '2026-12-01')",
+                rusqlite::params![format!("t{i}"), i, format!("检查支付回调 rollout {i}"), "pods in a crash loop after the deploy; 对账延迟 ".repeat(8)],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO notes (id, ref, kind, title, body, created_by, created_at, updated_at) VALUES (?1, ?2, 'knowledge', ?3, ?4, 'you', '2026-12-01', '2026-12-01')",
+                rusqlite::params![format!("n{i}"), i, format!("Ledger lag {i}"), "reconciliation runs after pulsar, so lag rises first ".repeat(8)],
+            )
+            .unwrap();
+        }
+        c.execute_batch("COMMIT").unwrap();
+        // Act: timed by this thread's CPU time, not the clock, so tests and builds running beside
+        // it (they share the CPU) do not fail it; the work is all on this thread
+        let cpu = || {
+            let mut t = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: a valid timespec to fill, for a clock every supported system has
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+            std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+        };
+        let (started, wall) = (cpu(), std::time::Instant::now());
+        migrate(&c).unwrap();
+        let took = cpu() - started;
+        // Assert: well inside the 5 s another Conduit process waits for the lock before it fails
+        eprintln!(
+            "migrations 14-17 over 10k tasks and 10k notes: {took:?} CPU, {:?} wall",
+            wall.elapsed()
+        );
+        assert!(took < std::time::Duration::from_millis(2500), "{took:?}");
+    }
+
     #[test]
     fn the_store_is_copied_once_a_day_and_only_the_latest_week_is_kept() {
         let _g = super::super::tasks::tests::fresh();
@@ -657,6 +1078,11 @@ mod tests {
             )
         })
         .unwrap();
+        super::super::tasks::create(
+            &serde_json::from_value(serde_json::json!({ "title": "kept in the copy" })).unwrap(),
+            &super::super::Actor::You,
+        )
+        .unwrap();
         let made = back_up_daily().unwrap().expect("made today");
         assert!(back_up_daily().unwrap().is_none(), "once a day");
         let copy = Connection::open(&made).unwrap();
@@ -666,6 +1092,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(n, 1, "a whole copy");
+        // its search indexes agree with its own rows (a VACUUM may number rows anew)
+        for t in ["tasks_fts", "notes_fts", "skills_fts"] {
+            copy.execute(
+                &format!("INSERT INTO {t}({t}) VALUES ('integrity-check')"),
+                [],
+            )
+            .unwrap_or_else(|e| panic!("{t}: {e}"));
+        }
         let left = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(left, BACKUPS_KEPT);
         assert!(made.exists(), "today's is among those kept");
@@ -838,6 +1272,30 @@ mod tests {
             .unwrap();
         assert_eq!(v as usize, MIGRATIONS.len());
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn the_store_opens_from_an_async_worker_of_either_runtime() {
+        // multi-threaded (the app, `serve`): the wait moves off the worker; current-thread (where
+        // `block_in_place` would panic): opened as it is
+        for multi in [true, false] {
+            let p = temp();
+            let rt = if multi {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .build()
+            } else {
+                tokio::runtime::Builder::new_current_thread().build()
+            }
+            .unwrap();
+            let opened = rt.block_on(async {
+                let p = p.to_path_buf();
+                tokio::spawn(async move { open_off_the_workers(&p).map(|_| ()) })
+                    .await
+                    .unwrap()
+            });
+            assert!(opened.is_ok(), "{multi}: {opened:?}");
+        }
     }
 
     #[test]

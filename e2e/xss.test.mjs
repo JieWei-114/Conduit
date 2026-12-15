@@ -19,6 +19,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { launchBrowser, service, startConduit } from './lib/conduit.mjs';
+import { cleanUp, deleteKafkaTopics, deletePulsarTopics } from './lib/brokers.mjs';
 
 const PG = service('POSTGRES');
 const MY = service('MYSQL');
@@ -78,8 +79,14 @@ before(async () => {
 after(async () => {
   hostileServer?.closeAllConnections?.();
   hostileServer?.close();
-  await browser?.close();
-  await c?.stop();
+  // the hostile records' topic, so nothing is left on the sandbox broker; each step runs even
+  // when one before it fails
+  await cleanUp([
+    ['browser', async () => browser?.close()],
+    ['Conduit', async () => c?.stop()],
+    KAFKA && ['Kafka topics', () => deleteKafkaTopics(KAFKA, [`${T}-xss`])],
+    PULSAR && ['Pulsar topics', () => deletePulsarTopics(PULSAR.replace(/^pulsar(\+ssl)?:\/\//, 'http://').replace(/:\d+$/, ':8080'), [`persistent://public/default/${T}-xss`])],
+  ]);
 });
 
 /** Poll `check` until it is true or `ms` pass; the last value either way. */

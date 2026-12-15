@@ -29,7 +29,7 @@ yaml-rust2 = "0.10"
 toml = "0.8"
 aho-corasick = "1"
 # the AI panel's store (tasks, memory, inbox, agents, sessions): SQLite built in, with FTS5 search
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "functions"] }
 # the Deploy panel's Kubernetes side: the user's kubeconfig (exec plugins included), watches.
 # The oldest API version it offers: Deployments, ReplicaSets, Pods and Events read the same on
 # every cluster still supported.
@@ -49,6 +49,8 @@ x509-parser = "0.16"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart", "stream"] }
 base64 = "0.22"
 futures-util = "0.3"
+# the router called in-process for each stream carried on /api/streams (server/streams.rs)
+tower = { version = "0.5", features = ["util"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 once_cell = "1"
 chrono = { version = "0.4", features = ["clock", "serde"] }
@@ -90,6 +92,11 @@ cbc = { version = "0.1", features = ["alloc"] }
 ctr = "0.9"
 ecb = { version = "0.1", features = ["alloc"] }
 flate2 = "1"
+# the HTTP panel and the webhook receiver undo a body's Content-Encoding (protocols/encoding.rs):
+# br and zstd beside flate2's gzip and deflate; both already in the tree (brotli through
+# tauri's build tooling, zstd through mysql_async)
+brotli-decompressor = "6"
+zstd = "0.13"
 hex = "0.4"
 hmac = "0.12"
 jsonwebtoken = "9"
@@ -123,5 +130,6 @@ security-framework = "3"
 objc2 = "0.6"
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
 proptest = "1"
+# brotli bodies for the decoder's tests
+brotli = "9"

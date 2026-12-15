@@ -1,6 +1,7 @@
 import { CopyButton } from './AttemptLog';
 import { formatJson } from '../lib/json';
 import { useStoreFailure } from '../lib/storeStatus';
+import { confirmLabel, useArmedConfirm } from '../hooks/useArmedConfirm';
 import {
   Component,
   Fragment,
@@ -17,6 +18,7 @@ import {
   type ReactNode,
   type TextareaHTMLAttributes,
 } from 'react';
+import { LongValue } from './LongValue';
 
 export function PanelHead({
   title,
@@ -115,6 +117,7 @@ export function ReqTabs<T extends { id: number }>({
   onClose,
   onAdd,
   addTitle = 'New tab',
+  unsent,
 }: {
   tabs: T[];
   activeId: number;
@@ -126,46 +129,46 @@ export function ReqTabs<T extends { id: number }>({
   onClose: (id: number) => void;
   onAdd: () => void;
   addTitle?: string;
+  /** a tab holding changes that were neither sent nor saved: closing it asks for a second click */
+  unsent?: (t: T) => boolean;
 }) {
+  // the tab shown is scrolled into the strip: a new one opens past the edge on a phone
+  const strip = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = strip.current?.querySelector<HTMLElement>('.req-tab.active');
+    el?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [activeId, tabs.length]);
+  const closing = useArmedConfirm();
+  const close = (t: T) => {
+    if (unsent?.(t) && !closing.isArmed(String(t.id))) return closing.arm(String(t.id));
+    closing.disarm();
+    onClose(t.id);
+  };
   return (
-    <div className="req-tabs" role="tablist" aria-label={ariaLabel}>
+    <div className="req-tabs" role="tablist" aria-label={ariaLabel} ref={strip}>
       {tabs.map((t) => {
         const s = state?.(t);
         return (
-          <button
-            type="button"
-            key={t.id}
-            className={`req-tab ${t.id === activeId ? 'active' : ''}`}
-            role="tab"
-            aria-selected={t.id === activeId}
-            onClick={() => onSelect(t.id)}
-            title={tabTitle(label(t), title?.(t))}
-          >
-            {s && <span className={`dot ${s === 'busy' ? 'connecting' : s}`} aria-label={s} />}
-            <span className="req-tab-label">{label(t)}</span>
+          <div key={t.id} className={`req-tab ${t.id === activeId ? 'active' : ''}`} role="presentation" title={tabTitle(label(t), title?.(t))}>
+            <button type="button" className="req-tab-main" role="tab" aria-selected={t.id === activeId} onClick={() => onSelect(t.id)}>
+              {s && <span className={`dot ${s === 'busy' ? 'connecting' : s}`} aria-label={s} />}
+              <span className="req-tab-label">{label(t)}</span>
+            </button>
+            {/* beside the tab, not inside it: a control nested in a tab is not announced or reached as one */}
             {tabs.length > 1 && (
-              <i
-                className="chip-x"
-                role="button"
-                tabIndex={0}
-                aria-label="Close tab"
-                title="Close tab"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onClose(t.id);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onClose(t.id);
-                  }
-                }}
+              <button
+                type="button"
+                className={`chip-x ${closing.showsArmed(String(t.id)) ? 'chip-x-armed' : ''}`}
+                aria-label={closing.showsArmed(String(t.id)) ? `${confirmLabel('close')} ${label(t)}` : `Close ${label(t)}`}
+                title={closing.showsArmed(String(t.id)) ? `${confirmLabel('close it')}: its changes were not sent or saved` : 'Close tab'}
+                onClick={() => close(t)}
+                onMouseLeave={closing.disarm}
+                onBlur={closing.disarm}
               >
-                ✕
-              </i>
+                {closing.showsArmed(String(t.id)) ? 'Close?' : '✕'}
+              </button>
             )}
-          </button>
+          </div>
         );
       })}
       <button type="button" className="req-tab req-tab-add" aria-label={addTitle} title={addTitle} onClick={onAdd}>
@@ -432,6 +435,7 @@ export const FeedRow = memo(function FeedRow({
   tone,
   copy,
   pretty = true,
+  clip = false,
 }: {
   channel: ReactNode;
   at?: string;
@@ -440,6 +444,8 @@ export const FeedRow = memo(function FeedRow({
   tone?: string;
   copy?: boolean;
   pretty?: boolean;
+  /** show a long message's start and "Show all" (a dialog with the whole value), not all of it */
+  clip?: boolean;
 }) {
   const shown = pretty ? tryJson(text) ?? text : text;
   return (
@@ -450,7 +456,7 @@ export const FeedRow = memo(function FeedRow({
         {copy && text && <CopyButton text={text} title="Copy this message" />}
       </div>
       {meta && <div className="feed-props">{meta}</div>}
-      {text && <div className="feed-msg">{shown}</div>}
+      {text && (clip ? <LongValue text={text} pretty={pretty} title="Message value" className="feed-msg" /> : <div className="feed-msg">{shown}</div>)}
     </div>
   );
 });
@@ -537,7 +543,9 @@ export function SavedStart({ title, what, items, action, onOpen }: { title: stri
 /** One panel's content kept apart from the rest: a panel that throws while it renders shows what
  *  went wrong and a way back, instead of React unmounting the whole window. The other panels, their
  *  tabs and what they hold stay as they are. */
-export class PanelBoundary extends Component<{ name: string; children: ReactNode }, { error: Error | null; tries: number }> {
+/** What failed to draw, caught so the rest keeps working: a whole panel, or one tool inside a
+ *  panel (a Utils tool), which leaves the panel and its other tools in place. */
+export class PanelBoundary extends Component<{ name: string; tool?: boolean; children: ReactNode }, { error: Error | null; tries: number }> {
   state = { error: null as Error | null, tries: 0 };
 
   static getDerivedStateFromError(error: Error) {
@@ -545,7 +553,7 @@ export class PanelBoundary extends Component<{ name: string; children: ReactNode
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error(`The ${this.props.name} panel stopped:`, error, info.componentStack);
+    console.error(`The ${this.props.name} ${this.props.tool ? 'tool' : 'panel'} stopped:`, error, info.componentStack);
   }
 
   render() {
@@ -557,12 +565,16 @@ export class PanelBoundary extends Component<{ name: string; children: ReactNode
       <div className="panel-boundary" role="alert">
         <Empty
           icon="⚠"
-          title={`The ${this.props.name} panel hit a problem`}
+          title={`The ${this.props.name} ${this.props.tool ? 'tool' : 'panel'} hit a problem`}
           hint={
-            <>
-              Something it was showing could not be drawn. The other panels are not affected. Try again to reopen this
-              panel; what it had saved is kept.
-            </>
+            this.props.tool ? (
+              <>Something it was showing could not be drawn. The other tools are not affected. Try again to reopen it.</>
+            ) : (
+              <>
+                Something it was showing could not be drawn. The other panels are not affected. Try again to reopen this
+                panel; what it had saved is kept.
+              </>
+            )
           }
         >
           <button className="btn-primary btn-sm" onClick={() => this.setState((s) => ({ error: null, tries: s.tries + 1 }))}>

@@ -4,7 +4,7 @@ import { AiNote } from '../../ai/AiNote';
 import { useFlash } from '../../hooks/useFlash';
 import { SaveAs } from '../../components/SaveAs';
 import { SecretField } from '../../components/SecretField';
-import { useArmedConfirm } from '../../hooks/useArmedConfirm';
+import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { AiReadToggle, Empty, FeedRow, LongField, PanelHead, ReqTabs, Section, persistLater } from '../../components/ui';
 import { CopyButton, Outcome, OutcomeView } from '../../components/AttemptLog';
 import { downloadJson } from '../../lib/share';
@@ -15,6 +15,7 @@ import type { AttemptError, AttemptLog, PulsarConnConfig, PulsarMessageIn } from
 import { dropKey, useStreamTabs } from '../streams/useStreamTabs';
 import { ConnectButton, LiveFeed, StreamStatus } from '../streams/LiveFeed';
 import { ViewTabs } from '../streams/ViewTabs';
+import { parsePairs } from '../streams/pairs';
 
 /** A consumed message as the server streams it now: the full id, key and event time too. */
 interface PMsg extends PulsarMessageIn {
@@ -65,6 +66,8 @@ interface TabRun {
   /** the end the shown peek read from */
   peekFrom?: 'latest' | 'earliest';
   peekWarning?: string;
+  /** the peek found fewer messages than asked: all the topic holds, said plainly */
+  peekNote?: string;
   stats?: unknown;
   /** the id of the last message published from this tab */
   published?: string;
@@ -141,7 +144,7 @@ const EMPTY: PulsarConnConfig = {
 
 // ── Chrome-style tabs: connection is SHARED across all tabs (left panel); each
 // tab is an independent consumer/producer (topic + subscription + filter + its
-// own live feed). Every tab's EventSource keeps streaming in the background even
+// own live feed). Every tab's stream keeps streaming in the background even
 // when another tab is active — so e.g. a bet-stream probe and a reward-stream
 // probe run at the same time.
 interface PTab {
@@ -232,7 +235,7 @@ export default function PulsarPanel() {
   const [peekCount, setPeekCount] = useState('5');
 
   // ── tabs (persisted, minus runtime feed state) ─────────────────────────────
-  // per-tab runtime (in memory only): live feed + consuming flag + EventSource; the connection
+  // per-tab runtime (in memory only): live feed + consuming flag + stream; the connection
   // state per tab: idle | connecting | live (subscribed) | error
   const { tabs, setTabs, activeId, setActiveId, active, tabsRef, setA, addTab, closeTab, feed: rawFeed, dropped: fell, consuming: isConsuming, stateOf, streaming, isOpen, toggleConsume, clearFeed } = useStreamTabs<
     PTab,
@@ -412,12 +415,12 @@ export default function PulsarPanel() {
     const id = active.id;
     const topic = active.topic.trim();
     const from = peekPos;
-    patchRun(id, () => ({ peeked: null, peekWarning: '' }));
+    patchRun(id, () => ({ peeked: null, peekWarning: '', peekNote: '' }));
     working(id, 'peek', 'Peeking…');
     const r = await adminPost('peek', { topic, position: from, count: Number(peekCount) || 5 }, id, 'peek');
     if (!stillOn(id, topic)) return;
     note(id, 'peek', r, r.ok ? `${plural(r.messages.length, 'message')} peeked${r.partitions ? ` from ${plural(r.partitions, 'partition')}` : ''}, nothing consumed` : '');
-    if (r.ok) patchRun(id, () => ({ peeked: r.messages, peekFrom: from, peekWarning: r.warning ?? '', partitions: r.partitions }));
+    if (r.ok) patchRun(id, () => ({ peeked: r.messages, peekFrom: from, peekWarning: r.warning ?? '', peekNote: r.note ?? '', partitions: r.partitions }));
   };
 
   const loadStats = async () => {
@@ -470,14 +473,9 @@ export default function PulsarPanel() {
     armed.disarm();
   };
 
-  const parseProps = (): Record<string, string> => {
-    const out: Record<string, string> = {};
-    for (const line of active.props.split('\n')) {
-      const i = line.indexOf(':');
-      if (i > 0) out[line.slice(0, i).trim()] = line.slice(i + 1).trim();
-    }
-    return out;
-  };
+  // a line that is not `name: value`, or a name typed twice, blocks Publish rather than going
+  // missing from what is sent
+  const propsRead = parsePairs(active.props, { what: 'Properties', unique: true });
 
   const run = runs[active.id] ?? NO_RUN;
   const outcomes = run.outcomes;
@@ -485,7 +483,13 @@ export default function PulsarPanel() {
   const delayText = active.delayMs.trim();
   const delayBad = delayText !== '' && !/^\d+$/.test(delayText);
   const topicSet = !!active.topic.trim();
-  const publishBlock = !topicSet ? 'Enter a topic first.' : delayBad ? 'Deliver after is a whole number of milliseconds, or blank.' : '';
+  const publishBlock = !topicSet
+    ? 'Enter a topic first.'
+    : delayBad
+      ? 'Deliver after is a whole number of milliseconds, or blank.'
+      : propsRead.problems.length
+        ? `${propsRead.problems[0]}.`
+        : '';
 
   // ── publishing: a second click where a slip would cost ───────────────────
   const savedNow = conns.find((c) => c.name === pickedConn);
@@ -515,7 +519,7 @@ export default function PulsarPanel() {
         topic,
         payload: active.payload,
         payloadBase64: !!active.payloadBase64,
-        properties: parseProps(),
+        properties: Object.fromEntries(propsRead.pairs),
         key: active.key,
         deliverAfterMs: delayText ? Number(delayText) : 0,
       },
@@ -579,6 +583,7 @@ export default function PulsarPanel() {
   const cs = activeState?.s ?? 'idle';
 
   const needAdmin = !adminUrl.trim();
+  const urlBad = !!conn.serviceUrl.trim() && !/^pulsar(\+ssl)?:\/\/\S/i.test(conn.serviceUrl.trim());
   // a typed subscription name joins a real subscription: Connect waits for the confirmation
   const typedSub = active.subscription.trim();
   const joinConfirmed = !!typedSub && joinOk[active.id] === typedSub;
@@ -666,7 +671,7 @@ export default function PulsarPanel() {
               onMouseLeave={armed.disarm}
               onBlur={armed.disarm}
             >
-              {armed.showsArmed('delete') ? 'Confirm delete' : 'Delete'}
+              {armed.showsArmed('delete') ? confirmLabel('delete') : 'Delete'}
             </button>
           </div>
           {pickedConn && conns.some((c) => c.name === pickedConn) && (
@@ -683,8 +688,10 @@ export default function PulsarPanel() {
             <label className="field-first" htmlFor="pulsar-service-url">
               Service URL
             </label>
-            <LongField url id="pulsar-service-url" value={conn.serviceUrl} spellCheck={false} placeholder="pulsar://localhost:6650" onChange={(v) => setC('serviceUrl', v)} />
-            <div className="hint">
+            <LongField url id="pulsar-service-url" aria-invalid={urlBad} value={conn.serviceUrl} spellCheck={false} placeholder="pulsar://localhost:6650" onChange={(v) => setC('serviceUrl', v)} />
+            {/* said as it is typed, as Connect and Publish would refuse it */}
+            <div className={`hint ${urlBad ? 'text-bad' : ''}`}>
+              {urlBad ? 'A service URL starts with ' : ''}
               <code>pulsar://host:6650</code> or <code>pulsar+ssl://host:6651</code>.
             </div>
 
@@ -831,9 +838,23 @@ export default function PulsarPanel() {
               <span className="hint m-0">{active.payloadBase64 ? 'Sent as the bytes it decodes to.' : 'JSON or plain text.'}</span>
             </div>
             <label htmlFor="pulsar-props">Properties</label>
-            <textarea id="pulsar-props" rows={2} value={active.props} spellCheck={false} placeholder="source: conduit" onChange={(e) => setA('props', e.target.value)} />
-            <div className="hint">
-              Per-message metadata, one <code>name: value</code> per line.
+            <textarea
+              id="pulsar-props"
+              rows={2}
+              value={active.props}
+              spellCheck={false}
+              placeholder="source: conduit"
+              aria-invalid={propsRead.problems.length > 0}
+              onChange={(e) => setA('props', e.target.value)}
+            />
+            <div className={`hint ${propsRead.problems.length ? 'text-bad' : ''}`}>
+              {propsRead.problems.length ? (
+                propsRead.problems.join('. ') + '.'
+              ) : (
+                <>
+                  Per-message metadata, one <code>name: value</code> per line.
+                </>
+              )}
             </div>
             <div className="conn-row">
               <div className="grow">
@@ -869,14 +890,14 @@ export default function PulsarPanel() {
                   onMouseLeave={armed.disarm}
                   onBlur={armed.disarm}
                 >
-                  {armed.showsArmed('publish') ? 'Confirm publish' : 'Publish'}
+                  {armed.showsArmed('publish') ? confirmLabel('publish', conn.serviceUrl.trim()) : 'Publish'}
                 </button>
               )}
               <span className={`hint m-0 ${publishRisks.length && !publishBlock ? 'text-warn' : ''}`}>
                 {publishBlock ||
                   (publishRisks.length ? (
                     <>
-                      To {conn.serviceUrl.trim()}: {publishRisks.join('; ')}. {armed.showsArmed('publish') ? 'Press again to publish.' : 'Publish asks twice.'}
+                      To {conn.serviceUrl.trim()}: {publishRisks.join('; ')}. {armed.showsArmed('publish') ? '' : 'Publish asks twice.'}
                     </>
                   ) : (
                     <>
@@ -963,7 +984,7 @@ export default function PulsarPanel() {
                             onMouseLeave={armed.disarm}
                             onBlur={armed.disarm}
                           >
-                            {armed.showsArmed(`skip:${s.name}`) ? `Confirm: skip ${s.backlog}` : 'Clear backlog'}
+                            {armed.showsArmed(`skip:${s.name}`) ? confirmLabel(`skip ${plural(s.backlog, 'message')}`) : 'Clear backlog'}
                           </button>{' '}
                           <button
                             className="btn-secondary btn-sm btn-danger"
@@ -972,7 +993,7 @@ export default function PulsarPanel() {
                             onMouseLeave={armed.disarm}
                             onBlur={armed.disarm}
                           >
-                            {armed.showsArmed(`del:${s.name}`) ? 'Confirm delete' : 'Delete'}
+                            {armed.showsArmed(`del:${s.name}`) ? confirmLabel('delete') : 'Delete'}
                           </button>
                         </td>
                       </tr>
@@ -1009,6 +1030,7 @@ export default function PulsarPanel() {
             </div>
             <OutcomeView o={outcomes.peek} secrets={secrets} />
             {run.peekWarning && <div className="text-warn break mt-2">{run.peekWarning}</div>}
+            {run.peekNote && peeked && peeked.length > 0 && <div className="hint break mt-2">{run.peekNote}</div>}
             {!peeked && !outcomes.peek?.busy && (
               <Empty
                 className="mt-3"
@@ -1059,6 +1081,7 @@ export default function PulsarPanel() {
                       pretty={m.payloadEncoding !== 'base64'}
                       meta={msgMeta(m)}
                       copy
+                      clip
                     />
                   ))}
                 </div>
@@ -1147,6 +1170,7 @@ export default function PulsarPanel() {
                   pretty={m.payloadEncoding !== 'base64'}
                   meta={msgMeta(m)}
                   copy
+                  clip
                 />
               )}
               emptyHint={

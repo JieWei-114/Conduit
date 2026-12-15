@@ -108,7 +108,10 @@ pub fn when(text: &str, now: i64) -> Result<i64, String> {
         return Ok(d.timestamp());
     }
     let ago = t.strip_prefix('-').unwrap_or(t);
-    let (num, unit) = ago.split_at(ago.len().saturating_sub(1));
+    // the unit is the last character, not the last byte: `15分` or `2h…` must be turned down, not
+    // split inside a character
+    let unit_at = ago.char_indices().last().map_or(0, |(i, _)| i);
+    let (num, unit) = ago.split_at(unit_at);
     let secs = match unit {
         "s" => 1,
         "m" => 60,
@@ -491,6 +494,15 @@ mod tests {
         assert!(window(&q, Some("yesterday"), None, now)
             .unwrap_err()
             .contains("not a time"));
+        // a unit outside ASCII is turned down, not split inside the character
+        for t in ["15分", "-2時", "1h…", "“2h”"] {
+            assert!(
+                window(&q, Some(t), None, now)
+                    .unwrap_err()
+                    .contains("not a time"),
+                "{t}"
+            );
+        }
         // an analytic row: its fields, no time
         assert_eq!(
             line_of(&json!({ "status": "502", "n": "7" })).text,

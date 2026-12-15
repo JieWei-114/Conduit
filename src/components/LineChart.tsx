@@ -51,6 +51,18 @@ export function runsOf(points: Point[]): Point[][] {
   return runs;
 }
 
+/** The values the y axis spans for lines from `v0` to `v1` (thresholds included): at least 1% of
+ *  their size, so a value that barely moves (100.01 to 100.03) is drawn nearly flat rather than
+ *  as a wall from the bottom to the top; a flat line at 0 spans ±1. Then 5% of room above and
+ *  below, so a line at the top or the bottom is not drawn on the edge. */
+export function valueRange(v0: number, v1: number): [number, number] {
+  const mid = (v0 + v1) / 2;
+  const least = Math.abs(mid) * 0.01 || 2;
+  if (v1 - v0 < least) [v0, v1] = [mid - least / 2, mid + least / 2];
+  const pad = (v1 - v0) * 0.05;
+  return [v0 - pad, v1 + pad];
+}
+
 const styleOf = (i: number) => ({ className: `log-c${i % 6}`, dash: DASHES[Math.floor(i / 6) % DASHES.length] });
 
 function Swatch({ i }: { i: number }) {
@@ -63,8 +75,9 @@ function Swatch({ i }: { i: number }) {
 }
 
 /** Lines over time, with a dashed line at each threshold and the values under the pointer (or,
- *  focused, under the arrow keys). */
-export function LineChart({ lines, above, below, title }: { lines: Line[]; above?: number; below?: number; title: string }) {
+ *  focused, under the arrow keys). `floor`: the least a value can be (a count's 0), so the axis
+ *  never reaches below it; `limitLabel` names the dashed line in the legend. */
+export function LineChart({ lines, above, below, title, floor, limitLabel }: { lines: Line[]; above?: number; below?: number; title: string; floor?: number; limitLabel?: string }) {
   const [hover, setHover] = useState<number | null>(null);
   // the values under the cursor are read out only while stepped through with the keys: a pointer
   // moving over the chart would have a screen reader announce every move
@@ -81,13 +94,12 @@ export function LineChart({ lines, above, below, title }: { lines: Line[]; above
       }
     if (t0 === Infinity) return null;
     for (const x of [above, below]) if (x != null && Number.isFinite(x)) [v0, v1] = [Math.min(v0, x), Math.max(v1, x)];
-    if (v0 === v1) [v0, v1] = [v0 - 1, v1 + 1];
-    // a little room above and below, so a line at the top or the bottom is not drawn on the edge
-    const pad = (v1 - v0) * 0.05;
-    [v0, v1] = [v0 - pad, v1 + pad];
+    [v0, v1] = valueRange(v0, v1);
+    // the room below never goes past what a value can be (a count's 0)
+    if (floor != null) v0 = Math.max(floor, v0);
     if (t0 === t1) [t0, t1] = [t0 - 1, t1 + 1];
     return { t0, t1, v0, v1 };
-  }, [lines, above, below]);
+  }, [lines, above, below, floor]);
   /** every time a line has a value at, for the arrow keys to step through */
   const times = useMemo(() => [...new Set(lines.flatMap((l) => l.points.filter((p) => Number.isFinite(p.v)).map((p) => p.t)))].sort((a, b) => a - b), [lines]);
   if (!box)
@@ -196,6 +208,17 @@ export function LineChart({ lines, above, below, title }: { lines: Line[]; above
                   <Swatch i={i} /> {l.label}{' '}
                 </span>
               ))}
+            {limitLabel &&
+              [above, below].map((v, i) =>
+                v != null && Number.isFinite(v) ? (
+                  <span key={`limit-${i}`}>
+                    <svg className="chart-swatch" viewBox="0 0 16 6" aria-hidden>
+                      <line className="chart-line-limit" x1={0} x2={16} y1={3} y2={3} style={{ stroke: 'var(--bad)' }} />
+                    </svg>{' '}
+                    {limitLabel} {fmtNumber(v)}
+                  </span>
+                ) : null,
+              )}
           </span>
         )}
         <span>{fmtClock(box.t1, dated)}</span>

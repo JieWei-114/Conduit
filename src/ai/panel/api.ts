@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { plural } from '../../lib/text';
+import { StreamSource } from '../../lib/streams';
 
 /** The AI panel's data, as the backend gives it (`/api/ai-panel`). */
 
@@ -40,6 +41,11 @@ export interface Task {
   handoff: string;
   handoffAt: string | null;
   handoffBy: string | null;
+  /** the latest lines of its handoff log, newest first, and how many it holds */
+  handoffLog: HandoffLine[];
+  handoffLines: number;
+  /** the next step: from the lines added since its handoff was written, else from it */
+  next: string | null;
   /** not raised as needing a look until this day (YYYY-MM-DD): "still on it" */
   snoozeUntil: string | null;
   aiMayEdit: boolean;
@@ -53,6 +59,18 @@ export interface Task {
   closedBy: string | null;
 }
 
+/** A line of a task's handoff log: one a writer added, or one Conduit noted when a session was
+ *  cut off, compacted, cleared or ended. */
+export interface HandoffLine {
+  id: number;
+  at: string;
+  by: string;
+  /** the session's project or client as it was then */
+  who?: string;
+  kind: 'note' | 'interrupted' | 'compact' | 'cleared' | 'ended';
+  text: string;
+}
+
 export interface Note {
   id: string;
   /** its short number, N12 */
@@ -61,8 +79,8 @@ export interface Note {
   title: string;
   body: string;
   answer: string;
-  /** a question's: open or answered; a note's: empty */
-  status: '' | 'open' | 'answered';
+  /** a question's: open, answered, or withdrawn (the assistant took it back); a note's: empty */
+  status: '' | 'open' | 'answered' | 'withdrawn';
   answeredAt: string | null;
   answeredBy: string | null;
   topic: string | null;
@@ -111,9 +129,9 @@ export interface InboxItem {
   answer: any;
   createdAt: string;
   handledAt: string | null;
-  /** A waiting proposal's task or memory as it is now. */
+  /** A waiting proposal's task or note as it is now. */
   now?: Record<string, unknown>;
-  /** A waiting proposal's task or memory was deleted since. */
+  /** A waiting proposal's task or note was deleted since. */
   gone: boolean;
   /** where it came from: the session's client and project, the topic it is about */
   from?: { client: string | null; project: string | null; topic: string | null };
@@ -157,11 +175,11 @@ export async function call<T>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path:
 // one stream for the whole panel: each page says what it reads again
 type Listener = (what: string) => void;
 const listeners = new Set<Listener>();
-let stream: EventSource | null = null;
+let stream: StreamSource | null = null;
 let retry: ReturnType<typeof setTimeout> | undefined;
 
 function connect() {
-  stream = new EventSource('/api/ai-panel/events');
+  stream = new StreamSource('/api/ai-panel/events');
   stream.addEventListener('changed', (e) => {
     const what = JSON.parse((e as MessageEvent).data).what as string;
     listeners.forEach((l) => l(what));
@@ -169,7 +187,7 @@ function connect() {
   // opened again after a drop: anything may have changed meanwhile
   stream.onopen = () => listeners.forEach((l) => l('all'));
   stream.onerror = () => {
-    if (stream?.readyState !== EventSource.CLOSED) return;
+    if (stream?.readyState !== StreamSource.CLOSED) return;
     stream = null;
     retry = setTimeout(() => listeners.size && connect(), 3000);
   };
@@ -254,6 +272,11 @@ export interface Skill {
 
 export interface Session {
   id: string;
+  /** What it is called, by what it worked on (its tasks and topic), else its project or client;
+   *  numbered when several share a name. */
+  name: string;
+  /** What it asked or proposed that still waits in the inbox. */
+  waiting: number;
   /** the user paused it: its tools refuse until resumed; other sessions go on */
   paused: boolean;
   client: string;
@@ -273,6 +296,8 @@ export interface Session {
   topic: string | null;
   /** Its calls that made something, by tool (`task_add`: 2, `http_prepare`: 1, …). */
   made: Record<string, number>;
+  /** The task it is on: picked (briefing with a task, continue), else last started or handed off. */
+  task: { id: string; ref: string; title: string; status: Status } | null;
 }
 
 
@@ -294,7 +319,7 @@ export function dayOf(iso: string, now = new Date()): string {
   return d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric' });
 }
 
-/** What a session left, in words ("2 tasks · 1 memory · 3 prepared"). */
+/** What a session left, in words ("2 tasks · 1 note · 3 prepared"). */
 export function madeWords(made: Record<string, number>): string[] {
   const n = (t: string) => made[t] ?? 0;
   const prepared = Object.entries(made)
@@ -389,9 +414,15 @@ export function size(bytes: number): string {
 }
 
 /** Open a page of the AI panel, maybe on one item: pages ask the panel through this. */
+/** The client without its version ("Claude Code 2.1.283" → "Claude Code"), as the server names
+ *  a session. */
+export const clientName = (client: string) => client.replace(/\s+v?\d[\w.-]*$/, '') || client;
+
 export const OPEN_AI_PAGE = 'conduit:ai-page';
-export function openAiPage(page: string, focus?: string) {
-  window.dispatchEvent(new CustomEvent(OPEN_AI_PAGE, { detail: { page, focus } }));
+/** Open an AI page, maybe on one item (`focus`) or, on Tasks, a filter (`show`: a status,
+ *  `overdue` or `done_week`). */
+export function openAiPage(page: string, focus?: string, show?: string) {
+  window.dispatchEvent(new CustomEvent(OPEN_AI_PAGE, { detail: { page, focus, show } }));
 }
 
 /** An open task that needs a look (overdue, urgent and untouched, its handoff gone stale), and why. */

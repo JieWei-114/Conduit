@@ -990,6 +990,8 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "brotli",
+ "brotli-decompressor",
  "bytes",
  "cbc",
  "chrono",
@@ -1057,6 +1059,7 @@ dependencies = [
  "webpki-roots 0.26.11",
  "x509-parser",
  "yaml-rust2",
+ "zstd",
 ]
 
 [[package]]

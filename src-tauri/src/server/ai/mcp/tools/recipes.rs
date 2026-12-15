@@ -171,10 +171,10 @@ impl Conduit {
     ) -> Result<CallToolResult, McpError> {
         let steps = match steps_of(&a.steps) {
             Ok(s) => s,
-            Err(e) => return refused("utils_run", e, json!({})),
+            Err(e) => return refused("utils_run", e),
         };
         if steps.is_empty() {
-            return refused("utils_run", "give at least one step".into(), json!({}));
+            return refused("utils_run", "give at least one step".into());
         }
         // a key is the user's: what needs one, or makes one, runs only in a recipe they allowed
         if let Some(s) = steps.iter().find(|s| {
@@ -182,7 +182,7 @@ impl Conduit {
                 || crate::server::operate::recipes::catalog::find(&s.op)
                     .is_some_and(|spec| spec.params.iter().any(|p| p.secret))
         }) {
-            return refused("utils_run", format!("{} needs or makes a key: put it in a recipe the user saves and marks AI can run (recipe_prepare, then recipe_run)", s.op), json!({ "op": s.op }));
+            return refused("utils_run", format!("{} needs or makes a key: put it in a recipe the user saves and marks AI can run (recipe_prepare, then recipe_run)", s.op));
         }
         let recipe = crate::server::operate::recipes::Recipe {
             name: String::new(),
@@ -193,15 +193,10 @@ impl Conduit {
         let ops: Vec<String> = recipe.steps.iter().map(|s| s.op.clone()).collect();
         let r = match run_off_thread(recipe, Default::default()).await {
             Ok(r) => r,
-            Err(e) => return refused("utils_run", e, json!({ "steps": ops })),
+            Err(e) => return refused("utils_run", e),
         };
         let r = &r;
-        assistant::record(
-            "utils_run",
-            &format!("Ran {}", ops.join(" → ")),
-            r.ok,
-            json!({ "steps": ops }),
-        );
+        assistant::record(&format!("Ran {}", ops.join(" → ")));
         result(Ok(recipe_answer(r)))
     }
 
@@ -214,7 +209,7 @@ impl Conduit {
     ) -> Result<CallToolResult, McpError> {
         let saved = match assistant::runnable_recipe(&a.name) {
             Ok(r) => r,
-            Err(e) => return refused("recipe_run", e, json!({ "name": a.name })),
+            Err(e) => return refused("recipe_run", e),
         };
         let draft = &saved["draft"];
         let vars = draft["vars"].as_array().cloned().unwrap_or_default();
@@ -234,7 +229,6 @@ impl Conduit {
             return refused(
                 "recipe_run",
                 format!("{n} is a secret of the recipe: it keeps its own"),
-                json!({ "name": a.name }),
             );
         }
         // a secret goes only where the user put it: an input or value naming one would carry the
@@ -249,7 +243,6 @@ impl Conduit {
                 format!(
                     "{{{{{n}}}}} is a secret of the recipe: only the recipe's own steps use it"
                 ),
-                json!({ "name": a.name }),
             );
         }
         let defaults = vars
@@ -269,7 +262,6 @@ impl Conduit {
                 return refused(
                     "recipe_run",
                     format!("the saved recipe could not be read ({e})"),
-                    json!({ "name": a.name }),
                 )
             }
         };
@@ -284,15 +276,10 @@ impl Conduit {
         let given = a.vars.unwrap_or_default().into_iter().collect();
         let r = match run_off_thread(recipe, given).await {
             Ok(r) => r,
-            Err(e) => return refused("recipe_run", e, json!({ "name": a.name })),
+            Err(e) => return refused("recipe_run", e),
         };
         let r = &r;
-        assistant::record(
-            "recipe_run",
-            &format!("Ran the recipe {}", a.name),
-            r.ok,
-            json!({ "name": a.name }),
-        );
+        assistant::record(&format!("Ran the recipe {}", a.name));
         result(Ok(recipe_answer(r)))
     }
 
@@ -304,14 +291,14 @@ impl Conduit {
         Parameters(a): Parameters<RecipePrepareArgs>,
     ) -> Result<CallToolResult, McpError> {
         if let Err(e) = steps_of(&a.steps) {
-            return refused("recipe_prepare", e, json!({}));
+            return refused("recipe_prepare", e);
         }
         let probe = VarsArgs {
             variables: a.vars,
             ..Default::default()
         };
         if let Some(why) = vars_problem(&probe) {
-            return refused("recipe_prepare", why, json!({}));
+            return refused("recipe_prepare", why);
         }
         let vars = probe.variables.unwrap_or_default();
         let needs: Vec<Value> = vars
@@ -322,17 +309,15 @@ impl Conduit {
         let data = json!({ "input": a.input, "steps": a.steps, "vars": vars, "note": a.note, "needs": needs });
         match assistant::prepare("utils", data.clone()) {
             Ok(id) => {
-                assistant::record(
-                    "recipe_prepare",
-                    &format!("Prepared a recipe of {}", counted(a.steps.len(), "step")),
-                    true,
-                    data,
-                );
+                assistant::record(&format!(
+                    "Prepared a recipe of {}",
+                    counted(a.steps.len(), "step")
+                ));
                 result(Ok(
                     json!({ "id": id, "status": "opened in Utils, Recipe; the user checks it, fills in any secret and saves it; read_result gives its name" }),
                 ))
             }
-            Err(e) => refused("recipe_prepare", e, data),
+            Err(e) => refused("recipe_prepare", e),
         }
     }
 }

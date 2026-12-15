@@ -2,10 +2,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useFlash } from '../../hooks/useFlash';
 import { CopyButton } from '../../components/AttemptLog';
 import { Empty, PanelHead, SavedStart, Section } from '../../components/ui';
-import { diffLines } from '../../lib/lineDiff';
+import { shownDiff } from './textDiff';
 import { MASK } from '../../lib/share';
 import { columnNames } from './columnNames';
 import { RegisteredCommandPicker, SavedBar, loadJson, placeholders, useRegistered, useSavedSources } from '../../components/SavedSources';
+import { plural } from '../../lib/text';
 
 const LS_SOURCES = 'conduit.config.sources.v1';
 const LS_FORM = 'conduit.config.form.v1';
@@ -183,11 +184,7 @@ export default function ConfigPanel() {
 
   const a = loaded.find((l) => l.key === left);
   const b = loaded.find((l) => l.key === right);
-  const diff = useMemo(() => {
-    if (a?.text == null || b?.text == null) return undefined;
-    const show = (l: Loaded) => (reveal ? l.text! : (l.maskedText ?? ''));
-    return diffLines(show(a).split('\n'), show(b).split('\n'));
-  }, [a, b, reveal]);
+  const diff = useMemo(() => shownDiff(a, b, reveal), [a, b, reveal]);
   // the source picked for Text, else the first: one removed leaves the view on another, not blank
   const t = loaded.find((l) => l.key === textOf) ?? loaded[0];
   const tShown = t?.text == null ? undefined : reveal ? t.text : t.maskedText;
@@ -280,7 +277,7 @@ export default function ConfigPanel() {
             {loaded.map((l) => (
               <div key={l.key} className="inline cfg-src">
                 <span className="mono grow break">{nameOf(l)}</span>
-                <span className="hint m-0">{l.loading ? 'reading…' : l.error ? 'failed' : `${new Set(l.entries?.map((e) => e.key)).size} keys · ${l.format}`}</span>
+                <span className="hint m-0">{l.loading ? 'reading…' : l.error ? 'failed' : `${plural(new Set(l.entries?.map((e) => e.key)).size, 'key')} · ${l.format}`}</span>
                 <button className="btn-ghost btn-sm" onClick={() => void read(l.key, l.form)} title="Read it again">
                   Reload
                 </button>
@@ -359,11 +356,20 @@ export default function ConfigPanel() {
                     Only differences
                   </label>
                   <span className="hint m-0">
-                    {differing} of {table.length} keys differ
+                    {differing} of {plural(table.length, 'key')} {differing === 1 ? 'differs' : 'differ'}
                   </span>
                 </div>
                 <div className="cfg-table-wrap mt-2">
-                  <table className="cfg-table">
+                  {/* fixed columns: the key's, then the same width for each source, so one long value
+                      wraps in its own column instead of squeezing the others; narrower than that,
+                      the table scrolls sideways */}
+                  <table className="cfg-table" style={{ minWidth: `${20 + columns.length * 24}ch` }}>
+                    <colgroup>
+                      <col className="cfg-key-col" />
+                      {columns.map((c) => (
+                        <col key={c.key} />
+                      ))}
+                    </colgroup>
                     <thead>
                       <tr>
                         <th scope="col">Key</th>
@@ -428,7 +434,7 @@ export default function ConfigPanel() {
                   {rows.length === 0 && <div className="hint">{table.length ? 'No key matches.' : 'No keys read yet.'}</div>}
                   {drawn < rows.length && (
                     <div ref={end} className="hint cfg-more">
-                      {rows.length - drawn} more keys: they appear as you scroll.
+                      {plural(rows.length - drawn, 'more key', 'more keys')}: they appear as you scroll.
                     </div>
                   )}
                 </div>
@@ -455,7 +461,7 @@ export default function ConfigPanel() {
                       </option>
                     ))}
                   </select>
-                  {diff && (
+                  {Array.isArray(diff) && (
                     <span className="hint m-0">
                       {diff.filter((l) => l.op === '-').length} removed · {diff.filter((l) => l.op === '+').length} added
                     </span>
@@ -463,14 +469,23 @@ export default function ConfigPanel() {
                 </div>
                 {diff === null ? (
                   <div className="hint">These two differ in too many lines to diff line by line: compare their keys, or read each as text.</div>
+                ) : diff === 'unmasked' ? (
+                  <div className="hint">One of these texts could not be masked, so their diff shows only with Show secrets ticked.</div>
                 ) : diff ? (
                   <pre className="cmd-out cfg-diff mt-2" aria-label="Line differences">
                     {diff.map((l, i) => (
-                      <div key={i} className={l.op === '-' ? 'cfg-del' : l.op === '+' ? 'cfg-add' : undefined}>
+                      <div
+                        key={i}
+                        className={l.op === '-' ? 'cfg-del' : l.op === '+' ? 'cfg-add' : undefined}
+                        title={l.hidden ? 'A masked value differs on this line: tick Show secrets to see it' : undefined}
+                      >
                         <span className="cfg-ln">{l.a ?? ''}</span>
                         <span className="cfg-ln">{l.b ?? ''}</span>
                         <span className="cfg-op">{l.op}</span>
-                        {l.text || ' '}
+                        <span className="cfg-text">
+                          {l.text || ' '}
+                          {l.hidden && <span className="cfg-hidden-change">masked value differs</span>}
+                        </span>
                       </div>
                     ))}
                   </pre>

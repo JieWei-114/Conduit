@@ -160,4 +160,26 @@ describe('Diag', () => {
     const r = await c.mcp('diag_prepare', { check: 'health', urls: [`HTTP://127.0.0.1:${c.receiverPort}/api/webhook/in/caps`] });
     assert.equal(r.error, false, r.text);
   });
+  it('fills {{variables}} on the board, says which lines it skips, and turns Poll into Stop', async () => {
+    // seeded with no page open: an open page saves its own copy over the store as it leaves
+    await page.context().close();
+    await c.seed({ 'conduit.envs.v1': { active: 'dev', envs: [{ name: 'dev', vars: [{ name: 'recv', value: `127.0.0.1:${c.receiverPort}`, secret: false }] }] } });
+    page = await c.page(browser, { tab: 'Diag' });
+    await nav('Health board');
+    await diag().getByLabel('URLs').fill('http://{{recv}}/api/webhook/in/vars\nexample.com/healthz\nhttp://{{nope}}/x');
+    await diag().getByText(/Not checked: line 2 \(example\.com\/healthz\): no http:\/\/ or https:\/\/ at the start/).waitFor();
+    await diag().getByRole('button', { name: 'Check', exact: true }).click();
+    await diag().locator('tr', { hasText: '{{recv}}' }).getByText(/Passed/).waitFor({ timeout: 15000 });
+    await diag().locator('tr', { hasText: '{{nope}}' }).getByText(/unknown variable `nope`/).waitFor();
+    await diag().getByRole('button', { name: 'Poll every 10 s' }).click();
+    await diag().getByRole('button', { name: 'Stop polling' }).click();
+    await diag().getByRole('button', { name: 'Poll every 10 s' }).waitFor();
+  });
+
+  it('checks an internationalised host by its ASCII name', async () => {
+    const r = await c.api('/api/diag/dns', { method: 'POST', body: { host: '例子.测试' } });
+    // whatever the resolver says, the name asked for is the punycode one, never %-encoded
+    assert.ok(!JSON.stringify(r.json).includes('%E4'), r.text);
+    assert.ok(JSON.stringify(r.json).includes('xn--fsqu00a.xn--0zwm56d'), r.text.slice(0, 400));
+  });
 });

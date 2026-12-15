@@ -484,13 +484,18 @@ export function AiFlagKeeper() {
     // A control's mark comes off when it is typed in. A mark on a `Name: value` line comes off
     // once the box is left with that line's value changed (or the line gone): typing elsewhere in
     // the box does not count.
+    // Taken off on the next tick: this listener runs (capturing) before React's onChange, and a
+    // mark removed now re-renders the page first, resetting the controlled field to its old value
+    // and dropping what was just typed (or the whole value Playwright's fill() set).
     const typed = (e: Event) => {
-      for (const p of owner.get(e.target as HTMLElement) ?? []) if (p.start === undefined) removeFlag(p.flag);
+      const marks = (owner.get(e.target as HTMLElement) ?? []).filter((p) => p.start === undefined);
+      if (marks.length) setTimeout(() => marks.forEach((p) => removeFlag(p.flag)));
     };
     // a choice of buttons is answered by a click on one of them
     const picked = (e: Event) => {
       const g = (e.target as HTMLElement).closest?.(GROUP) as HTMLElement | null;
-      if (g) for (const p of owner.get(g) ?? []) removeFlag(p.flag);
+      const marks = g ? (owner.get(g) ?? []) : [];
+      if (marks.length) setTimeout(() => marks.forEach((p) => removeFlag(p.flag)));
     };
     const left = (e: Event) => {
       const el = e.target as HTMLTextAreaElement;

@@ -65,9 +65,10 @@ describe('Fields the AI asks you to fill', () => {
   });
 
   it('says so for a panel that does not exist, and shows hostile notes as text', async () => {
+    // an error, not an answer that only lists what is there, naming the panels there are
     const r = await c.mcp('flag_fields', { panel: 'Nowhere', fields: [{ field: 'URL', note: 'x' }] });
-    assert.match(r.text, /no such panel/);
-    assert.ok(r.json.available.includes('HTTP'));
+    assert.ok(r.error, r.text);
+    assert.match(r.text, /there is no panel "Nowhere"; the panels are HTTP, gRPC/);
     await c.mcp('flag_fields', { panel: 'Commands', fields: [{ field: 'Command', note: '<img src=x onerror="document.title=\'PWNED\'">' }] });
     await pill('<img src=x').waitFor();
     assert.notEqual(await page.title(), 'PWNED');
@@ -249,4 +250,37 @@ describe('Fields the AI asks you to fill', () => {
     await page.setViewportSize({ width: 1280, height: 860 });
     assert.deepEqual(page.errors, []);
   });
+
+  // Regression: the mark came off while the first keystroke was still on its way to React, which
+  // re-rendered the field with its old value: typed "S3cretXYZ" arrived as "3cretXYZ", and a
+  // fill() (one input event) arrived empty.
+  for (const how of ['typed', 'filled']) {
+    it(`keeps every character of a secret ${how} into a field the assistant marked, and sends it`, async () => {
+      const path = `secret-${how}`;
+      const prep = await c.mcp('http_prepare', {
+        url: `http://127.0.0.1:${c.receiverPort}/api/webhook/in/${path}`,
+        headers: { 'x-api-key': '{{apiKey}}' },
+        variables: [{ name: 'apiKey', secret: true }],
+        note: path,
+      });
+      assert.ok(prep.json?.id, prep.text);
+      const http = panel('HTTP');
+      await reveal(http);
+      await http.getByText(`Prepared by the AI assistant: ${path}`).waitFor({ timeout: 5000 });
+      const list = http.getByRole('region', { name: /asks you to fill/ });
+      await list.getByRole('button', { name: /Value of apiKey/ }).first().click();
+      const field = http.locator('[aria-label="Value of apiKey"]');
+      await field.waitFor({ state: 'visible', timeout: 3000 });
+      assert.equal(await field.getAttribute('data-ai-flag'), 'Value of apiKey');
+      if (how === 'typed') await field.pressSequentially('S3cretXYZ');
+      else await field.fill('S3cretXYZ');
+      await page.waitForFunction(() => !document.querySelector('[aria-label="Value of apiKey"]')?.hasAttribute('data-ai-flag'));
+      assert.equal(await field.inputValue(), 'S3cretXYZ');
+      await http.getByRole('button', { name: 'Send', exact: true }).click();
+      const res = await c.mcp('read_result', { id: prep.json.id, wait_seconds: 10 });
+      assert.equal(res.json?.status, 200, res.text);
+      const hit = (await c.api('/api/webhook/list')).json.captured.find((h) => h.path.endsWith(`/${path}`));
+      assert.deepEqual(hit.headers.find(([k]) => k === 'x-api-key'), ['x-api-key', 'S3cretXYZ'], 'the header sent');
+    });
+  }
 });

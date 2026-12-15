@@ -92,16 +92,22 @@ export function ChartCard({
   foot?: ReactNode;
 }) {
   const alert = crossed(lines, above, below);
-  const limit = (k: 'above' | 'below', label: string, v?: string) => {
-    // a value that is not a number draws no line: said, rather than ignored
-    const bad = !!v?.trim() && num(v) === undefined;
-    return (
-      <>
-        <label htmlFor={`${id}-${k}`}>{label}</label>
-        <input id={`${id}-${k}`} inputMode="decimal" value={v ?? ''} aria-invalid={bad || undefined} title={bad ? 'Not a number: no line is drawn' : undefined} onChange={(e) => onLimit(k, e.target.value)} />
-      </>
-    );
-  };
+  // a value that is not a number draws no line: said under the chart's head, rather than ignored
+  const bad = (v?: string) => !!v?.trim() && num(v) === undefined;
+  const badLimits = [bad(above) && 'Above', bad(below) && 'Below'].filter(Boolean) as string[];
+  const limit = (k: 'above' | 'below', label: string, v?: string) => (
+    <>
+      <label htmlFor={`${id}-${k}`}>{label}</label>
+      <input
+        id={`${id}-${k}`}
+        inputMode="decimal"
+        value={v ?? ''}
+        aria-invalid={bad(v) || undefined}
+        aria-describedby={bad(v) ? `${id}-limits` : undefined}
+        onChange={(e) => onLimit(k, e.target.value)}
+      />
+    </>
+  );
   return (
     <div className={`chart-card mt-2 ${alert ? 'chart-alert' : ''}`}>
       <div className="chart-head">
@@ -112,6 +118,11 @@ export function ChartCard({
           {extra}
         </span>
       </div>
+      {badLimits.length > 0 && (
+        <div id={`${id}-limits`} className="hint text-bad m-0" role="note">
+          {badLimits.join(' and ')} {badLimits.length > 1 ? 'are' : 'is'} not a number (for example 0.5, 200 or -3): no line is drawn.
+        </div>
+      )}
       {alert && <div className="text-bad">{alert}</div>}
       {empty ?? <LineChart title={title} lines={lines} above={num(above)} below={num(below)} />}
       {foot}
@@ -328,7 +339,7 @@ export function MetricList({
                               {s.name}
                               {labelText(s.labels)}
                             </span>
-                            <span className="mono">{counter ? (r != null && Number.isFinite(r) ? `${fmtNumber(r)}/s` : '') : last != null ? fmtNumber(last) : ''}</span>
+                            <span className="mono">{last != null && Number.isNaN(last) ? 'NaN' : counter ? (r != null && Number.isFinite(r) ? `${fmtNumber(r)}/s` : '') : last != null ? fmtNumber(last) : ''}</span>
                             <button className="btn-ghost btn-sm" onClick={() => onChart({ kind: 'series', key, rate: counter })}>
                               Chart
                             </button>

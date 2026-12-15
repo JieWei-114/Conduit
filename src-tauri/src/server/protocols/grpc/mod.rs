@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use axum::extract::Query;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio_stream::StreamExt;
 
 use crate::server::attempt::{Attempt, Reply};
 
@@ -1044,6 +1046,113 @@ async fn decode_off_thread(
     .unwrap_or_else(|e| vec![Err(format!("decode task failed: {e}")); n])
 }
 
+/// Where a call made with `"stream": true` sends the lines of its answer.
+pub(super) type LiveTx = tokio::sync::mpsc::UnboundedSender<Value>;
+
+/// How a message's bytes become the text the window shows.
+pub(super) type Decode = Box<dyn Fn(&[u8]) -> String + Send + Sync>;
+
+/// A server stream's messages passed on as they arrive, decoded, so the window shows each one
+/// then rather than all of them at the end.
+pub(super) struct Live {
+    tx: LiveTx,
+    decode: Decode,
+}
+
+impl Live {
+    pub(super) fn new(
+        tx: LiveTx,
+        decode: impl Fn(&[u8]) -> String + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            tx,
+            decode: Box::new(decode),
+        }
+    }
+
+    /// Message `n` (from 1) passed on; false once the window stopped reading (Cancel, the tab
+    /// closed), so the call stops reading the stream too.
+    pub(super) fn push(&self, n: usize, bytes: &[u8]) -> bool {
+        self.push_text(n, (self.decode)(bytes))
+    }
+
+    /// Message `n` passed on as text already made (one that could not be read, with why).
+    pub(super) fn push_text(&self, n: usize, text: String) -> bool {
+        self.tx
+            .send(json!({ "message": { "n": n, "text": text } }))
+            .is_ok()
+    }
+
+    /// Whether the window still reads.
+    pub(super) fn open(&self) -> bool {
+        !self.tx.is_closed()
+    }
+}
+
+/// Said instead of the rest of a stream the window stopped reading: nobody sees it, but the
+/// record says why the call ended there.
+pub(super) const LIVE_CLOSED: &str = "stopped: the window stopped waiting for the stream";
+
+/// `run`'s answer as NDJSON (`application/x-ndjson`): a `{"message": {"n", "text"}}` line for
+/// each server-stream message while it runs, then one `{"result": …}` line holding the object a
+/// call without `stream` answers. A window that goes away (Cancel, the tab closed) drops the
+/// stream: the call is dropped with it at once, closing the upstream connection, even while it
+/// waits for headers or for a message that may never come (a quiet watch).
+pub(super) fn streamed<F, Fut>(run: F) -> Response
+where
+    F: FnOnce(LiveTx) -> Fut,
+    Fut: std::future::Future<Output = Value> + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let fut = run(tx.clone());
+    tokio::spawn(async move {
+        tokio::select! {
+            result = fut => {
+                let _ = tx.send(json!({ "result": result }));
+            }
+            // nobody reads the answer any more: dropping `fut` cancels the upstream call
+            _ = tx.closed() => {}
+        }
+    });
+    let lines = tokio_stream::wrappers::UnboundedReceiverStream::new(rx)
+        .map(|v| Ok::<_, std::convert::Infallible>(format!("{v}\n")));
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "application/x-ndjson"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        axum::body::Body::from_stream(lines),
+    )
+        .into_response()
+}
+
+/// A decoder for a call made from .proto files: the response type's descriptor is read once, off
+/// the runtime, and each message decoded with it as it arrives.
+async fn proto_decoder(
+    root: &Path,
+    proto_rel: &str,
+    res_type: &str,
+) -> impl Fn(&[u8]) -> String + Send + Sync + 'static {
+    let (root, proto_rel, res_type) = (
+        root.to_path_buf(),
+        proto_rel.to_string(),
+        res_type.to_string(),
+    );
+    let md = tokio::task::spawn_blocking(move || load_descriptor(&root, &proto_rel, &res_type))
+        .await
+        .unwrap_or_else(|e| Err(format!("decode task failed: {e}")));
+    move |bytes: &[u8]| match &md {
+        Ok(md) => {
+            let mut msg = md.new_instance();
+            match msg.merge_from_bytes_dyn(bytes) {
+                Ok(()) => protobuf::text_format::print_to_string(&*msg),
+                Err(e) => format!("<decode failed: {e}>"),
+            }
+        }
+        Err(e) => format!("<decode failed: {e}>"),
+    }
+}
+
 // ------------------------------------------------------------ gRPC-Web wire --
 
 fn frame(payload: &[u8]) -> Vec<u8> {
@@ -1529,6 +1638,7 @@ async fn call_direct(
     req: &CallReq,
     payload: Vec<u8>,
     timeout_ms: u64,
+    live: Option<&Live>,
 ) -> Result<DirectOk, DirectErr> {
     use crate::server::attempt::describe;
     let target = req.target.clone().unwrap_or_default();
@@ -1549,9 +1659,10 @@ async fn call_direct(
 
     let headers = req.headers.clone().unwrap_or_default();
     if req.server_stream {
-        let ok = self::reflect::server_stream(channel, &grpc_path, payload, &headers, timeout_ms)
-            .await
-            .map_err(DirectErr::from)?;
+        let ok =
+            self::reflect::server_stream(channel, &grpc_path, payload, &headers, timeout_ms, live)
+                .await
+                .map_err(DirectErr::from)?;
         return Ok(DirectOk {
             messages: ok.messages,
             headers: ok.headers,
@@ -1621,6 +1732,9 @@ struct CallReq {
     /// Direct: the method streams its answer (`returns (stream …)` in the .proto).
     #[serde(rename = "serverStream", default)]
     server_stream: bool,
+    /// Answer as NDJSON, each server-stream message as it arrives (see [`streamed`]).
+    #[serde(default)]
+    stream: bool,
     /// Direct over TLS: skip the certificate check, and the authority to ask for.
     #[serde(flatten)]
     tls: TlsOpts,
@@ -1678,11 +1792,14 @@ async fn inspect(Query(q): Query<InspectQuery>) -> Json<Value> {
     }
 }
 
-async fn call(Json(req): Json<CallReq>) -> Json<Value> {
-    Json(do_call(req).await)
+async fn call(Json(req): Json<CallReq>) -> Response {
+    if req.stream {
+        return streamed(move |tx| do_call(req, Some(tx)));
+    }
+    Json(do_call(req, None).await).into_response()
 }
 
-async fn do_call(req: CallReq) -> Value {
+async fn do_call(req: CallReq, live_tx: Option<LiveTx>) -> Value {
     let transport = req.transport.clone().unwrap_or_default();
     let direct = transport == "direct";
     let timeout_ms = req.timeout_ms.filter(|&t| t > 0).unwrap_or(15000);
@@ -1745,7 +1862,14 @@ async fn do_call(req: CallReq) -> Value {
             request_body,
             payload.len(),
         );
-        let r = call_direct(&req, payload, timeout_ms).await;
+        let live = match live_tx.clone() {
+            Some(tx) if req.server_stream => Some(Live::new(
+                tx,
+                proto_decoder(&root, &req.proto, &req.res_type).await,
+            )),
+            _ => None,
+        };
+        let r = call_direct(&req, payload, timeout_ms, live.as_ref()).await;
         let duration_ms = attempt.elapsed_ms();
         match r {
             Err(DirectErr::NotSent(message)) => {
@@ -1941,8 +2065,25 @@ async fn do_call(req: CallReq) -> Value {
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    let buf = match resp.bytes().await {
-        Ok(b) => b.to_vec(),
+    // a stream the window reads live: each whole message passed on as it arrives (binary
+    // frames; a grpc-web-text body is base64 of the whole and is read at the end)
+    let live = match live_tx.clone() {
+        Some(tx) if ct.contains("grpc") && !ct.contains("grpc-web-text") => {
+            let decode: Decode = if ct.contains("json") {
+                Box::new(pretty_json)
+            } else {
+                Box::new(proto_decoder(&root, &req.proto, &req.res_type).await)
+            };
+            Some(Live::new(tx, decode))
+        }
+        _ => None,
+    };
+    let wire_encoding = resp_headers
+        .get("grpc-encoding")
+        .cloned()
+        .unwrap_or_default();
+    let (buf, stream_note) = match read_web_body(resp, live.as_ref(), &wire_encoding).await {
+        Ok(b) => b,
         Err(e) => {
             let duration_ms = attempt.elapsed_ms();
             let timed_out = e.is_timeout();
@@ -1985,11 +2126,7 @@ async fn do_call(req: CallReq) -> Value {
     } else {
         buf
     };
-    let encoding = resp_headers
-        .get("grpc-encoding")
-        .cloned()
-        .unwrap_or_default();
-    let (frames, trailers) = deframe(&buf, &encoding);
+    let (frames, trailers) = deframe(&buf, &wire_encoding);
     let grpc_status = trailers
         .get("grpc-status")
         .cloned()
@@ -2002,6 +2139,12 @@ async fn do_call(req: CallReq) -> Value {
             .or(header_grpc_message)
             .unwrap_or_default(),
     );
+    // a stream stopped at the cap has no trailers: its note stands in the message, as a direct
+    // call's does
+    let grpc_message = match stream_note {
+        Some(note) if grpc_message.is_empty() => note,
+        _ => grpc_message,
+    };
 
     let non_empty: Vec<Result<Vec<u8>, String>> = frames
         .into_iter()
@@ -2065,6 +2208,109 @@ async fn do_call(req: CallReq) -> Value {
     })
 }
 
+/// How long a gateway stream at its cap has to send its trailers before it is ended there.
+const AFTER_CAP: Duration = Duration::from_secs(2);
+
+/// A gRPC-Web answer's whole body, and why it was cut short when it was. With `live`, each whole
+/// data frame is passed on as it arrives (numbered as the answer lists them: empty ones
+/// skipped), reading stops once the window no longer reads, and a stream stops at the caps a
+/// direct one has (`STREAM_MAX` messages or `STREAM_MAX_BYTES`), keeping the whole frames read.
+/// At a cap the next frame decides: the trailers (a stream that ended right there, read whole, so
+/// its status is the call's) or another message (the stream had more, cut where the cap was). A
+/// stream that sends neither within [`AFTER_CAP`] (a watch that is quiet) ends there too, and
+/// the note says it was still open.
+async fn read_web_body(
+    mut resp: reqwest::Response,
+    live: Option<&Live>,
+    encoding: &str,
+) -> Result<(Vec<u8>, Option<String>), reqwest::Error> {
+    let Some(live) = live else {
+        return resp.bytes().await.map(|b| (b.to_vec(), None));
+    };
+    /// The trailers after a cap are read whole up to this size; larger, they are no trailers
+    const TRAILERS_MAX: usize = 64 * 1024;
+    let mut buf = Vec::new();
+    // where the next frame not yet passed on starts, and how many were
+    let (mut scan, mut n) = (0usize, 0usize);
+    // a cap was reached: what was read up to it
+    let mut capped = false;
+    let had_more = |mut buf: Vec<u8>, scan: usize, n: usize| {
+        buf.truncate(scan);
+        let note = format!(
+            "stopped after {n} messages ({} KB); the stream had more",
+            scan / 1024
+        );
+        Ok((buf, Some(note)))
+    };
+    // once at a cap, how long the trailers may take
+    let mut deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let next = match deadline {
+            None => resp.chunk().await?,
+            Some(d) => match tokio::time::timeout_at(d, resp.chunk()).await {
+                Ok(next) => next?,
+                Err(_) => {
+                    buf.truncate(scan);
+                    let note = format!(
+                        "stopped after {n} messages ({} KB): the cap was reached with the stream still open, so it may have had more",
+                        scan / 1024
+                    );
+                    return Ok((buf, Some(note)));
+                }
+            },
+        };
+        let Some(chunk) = next else {
+            break;
+        };
+        buf.extend_from_slice(&chunk);
+        while buf.len() >= scan + 5 {
+            let len =
+                u32::from_be_bytes([buf[scan + 1], buf[scan + 2], buf[scan + 3], buf[scan + 4]])
+                    as usize;
+            let end = scan + 5 + len;
+            if capped && (buf[scan] & 0x80 == 0 || len > TRAILERS_MAX) {
+                // the trailers never come now: the note says why the call ended here
+                return had_more(buf, scan, n);
+            }
+            if buf.len() < end {
+                break;
+            }
+            if capped {
+                // the trailers, right at the cap: the stream ended there
+                buf.truncate(end);
+                return Ok((buf, None));
+            }
+            if buf[scan] & 0x80 == 0 {
+                let (frames, _) = deframe(&buf[scan..end], encoding);
+                match frames.into_iter().next() {
+                    Some(Ok(b)) if !b.is_empty() => {
+                        n += 1;
+                        live.push(n, &b);
+                    }
+                    Some(Err(e)) => {
+                        n += 1;
+                        live.push_text(n, format!("<decode failed: {e}>"));
+                    }
+                    _ => {}
+                }
+            }
+            scan = end;
+            if n >= self::reflect::STREAM_MAX || scan >= self::reflect::STREAM_MAX_BYTES {
+                capped = true;
+                deadline.get_or_insert_with(|| tokio::time::Instant::now() + AFTER_CAP);
+            }
+        }
+        if !live.open() {
+            break;
+        }
+    }
+    if capped {
+        // ended at the cap without trailers: nothing more came, so nothing was cut
+        buf.truncate(scan);
+    }
+    Ok((buf, None))
+}
+
 /// What a direct call is missing before it can be sent, if anything.
 fn direct_missing(direct: bool, target: &str, grpc_path: &str) -> Option<&'static str> {
     match (direct, target.is_empty(), grpc_path.is_empty()) {
@@ -2126,6 +2372,281 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_stream_shows_each_message_as_it_arrives() {
+        // a gateway that sends one message, then holds the stream until the window has shown
+        // it: read all at the end, the first message would never arrive and the test times out
+        let root = ProtoRoot::new(
+            "syntax = \"proto3\";\npackage t;\nmessage Req { string name = 1; }\nmessage Res { string word = 1; }\n",
+        );
+        let shown = std::sync::Arc::new(tokio::sync::Notify::new());
+        let held = shown.clone();
+        let gateway = Router::new().route(
+            "/t.S/Watch",
+            post(move || {
+                let held = held.clone();
+                async move {
+                    let body = async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(frame(b"\x0a\x03one"));
+                        held.notified().await;
+                        yield Ok(frame(b"\x0a\x03two"));
+                        let trailer = b"grpc-status:0\r\n";
+                        let mut t = vec![0x80];
+                        t.extend_from_slice(&(trailer.len() as u32).to_be_bytes());
+                        t.extend_from_slice(trailer);
+                        yield Ok(t);
+                    };
+                    (
+                        [("content-type", "application/grpc-web+proto")],
+                        axum::body::Body::from_stream(body),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, gateway).await.unwrap() });
+        let req: CallReq = serde_json::from_value(json!({
+            "url": format!("http://{addr}/t.S/Watch"),
+            "root": root.0.to_string_lossy(),
+            "proto": "test.proto",
+            "reqType": "t.Req",
+            "resType": "t.Res",
+            "textBody": "name: \"x\"",
+            "timeoutMs": 5000,
+            "stream": true,
+        }))
+        .unwrap();
+        let resp = call(Json(req)).await;
+        assert_eq!(resp.headers()["content-type"], "application/x-ndjson");
+        let mut body = resp.into_body().into_data_stream();
+        let mut text = String::new();
+        let mut lines: Vec<Value> = Vec::new();
+        let read = async {
+            while let Some(chunk) = body.next().await {
+                text.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+                while let Some(i) = text.find('\n') {
+                    let line: Value = serde_json::from_str(&text[..i]).unwrap();
+                    text.drain(..=i);
+                    if line["message"]["n"] == 1 {
+                        shown.notify_one();
+                    }
+                    lines.push(line);
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("the first message never arrived on its own");
+        assert_eq!(lines[0]["message"]["text"], "word: \"one\"");
+        assert_eq!(lines[1]["message"]["n"], 2);
+        let result = &lines.last().unwrap()["result"];
+        assert_eq!(result["grpcStatus"], "0", "{result}");
+        assert_eq!(result["frames"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_stream_the_window_stops_reading_drops_the_call_at_once() {
+        // a call still waiting (no headers yet, or a quiet watch) holds this guard; when the
+        // window goes away the call must be dropped then, not at its deadline
+        let (guard, dropped) = tokio::sync::oneshot::channel::<()>();
+        let resp = streamed(move |_tx| async move {
+            let _held = guard;
+            std::future::pending::<()>().await;
+            Value::Null
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(resp);
+        tokio::time::timeout(Duration::from_secs(2), dropped)
+            .await
+            .expect("the call outlived the window")
+            .expect_err("the call finished instead of being dropped");
+    }
+
+    #[tokio::test]
+    async fn a_gateway_stream_stops_at_the_cap_and_says_so() {
+        // a gateway that streams more messages than the cap, then holds the stream open
+        let root = ProtoRoot::new(
+            "syntax = \"proto3\";\npackage t;\nmessage Req { string name = 1; }\nmessage Res { string word = 1; }\n",
+        );
+        let gateway = Router::new().route(
+            "/t.S/Watch",
+            post(|| async {
+                let body = async_stream::stream! {
+                    for _ in 0..(self::reflect::STREAM_MAX + 100) {
+                        yield Ok::<_, std::io::Error>(frame(b"\x0a\x01w"));
+                    }
+                    std::future::pending::<()>().await;
+                };
+                (
+                    [("content-type", "application/grpc-web+proto")],
+                    axum::body::Body::from_stream(body),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, gateway).await.unwrap() });
+        let req: CallReq = serde_json::from_value(json!({
+            "url": format!("http://{addr}/t.S/Watch"),
+            "root": root.0.to_string_lossy(),
+            "proto": "test.proto",
+            "reqType": "t.Req",
+            "resType": "t.Res",
+            "textBody": "name: \"x\"",
+            "timeoutMs": 30000,
+            "stream": true,
+        }))
+        .unwrap();
+        let resp = call(Json(req)).await;
+        let read = async {
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let lines: Vec<Value> = text
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            lines
+        };
+        let lines = tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("the stream ran past the cap to the timeout");
+        let messages = lines.iter().filter(|l| l.get("message").is_some()).count();
+        assert_eq!(messages, self::reflect::STREAM_MAX);
+        let result = &lines.last().unwrap()["result"];
+        assert_eq!(result["frames"], self::reflect::STREAM_MAX, "{result}");
+        assert!(
+            result["grpcMessage"]
+                .as_str()
+                .unwrap()
+                .starts_with("stopped after 500 messages"),
+            "{result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gateway_stream_that_ends_right_at_the_cap_ends_with_its_status() {
+        // exactly STREAM_MAX messages, then the trailers: a whole stream, not one cut short
+        let root = ProtoRoot::new(
+            "syntax = \"proto3\";\npackage t;\nmessage Req { string name = 1; }\nmessage Res { string word = 1; }\n",
+        );
+        let gateway = Router::new().route(
+            "/t.S/Watch",
+            post(|| async {
+                let body = async_stream::stream! {
+                    for _ in 0..self::reflect::STREAM_MAX {
+                        yield Ok::<_, std::io::Error>(frame(b"\x0a\x01w"));
+                    }
+                    let trailers = b"grpc-status:7\r\ngrpc-message:denied\r\n";
+                    let mut t = vec![0x80u8];
+                    t.extend_from_slice(&(trailers.len() as u32).to_be_bytes());
+                    t.extend_from_slice(trailers);
+                    yield Ok(t);
+                    std::future::pending::<()>().await;
+                };
+                (
+                    [("content-type", "application/grpc-web+proto")],
+                    axum::body::Body::from_stream(body),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, gateway).await.unwrap() });
+        let req: CallReq = serde_json::from_value(json!({
+            "url": format!("http://{addr}/t.S/Watch"),
+            "root": root.0.to_string_lossy(),
+            "proto": "test.proto",
+            "reqType": "t.Req",
+            "resType": "t.Res",
+            "textBody": "name: \"x\"",
+            "timeoutMs": 30000,
+            "stream": true,
+        }))
+        .unwrap();
+        let resp = call(Json(req)).await;
+        let read = async {
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let lines = tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("the stream waited past its trailers");
+        let messages = lines.iter().filter(|l| l.get("message").is_some()).count();
+        assert_eq!(messages, self::reflect::STREAM_MAX);
+        let result = &lines.last().unwrap()["result"];
+        assert_eq!(result["grpcStatus"], "7", "{result}");
+        assert_eq!(result["grpcMessage"], "denied", "{result}");
+    }
+
+    #[tokio::test]
+    async fn a_quiet_gateway_stream_at_the_cap_ends_soon_and_says_it_was_still_open() {
+        // exactly STREAM_MAX messages, then nothing at all (a watch with nothing new): the call
+        // ends shortly after the cap, not at its timeout
+        let root = ProtoRoot::new(
+            "syntax = \"proto3\";\npackage t;\nmessage Req { string name = 1; }\nmessage Res { string word = 1; }\n",
+        );
+        let gateway = Router::new().route(
+            "/t.S/Watch",
+            post(|| async {
+                let body = async_stream::stream! {
+                    for _ in 0..self::reflect::STREAM_MAX {
+                        yield Ok::<_, std::io::Error>(frame(b"\x0a\x01w"));
+                    }
+                    std::future::pending::<()>().await;
+                };
+                (
+                    [("content-type", "application/grpc-web+proto")],
+                    axum::body::Body::from_stream(body),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, gateway).await.unwrap() });
+        let req: CallReq = serde_json::from_value(json!({
+            "url": format!("http://{addr}/t.S/Watch"),
+            "root": root.0.to_string_lossy(),
+            "proto": "test.proto",
+            "reqType": "t.Req",
+            "resType": "t.Res",
+            "textBody": "name: \"x\"",
+            "timeoutMs": 60000,
+            "stream": true,
+        }))
+        .unwrap();
+        let began = std::time::Instant::now();
+        let resp = call(Json(req)).await;
+        let read = async {
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let lines = tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("a quiet stream at the cap waited for its next frame");
+        assert!(began.elapsed() < AFTER_CAP + Duration::from_secs(5));
+        let messages = lines.iter().filter(|l| l.get("message").is_some()).count();
+        assert_eq!(messages, self::reflect::STREAM_MAX);
+        let result = &lines.last().unwrap()["result"];
+        let note = result["grpcMessage"].as_str().unwrap();
+        assert!(
+            note.starts_with("stopped after 500 messages") && note.contains("still open"),
+            "{result}"
+        );
     }
 
     #[test]
@@ -2273,7 +2794,7 @@ mod tests {
             "grpcPath": "/a.B/C",
         }))
         .unwrap();
-        let out = match call_direct(&req, Vec::new(), 1000).await {
+        let out = match call_direct(&req, Vec::new(), 1000, None).await {
             Err(DirectErr::NotSent(m)) => m,
             _ => panic!("expected a refusal before sending"),
         };

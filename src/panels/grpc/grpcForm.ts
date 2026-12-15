@@ -19,6 +19,27 @@ export function headersOf(f: { extraHeaders: string; auth: AuthState }): Record<
   return headers;
 }
 
+/**
+ * The metadata lines that are not sent, each with why: a line that is not `name: value`, or a
+ * name gRPC cannot carry (letters, digits, `-`, `_`, `.`; lower case is sent either way).
+ */
+export function badMetadataLines(text: string): { line: number; why: string }[] {
+  const out: { line: number; why: string }[] = [];
+  text.split('\n').forEach((raw, i) => {
+    const l = raw.trim();
+    if (!l) return;
+    const at = l.indexOf(':');
+    if (at <= 0) out.push({ line: i + 1, why: 'not name: value' });
+    else if (!/^[A-Za-z0-9_.-]+$/.test(l.slice(0, at).trim())) out.push({ line: i + 1, why: `"${l.slice(0, at).trim()}" is not a metadata name` });
+  });
+  return out;
+}
+
+/** Whether the metadata already has a line for `name` (any case). */
+export function hasMetadata(text: string, name: string): boolean {
+  return text.split('\n').some((l) => l.slice(0, l.indexOf(':')).trim().toLowerCase() === name.toLowerCase());
+}
+
 /** Whether the metadata has its own `authorization` line that the Auth box overrides. */
 export function authLineOverridden(f: { extraHeaders: string; auth: AuthState }): boolean {
   return !!authHeader(f.auth) && f.extraHeaders.split('\n').some((l) => /^\s*authorization\s*:/i.test(l));

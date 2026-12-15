@@ -20,7 +20,7 @@ use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext, StreamConsumer}
 use rdkafka::message::{Headers, Message, Timestamp};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 
-use super::broker_payload::{bytes_view, ProtoAsk, ProtoDecoder};
+use super::broker_payload::{broker_targets, bytes_view, unless_refused, ProtoAsk, ProtoDecoder};
 use crate::server::attempt::{chain, describe, failure, Attempt, Reply};
 use crate::server::text::counted;
 
@@ -291,6 +291,19 @@ impl Stop {
     }
 }
 
+/// Run a call to the brokers, unless every broker address refuses connections first: then the
+/// refusal is said at once, as the probe says it, instead of after librdkafka's retries end in a
+/// timeout.
+async fn or_refused<T>(
+    cfg: &Cfg,
+    op: impl std::future::Future<Output = Result<T, Stop>>,
+) -> Result<T, Stop> {
+    match unless_refused(broker_targets(&cfg.brokers, 9092), op).await {
+        Ok(r) => r,
+        Err(chain) => Err(Stop::Failed("connect", chain)),
+    }
+}
+
 /// The record of a Kafka call that worked: there is no HTTP status, so it is 0, and the bytes
 /// are those of the answer as the record holds it.
 fn kafka_reply(attempt: &Attempt, body: Value) -> Value {
@@ -323,9 +336,12 @@ async fn topics(Json(cfg): Json<Cfg>) -> Json<Value> {
         0,
     );
     let c = cfg.clone();
-    let result = tokio::task::spawn_blocking(move || list_topics(&c, METADATA_TIMEOUT))
-        .await
-        .unwrap_or_else(|e| Err(Stop::Failed("metadata", vec![e.to_string()])));
+    let result = or_refused(&cfg, async {
+        tokio::task::spawn_blocking(move || list_topics(&c, METADATA_TIMEOUT))
+            .await
+            .unwrap_or_else(|e| Err(Stop::Failed("metadata", vec![e.to_string()])))
+    })
+    .await;
     match result {
         Ok(list) => {
             let log = kafka_reply(&attempt, json!({ "topics": list }));
@@ -452,7 +468,11 @@ async fn produce(Json(req): Json<ProduceReq>) -> Json<Value> {
         Ok(v) => v,
         Err(e) => return Json(Stop::Config(e).into_failure(&attempt, 0).await),
     };
-    let out = do_produce(&req.cfg, &req.topic, req.key, value, req.partition, headers).await;
+    let out = or_refused(
+        &req.cfg,
+        do_produce(&req.cfg, &req.topic, req.key, value, req.partition, headers),
+    )
+    .await;
     match out {
         Ok(v) => {
             let log = kafka_reply(&attempt, v.clone());
@@ -570,7 +590,7 @@ async fn groups(Json(cfg): Json<Cfg>) -> Json<Value> {
         0,
     );
     let c = cfg.clone();
-    let result = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, Stop> {
+    let listed = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, Stop> {
         let client = metadata_client(&c)?;
         let list = client
             .fetch_group_list(None, METADATA_TIMEOUT)
@@ -612,10 +632,15 @@ async fn groups(Json(cfg): Json<Cfg>) -> Json<Value> {
             })
             .collect();
         out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        committed_topics(&c, &client, &mut out);
         Ok(out)
+    });
+    let result = or_refused(&cfg, async {
+        listed
+            .await
+            .unwrap_or_else(|e| Err(Stop::Failed("groups", vec![e.to_string()])))
     })
-    .await
-    .unwrap_or_else(|e| Err(Stop::Failed("groups", vec![e.to_string()])));
+    .await;
     match result {
         Ok(list) => {
             let log = kafka_reply(&attempt, json!({ "groups": list.len() }));
@@ -627,6 +652,166 @@ async fn groups(Json(cfg): Json<Cfg>) -> Json<Value> {
             stop.into_failure(&attempt, METADATA_TIMEOUT.as_millis() as u64)
                 .await,
         ),
+    }
+}
+
+/// The most member-less groups whose committed topics one list looks up: each is one offset
+/// request over every topic's partitions.
+const COMMITTED_GROUPS_MAX: usize = 20;
+
+/// How many of those look-ups run at once: each is a FindCoordinator and an OffsetFetch, so a
+/// list does not open twenty consumers at the same moment.
+const COMMITTED_PARALLEL: usize = 5;
+
+/// How long all the look-ups of one list may take together, the metadata read included: a slow
+/// or missing coordinator then costs the list this, not ten seconds a group.
+const COMMITTED_DEADLINE: Duration = Duration::from_secs(12);
+
+/// What one look-up of [`look_up_all`] gave: its answer, or that the deadline came first.
+#[derive(Debug, PartialEq)]
+enum Lookup<T> {
+    Done(Result<T, String>),
+    Late,
+}
+
+/// Blocking. `f(name, timeout)` for each name, [`COMMITTED_PARALLEL`] at a time, answered by
+/// `deadline` whatever the look-ups do: each gets what is left of it (at most
+/// [`METADATA_TIMEOUT`]), one not started with under a second left is [`Lookup::Late`], and so is
+/// one still running at the deadline (a consumer's create or drop, which no timeout bounds, may
+/// take longer: it finishes on its own thread, unwaited). Answers come back in the order of `names`.
+fn look_up_all<T: Send + 'static>(
+    names: &[String],
+    deadline: std::time::Instant,
+    f: impl Fn(&str, Duration) -> Result<T, String> + Send + Sync + 'static,
+) -> Vec<Lookup<T>> {
+    use std::sync::atomic::AtomicUsize;
+    let f = Arc::new(f);
+    let all: Arc<Vec<String>> = Arc::new(names.to_vec());
+    let next = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Lookup<T>)>();
+    for _ in 0..COMMITTED_PARALLEL.min(names.len()) {
+        let (f, all, next, tx) = (f.clone(), all.clone(), next.clone(), tx.clone());
+        std::thread::spawn(move || loop {
+            let i = next.fetch_add(1, Ordering::SeqCst);
+            let Some(name) = all.get(i) else { break };
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let got = if left < Duration::from_secs(1) {
+                Lookup::Late
+            } else {
+                Lookup::Done(f(name, left.min(METADATA_TIMEOUT)))
+            };
+            if tx.send((i, got)).is_err() {
+                // answered without this one: the rest are not started
+                break;
+            }
+        });
+    }
+    drop(tx);
+    let mut out: Vec<Option<Lookup<T>>> = (0..names.len()).map(|_| None).collect();
+    let mut answered = 0;
+    while answered < names.len() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok((i, got)) => {
+                out[i] = Some(got);
+                answered += 1;
+            }
+            // the deadline, or every look-up over
+            Err(_) => break,
+        }
+    }
+    out.into_iter().map(|g| g.unwrap_or(Lookup::Late)).collect()
+}
+
+/// Blocking. A group with no live members has no assignment to name its topics by: fill in the
+/// topics it has committed offsets on (`topicsFrom: "committed"`), read with an OffsetFetch under
+/// its id as Lag does, so no group is joined. Up to [`COMMITTED_GROUPS_MAX`] groups are looked
+/// up, several at once and all within [`COMMITTED_DEADLINE`]; one past the cap or the deadline,
+/// or whose offsets cannot be read, says so in `topicsNote` rather than showing none.
+fn committed_topics(cfg: &Cfg, client: &BaseConsumer<Heard>, groups: &mut [Value]) {
+    use rdkafka::{Offset, TopicPartitionList};
+    let deadline = std::time::Instant::now() + COMMITTED_DEADLINE;
+    let idle: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| {
+            g["topics"].as_array().is_some_and(Vec::is_empty)
+                && matches!(g["protocolType"].as_str(), Some("consumer" | ""))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if idle.is_empty() {
+        return;
+    }
+    let meta = match client.fetch_metadata(None, METADATA_TIMEOUT) {
+        Ok(m) => m,
+        Err(e) => {
+            for &i in &idle {
+                groups[i]["topicsNote"] =
+                    json!(format!("its committed topics could not be read ({e})"));
+            }
+            return;
+        }
+    };
+    let mut tpl = TopicPartitionList::new();
+    let mut counted = 0;
+    'topics: for t in meta.topics() {
+        if is_internal_topic(t.name()) {
+            continue;
+        }
+        for p in t.partitions() {
+            if counted >= LAG_PARTITIONS_MAX {
+                break 'topics;
+            }
+            tpl.add_partition(t.name(), p.id());
+            counted += 1;
+        }
+    }
+    for &i in idle.iter().skip(COMMITTED_GROUPS_MAX) {
+        groups[i]["topicsNote"] = json!("not looked up: press Lag to see what it committed");
+    }
+    let looked: Vec<usize> = idle.iter().copied().take(COMMITTED_GROUPS_MAX).collect();
+    let names: Vec<String> = looked
+        .iter()
+        .map(|&i| groups[i]["name"].as_str().unwrap_or("").to_string())
+        .collect();
+    let cfg = cfg.clone();
+    let answers = look_up_all(&names, deadline, move |name, timeout| {
+        let mut conf = base_config(&cfg)?;
+        conf.set("group.id", name);
+        conf.set("enable.auto.commit", "false");
+        conf.set("enable.auto.offset.store", "false");
+        let reader: BaseConsumer<Heard> = conf
+            .create_with_context(Heard::default())
+            .map_err(|e| describe(&e))?;
+        let committed = reader
+            .committed_offsets(tpl.clone(), timeout)
+            .map_err(|e| describe(&e))?;
+        let mut topics: Vec<String> = Vec::new();
+        for e in committed.elements() {
+            if matches!(e.offset(), Offset::Offset(_)) && !topics.iter().any(|t| t == e.topic()) {
+                topics.push(e.topic().to_string());
+            }
+        }
+        topics.sort();
+        Ok(topics)
+    });
+    for (&i, answer) in looked.iter().zip(answers) {
+        match answer {
+            Lookup::Done(Ok(topics)) => {
+                groups[i]["topics"] = json!(topics);
+                groups[i]["topicsFrom"] = json!("committed");
+            }
+            Lookup::Done(Err(e)) => {
+                groups[i]["topicsNote"] =
+                    json!(format!("its committed topics could not be read ({e})"));
+            }
+            Lookup::Late => {
+                groups[i]["topicsNote"] = json!(
+                    "not looked up: the group coordinator answered too slowly. Press Lag to see what it committed"
+                );
+            }
+        }
     }
 }
 
@@ -670,8 +855,14 @@ async fn group_lag(Json(req): Json<LagReq>) -> Json<Value> {
         return Json(failure(error, log, 0));
     }
     let LagReq { cfg, topics, .. } = req;
-    let result = tokio::task::spawn_blocking(move || measure_lag(&cfg, &group, topics)).await;
-    match result.unwrap_or_else(|e| Err(Stop::Failed("lag", vec![e.to_string()]))) {
+    let c = cfg.clone();
+    let result = or_refused(&cfg, async {
+        tokio::task::spawn_blocking(move || measure_lag(&c, &group, topics))
+            .await
+            .unwrap_or_else(|e| Err(Stop::Failed("lag", vec![e.to_string()])))
+    })
+    .await;
+    match result {
         Ok(v) => {
             let log = kafka_reply(
                 &attempt,
@@ -1267,12 +1458,23 @@ async fn check_topic(
     attempt: &Attempt,
 ) -> Result<TopicState, Value> {
     let t = topic.to_string();
-    let result = tokio::task::spawn_blocking(move || {
-        read_topic_state(&*consumer, &t).map_err(|e| consumer.context().explain(chain(&e)))
-    })
-    .await
-    .unwrap_or_else(|e| Err(vec![e.to_string()]));
+    let read = async {
+        tokio::task::spawn_blocking(move || {
+            read_topic_state(&*consumer, &t).map_err(|e| consumer.context().explain(chain(&e)))
+        })
+        .await
+        .unwrap_or_else(|e| Err(vec![e.to_string()]))
+    };
     let limit = METADATA_TIMEOUT.as_millis() as u64;
+    // a refused port is said at once, without the polled client's retries
+    let result = match unless_refused(broker_targets(&cfg.brokers, 9092), read).await {
+        Ok(r) => r,
+        Err(refused) => {
+            return Err(Stop::Failed("connect", refused)
+                .into_failure(attempt, limit)
+                .await)
+        }
+    };
     match result {
         Ok(TopicState::Refused(why)) => Err(Stop::Failed("metadata", vec![why])
             .into_failure(attempt, limit)
@@ -1572,6 +1774,60 @@ mod tests {
         );
         assert!(logged.contains("SCRAM-SHA-256"), "{logged}");
         assert_eq!(cfg.first_broker(), "b1:9092");
+    }
+
+    /// Twenty slow coordinators cost the groups list one deadline, not ten seconds each: the
+    /// look-ups run several at once, each bounded by what is left, and those the deadline beats
+    /// are said to be late rather than failing the list.
+    #[test]
+    fn committed_look_ups_run_together_within_one_deadline() {
+        let names: Vec<String> = (0..20).map(|i| format!("g{i}")).collect();
+        let began = std::time::Instant::now();
+        let deadline = began + Duration::from_millis(2500);
+        let got = look_up_all(&names, deadline, |name, timeout| {
+            assert!(timeout <= Duration::from_millis(2500));
+            std::thread::sleep(Duration::from_millis(1000).min(timeout));
+            Ok(name.to_string())
+        });
+        assert!(
+            began.elapsed() < Duration::from_millis(3500),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(got.len(), 20);
+        // the first round (several at once) answered, in the order of the names
+        for (i, g) in got.iter().take(COMMITTED_PARALLEL).enumerate() {
+            assert_eq!(g, &Lookup::Done(Ok(format!("g{i}"))));
+        }
+        assert!(got.iter().any(|g| g == &Lookup::Late));
+        // a look-up that overruns its timeout (a consumer's create or drop) does not hold the
+        // list past the deadline: it is late
+        let began = std::time::Instant::now();
+        let stuck = look_up_all(&names[..1], began + Duration::from_millis(1500), |_, _| {
+            std::thread::sleep(Duration::from_secs(4));
+            Ok(())
+        });
+        assert!(
+            began.elapsed() < Duration::from_millis(2500),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(stuck, vec![Lookup::Late]);
+        // an error is that group's own, not the list's
+        let two = look_up_all(&names[..2], began + Duration::from_secs(5), |name, _| {
+            if name == "g0" {
+                Err("coordinator not available".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(
+            two,
+            vec![
+                Lookup::Done(Err("coordinator not available".into())),
+                Lookup::Done(Ok(()))
+            ]
+        );
     }
 
     #[test]
@@ -1877,5 +2133,17 @@ mod tests {
             .unwrap();
             assert_eq!(found.expect(codec)["payload"], body, "{codec}");
         }
+        // nothing left on the sandbox
+        use rdkafka::admin::{AdminClient, AdminOptions};
+        let admin: AdminClient<rdkafka::client::DefaultClientContext> =
+            base_config(&cfg).unwrap().create().unwrap();
+        let gone = admin
+            .delete_topics(&[&topic], &AdminOptions::new())
+            .await
+            .unwrap();
+        assert!(
+            gone.iter().all(|r| r.is_ok()),
+            "the topic was left behind: {gone:?}"
+        );
     }
 }

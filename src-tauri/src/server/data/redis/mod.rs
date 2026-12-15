@@ -112,16 +112,47 @@ async fn record_failure(a: &Attempt, f: Failure) -> (Value, Value) {
     }
 }
 
-/// An error the server replied with, in the shape of an attempt error.
+/// An error the server replied with, in the shape of an attempt error. The message says a refused
+/// password in words; the chain keeps what the client and the server said exactly.
 fn reply_error(chain: &[String]) -> Value {
     json!({
         "stage": "reply",
         "kind": "reply",
-        "message": chain.join(": "),
+        "message": readable(chain),
         "chain": chain,
         "hints": reply_hints(chain),
         "probe": Value::Null,
     })
+}
+
+/// `chain` as one line, with a refused password said in words: the client's own wording
+/// ("Password authentication failed- AuthenticationFailed") reads like a crash.
+fn readable(chain: &[String]) -> String {
+    let all = chain.join(" | ");
+    let auth = |c: &str| {
+        c.contains("AuthenticationFailed")
+            || c.contains(connection::AUTH_REFUSED)
+            || c.contains("WRONGPASS")
+            || c.contains("invalid username-password")
+            || c.contains("invalid password")
+            || c.contains("without any password configured")
+    };
+    if !auth(&all) {
+        return chain.join(": ");
+    }
+    let said = if all.contains("without any password configured") {
+        "Authentication failed: this server has no password set, so none should be sent (clear Password)"
+    } else {
+        "Authentication failed: the server did not accept the password (or the username and password)"
+    };
+    // what was being done (outer layers) stays in front; the client's own wording goes
+    let mut out: Vec<&str> = chain
+        .iter()
+        .take_while(|c| !auth(c))
+        .map(String::as_str)
+        .collect();
+    out.push(said);
+    out.join(": ")
 }
 
 /// Plain hints for the error replies people run into most.
@@ -132,8 +163,13 @@ fn reply_hints(chain: &[String]) -> Vec<String> {
     if has("NOAUTH") {
         out.push("The server wants a password: fill in Password (and a user, as user:password in the host, if it uses ACLs).".into());
     }
-    if has("WRONGPASS") || has("invalid password") || has("invalid username-password") {
-        out.push("The password (or user) was not accepted.".into());
+    if has("WRONGPASS")
+        || has("invalid password")
+        || has("invalid username-password")
+        || has("AuthenticationFailed")
+        || has(connection::AUTH_REFUSED)
+    {
+        out.push("Check Password, and Username if the server has ACL users; a Host given as a URL carries its own.".into());
     }
     if has("WRONGTYPE") {
         out.push(
@@ -616,6 +652,10 @@ struct SetReq {
     #[serde(default)]
     left: bool,
     ttl: Option<Value>,
+    /// a stream entry's id (`*` or none: the server picks one) and its field/value pairs
+    id: Option<String>,
+    #[serde(default)]
+    fields: Vec<(String, String)>,
 }
 
 fn as_str(v: &Option<Value>) -> String {
@@ -642,6 +682,8 @@ async fn set(Json(b): Json<SetReq>) -> Json<Value> {
 
     // a string written over keeps its expiry: a plain SET would make a session key permanent
     let mut ttl_kept = false;
+    // the id the server gave a stream entry
+    let mut added_id: Option<String> = None;
     let res: Result<(), Failure> = async {
         match ty.as_str() {
             "string" => {
@@ -671,6 +713,29 @@ async fn set(Json(b): Json<SetReq>) -> Json<Value> {
             "set" => {
                 let _: () = c.sadd(&kb, b.member.clone().unwrap_or_default()).await?;
             }
+            "stream" => {
+                if b.fields.is_empty() {
+                    return Err(Failure::invalid(
+                        "a stream entry needs at least one field and value",
+                    ));
+                }
+                if b.fields.iter().any(|(f, _)| f.is_empty()) {
+                    return Err(Failure::invalid(
+                        "every field of a stream entry needs a name",
+                    ));
+                }
+                let id =
+                    b.id.as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("*");
+                let mut cmd = redis::cmd("XADD");
+                cmd.arg(&kb).arg(id);
+                for (f, v) in &b.fields {
+                    cmd.arg(f).arg(v);
+                }
+                added_id = Some(cmd.query_async(&mut c).await?);
+            }
             _ => return Err(Failure::Invalid(vec![format!("unsupported type {}", ty)])),
         }
         Ok(())
@@ -693,7 +758,10 @@ async fn set(Json(b): Json<SetReq>) -> Json<Value> {
         }
     }
 
-    done(&a, json!("OK"), json!({ "ttlKept": ttl_kept }))
+    match added_id {
+        Some(id) => done(&a, json!(id), json!({ "ttlKept": ttl_kept, "id": id })),
+        None => done(&a, json!("OK"), json!({ "ttlKept": ttl_kept })),
+    }
 }
 
 /// `SET key value` keeping the key's expiry, if it has one: `KEEPTTL` on Redis 6 and later; on an
@@ -1443,7 +1511,8 @@ async fn children(Json(b): Json<ChildrenReq>) -> Json<Value> {
         }
         e.count += 1;
     }
-    order.sort();
+    // 1, 2, 10, 100 rather than 1, 10, 100, 2: ids in key names are numbers
+    order.sort_by(|a, b| natural_cmp(a, b));
 
     // the type of every segment that is a key, asked all at once
     let typed: Vec<Vec<u8>> = order
@@ -1486,6 +1555,49 @@ async fn children(Json(b): Json<ChildrenReq>) -> Json<Value> {
             "children": children,
         }),
     )
+}
+
+/// `a` against `b` the way a person sorts names: a run of digits is compared as the number it is
+/// (`user:2` before `user:10`), everything else byte by byte. Equal numbers with more leading zeros
+/// come after, so no two different names compare equal.
+fn natural_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut i, mut j) = (0, 0);
+    let mut zeros = Ordering::Equal;
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let ((ei, da), (ej, db)) = (digit_run(a, i), digit_run(b, j));
+            let (ta, tb) = (trim_zeros(da), trim_zeros(db));
+            let by_number = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+            if by_number != Ordering::Equal {
+                return by_number;
+            }
+            if zeros == Ordering::Equal {
+                zeros = da.len().cmp(&db.len());
+            }
+            (i, j) = (ei, ej);
+        } else if a[i] != b[j] {
+            return a[i].cmp(&b[j]);
+        } else {
+            i += 1;
+            j += 1;
+        }
+    }
+    (a.len() - i).cmp(&(b.len() - j)).then(zeros)
+}
+
+/// Where the run of digits starting at `from` ends, and the run.
+fn digit_run(s: &[u8], from: usize) -> (usize, &[u8]) {
+    let end = s[from..]
+        .iter()
+        .position(|c| !c.is_ascii_digit())
+        .map_or(s.len(), |n| from + n);
+    (end, &s[from..end])
+}
+
+fn trim_zeros(d: &[u8]) -> &[u8] {
+    let n = d.iter().take_while(|&&c| c == b'0').count();
+    &d[n.min(d.len().saturating_sub(1))..]
 }
 
 #[derive(Deserialize)]
@@ -2150,6 +2262,54 @@ mod tests {
         assert_eq!(e["message"], "TTL: ERR boom");
         assert_eq!(e["kind"], "reply");
         assert!(e["probe"].is_null());
+    }
+
+    #[test]
+    fn a_refused_password_is_said_in_words_and_the_raw_reply_kept() {
+        let raw = "Password authentication failed- AuthenticationFailed";
+        let e = reply_error(&["PING".into(), raw.into()]);
+        assert_eq!(
+            e["message"],
+            "PING: Authentication failed: the server did not accept the password (or the username and password)"
+        );
+        assert_eq!(
+            e["chain"][1], raw,
+            "the client's own words stay in the detail"
+        );
+        assert!(e["hints"][0].as_str().unwrap().contains("Password"));
+        let refused = reply_error(&["PING".into(), connection::AUTH_REFUSED.into()]);
+        assert!(refused["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("did not accept the password (or the username and password)"));
+        let f = Failure::from(redis::RedisError::from((
+            redis::ErrorKind::AuthenticationFailed,
+            "Password authentication failed",
+        )));
+        assert_eq!(f, Failure::Reply(vec![connection::AUTH_REFUSED.into()]));
+        let none = reply_error(&[
+            "ERR AUTH <password> called without any password configured for the default user."
+                .into(),
+        ]);
+        assert!(none["message"]
+            .as_str()
+            .unwrap()
+            .contains("no password set"));
+    }
+
+    #[test]
+    fn key_names_sort_with_their_numbers_as_numbers() {
+        let mut v: Vec<&[u8]> = vec![
+            b"100", b"user", b"10", b"2", b"1", b"a10b", b"a9b", b"010", b"user:3",
+        ];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        let shown: Vec<&str> = v.iter().map(|b| std::str::from_utf8(b).unwrap()).collect();
+        assert_eq!(
+            shown,
+            ["1", "2", "10", "010", "100", "a9b", "a10b", "user", "user:3"]
+        );
+        assert_ne!(natural_cmp(b"07", b"7"), std::cmp::Ordering::Equal);
+        assert_eq!(natural_cmp(b"x", b"x"), std::cmp::Ordering::Equal);
     }
 
     #[test]

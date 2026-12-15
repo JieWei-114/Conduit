@@ -4,7 +4,7 @@
 
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { launchBrowser, startConduit } from './lib/conduit.mjs';
 
@@ -55,17 +55,20 @@ describe('Keychain', () => {
     const c = await startConduit();
     try {
       const tabs = [{
-        query: [{ key: 'api_key', value: 'QK-1' }, { key: 'page', value: '2' }],
+        query: [{ key: 'api_key', value: 'QK-1' }, { key: 'page', value: '2' }, { key: 'key', value: 'QK-7' }],
         form: [{ key: 'password', value: 'FP-2' }],
-        headers: 'Accept: application/json\nAuthorization: Bearer HB-3',
-        url: 'https://h/v1?token=UT-5&page=2',
-        body: '{"user":"u","password":"BP-6"}',
+        // names the window masks by the list both share (a webhook call's, sent on to HTTP); a
+        // body's fields go by their words, so its `key` is data, as a Kafka record's is
+        headers: 'Accept: application/json\nAuthorization: Bearer HB-3\nX-Webhook-Key: HK-8',
+        url: 'https://h/v1?token=UT-5&page=2&key=UK-9',
+        body: '{"user":"u","password":"BP-6","key":"BK-10"}',
         note: 'value',
       }];
       // a secret that reads like a key elsewhere: only its own string changes
       await c.seed({ 'conduit.http.tabs.v1': tabs, 'conduit.envs.v1': { envs: [{ name: 'dev', vars: [{ name: 'x', value: 'value', secret: true }] }] } });
       const file = dataFile(c);
-      for (const s of ['QK-1', 'FP-2', 'HB-3', 'UT-5', 'BP-6']) assert.ok(!file.includes(s), `${s} is in the data file`);
+      for (const s of ['QK-1', 'FP-2', 'HB-3', 'UT-5', 'BP-6', 'QK-7', 'HK-8', 'UK-9']) assert.ok(!file.includes(s), `${s} is in the data file`);
+      assert.ok(file.includes('BK-10'), "a body's `key` field is data, kept in the file");
       assert.equal((await c.api('/api/store')).json['conduit.http.tabs.v1'], JSON.stringify(tabs));
     } finally {
       await c.stop();
@@ -79,6 +82,65 @@ describe('Keychain', () => {
       const file = dataFile(c);
       for (const s of SECRETS) assert.ok(!file.includes(s), `${s} was left in the data file`);
       assert.equal((await c.api('/api/store')).json['conduit.envs.v1'], old['conduit.envs.v1']);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('mends a body an older Conduit broke at start, moves its secrets, and leaves no copy of the file behind', async () => {
+    // what an older build left: the secrets put back unescaped, no marker left; beside it a
+    // negative test written by hand, which is no secret and stays byte for byte
+    const leaked = ['p"w-LEAK1', '-----BEGIN PRIVATE KEY-----\nLEAK2+/=\nLEAK3\n-----END PRIVATE KEY-----\n'];
+    const broken = `{"user":"u","password":"${leaked[0]}","privateKey":"${leaked[1]}"}`;
+    const negative = '{"name": "O"Brien", "re": "\\d+"}';
+    const tabs = JSON.stringify([{ id: 1, body: negative }, { id: 2, body: broken }]);
+    const data = JSON.stringify({ 'conduit.http.tabs.v1': tabs });
+    // as it is, and as a crash left it mid-mend (the copy of the file as it was still beside it)
+    for (const files of [{ 'conduit-data.json': data }, { 'conduit-data.json': data, 'conduit-data.json.mending': data }]) {
+      const c = await startConduit({ files });
+      try {
+        const file = dataFile(c);
+        const forms = leaked.flatMap((s) => [s, JSON.stringify(s).slice(1, -1), JSON.stringify(JSON.stringify(s).slice(1, -1)).slice(1, -1)]);
+        for (const f of [...forms, 'LEAK1', 'LEAK2', 'LEAK3']) assert.ok(!file.includes(f), `${JSON.stringify(f)} is in the data file`);
+        const kept = Object.values(keychain(c));
+        for (const s of leaked) assert.ok(kept.includes(s), `${JSON.stringify(s)} is not in the keychain`);
+        const left = readdirSync(c.dir).filter((n) => /mending|before-mend/.test(n));
+        assert.deepEqual(left, [], 'no copy of the file with its secrets is left');
+        const back = JSON.parse((await c.api('/api/store')).json['conduit.http.tabs.v1']);
+        assert.equal(back[0].body, negative);
+        assert.deepEqual(JSON.parse(back[1].body), { user: 'u', password: leaked[0], privateKey: leaked[1] });
+      } finally {
+        await c.stop();
+      }
+    }
+  });
+
+  it('keeps data that merely reads like a credential in the file, and brings back what an older Conduit moved out', async () => {
+    // an older build put a variable called `author` and part of a query in the keychain
+    const m = (id) => `@@conduit-keychain:${id}@@`;
+    const file = {
+      'conduit.envs.v1': JSON.stringify({ active: 'dev', envs: [{ name: 'dev', vars: [
+        { name: 'author', value: m('11111111-0000-0000-0000-000000000001'), secret: false },
+        { name: 'password', value: m('11111111-0000-0000-0000-000000000002'), secret: false },
+      ] }] }),
+      'conduit.db.tabs.v1': JSON.stringify([{ query: `SELECT * FROM posts WHERE author=${m('11111111-0000-0000-0000-000000000003')}` }]),
+    };
+    const kc = { '11111111-0000-0000-0000-000000000001': 'bob', '11111111-0000-0000-0000-000000000002': 'PW-11', '11111111-0000-0000-0000-000000000003': "'bob'" };
+    const c = await startConduit({ files: { 'conduit-data.json': JSON.stringify(file), 'conduit-keychain-dev.json': JSON.stringify(kc) } });
+    try {
+      const text = dataFile(c);
+      assert.ok(text.includes("WHERE author='bob'"), text);
+      assert.ok(!text.includes('PW-11') && text.includes(m('11111111-0000-0000-0000-000000000002')), 'the password stays in the keychain');
+      assert.deepEqual(Object.values(keychain(c)), ['PW-11'], 'what is no secret left the keychain');
+      // and new data like it never goes there
+      const store = (await c.api('/api/store')).json;
+      store['conduit.kafka.tabs.v1'] = JSON.stringify({ tabs: [{ id: 1, topic: 'orders', key: 'monkey-1', value: '{"order":1}', headers: 'trace: abc' }] });
+      store['conduit.http.history.v1'] = JSON.stringify([{ form: { method: 'GET', url: 'https://h/x?keyword=shoes&author=bob', headers: 'Author: bob', body: '' } }]);
+      const put = await c.api('/api/store', { method: 'PUT', body: store });
+      assert.equal(put.json?.ok, true, put.text);
+      const after = dataFile(c);
+      for (const kept of ['monkey-1', 'order', 'keyword=shoes&author=bob', 'Author: bob']) assert.ok(after.includes(kept), `${kept} left the file`);
+      assert.deepEqual(Object.values(keychain(c)), ['PW-11']);
     } finally {
       await c.stop();
     }

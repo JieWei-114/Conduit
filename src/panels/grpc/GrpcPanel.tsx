@@ -1,5 +1,9 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { SaveAs } from '../../components/SaveAs';
+import { ConfirmButton } from '../../components/ConfirmButton';
+import { BodyView, BodyViewSeg, bodyViews, parseBody, type BodyViewKind } from '../../components/BodyView';
+import { streamCall, type LiveMessage } from './streamCall';
+import { onOpenItem } from '../../lib/nav';
 import { AttemptLogBar, CopyButton, OutcomeView, shareableLog, type Outcome } from '../../components/AttemptLog';
 import AuthBox, { AUTH_DEFAULTS, authHeader, type AuthState } from '../../components/AuthBox';
 import { rowKeyDown, rowTabIndex } from '../../lib/rowNav';
@@ -33,9 +37,9 @@ import type {
   RpcDef,
 } from '../../lib/types';
 import { joinUrl } from '../../lib/url';
-import { fmtBytes, isSensitiveHeader, MASK, maskDeep, maskHeaderValue, maskUrl, shellQuote } from '../../lib/share';
+import { credentialValues, fmtBytes, isSensitiveHeader, MASK, maskDeep, maskHeaderValue, maskUrl, shellQuote } from '../../lib/share';
 import { OPEN_GRPC_REQUEST } from '../../lib/nav';
-import { authLineOverridden, grpcurlOf, headersOf, portProblem, timeoutProblem } from './grpcForm';
+import { authLineOverridden, badMetadataLines, grpcurlOf, hasMetadata, headersOf, portProblem, timeoutProblem } from './grpcForm';
 
 const LS_FORM = 'grpcwebtester.form.v3';
 const LS_HISTORY = 'grpcwebtester.history.v1';
@@ -397,6 +401,14 @@ export default function GrpcPanel() {
   const [tab, setTab] = useState<'response' | 'history'>('response');
   const [methodFilter, setMethodFilter] = useState('');
   const [showHeaders, setShowHeaders] = useState(false);
+  // Tree / Pretty / Raw as in the HTTP panel; the record (Log) is a view of its own
+  const [respView, setRespView] = useState<BodyViewKind>('tree');
+  const [logOpen, setLogOpen] = useState(false);
+  const respViews = useMemo(() => {
+    const decoded = result?.ok ? result.decoded : '';
+    const msgs = decoded ? messagesOf(decoded) : [];
+    return bodyViews(msgs.length > 0 && msgs.every((m) => m.parsed !== undefined), respView);
+  }, [result, respView]);
   const [pins, setPins] = useState<HistoryEntry[]>(() => loadList<HistoryEntry>(LS_PINS));
   /** Saved calls: the whole form, auth included, kept because the user chose to save it. */
   const [saved, setSaved] = useState<{ name: string; form: FormState }[]>(() =>
@@ -493,8 +505,11 @@ export default function GrpcPanel() {
 
   const closeTab = (id: number) => {
     if (reqTabs.length === 1) return;
-    // a call in flight for a closed tab is not waited for, nor written to History
+    // a call in flight for a closed tab is not waited for, nor written to History, and the
+    // messages its stream had brought go with the tab
+    closedTabs.current.add(id);
     aborts.current[id]?.abort();
+    delete liveRef.current[id];
     const idx = reqTabs.findIndex((t) => t.id === id);
     const next = reqTabs.filter((t) => t.id !== id);
     setReqTabs(next);
@@ -513,7 +528,9 @@ export default function GrpcPanel() {
   };
 
 
-  const [toast, flash] = useFlash();
+  const [toast, flash, toastBad] = useFlash();
+  // a name the user was told already exists; saving it again replaces that call
+  const [replacing, setReplacing] = useState('');
 
   // load protos whenever root changes (debounced)
   useEffect(() => {
@@ -880,6 +897,29 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
       set('targetPort', t.port);
     }
   };
+  // a saved target opened from ⌘K: in this tab when it already calls directly, is idle and is the
+  // user's; else a new direct tab gets it, so a gateway call set up here (or one on its way, or
+  // the assistant's) is never switched to another transport under the user
+  useEffect(() =>
+    onOpenItem('grpc-target', (name) => {
+      const t = savedTargets.find((x) => x.name === name);
+      if (!t) return;
+      if (form.transport === 'direct' && !busy && !active.ai) return applyTarget(name);
+      aiNextId.current = Math.max(aiNextId.current, ...reqTabs.map((x) => x.id)) + 1;
+      const id = aiNextId.current;
+      const next = { ...DEFAULTS, root: form.root, proto: form.proto, transport: 'direct' as const, targetHost: t.host, targetPort: t.port };
+      setReqTabs((ts) => [...ts, { id, form: next }]);
+      setActiveId(id);
+      setPickedTarget(name);
+      flash(
+        active.ai
+          ? "Opened in a new tab: this one holds the assistant's call"
+          : busy
+            ? 'Opened in a new tab: this one has a call on its way'
+            : 'Opened in a new tab: this one calls through a gateway',
+      );
+    }),
+  );
   const deleteTarget = () => {
     persistTargets(savedTargets.filter((t) => t.name !== pickedTarget));
     setPickedTarget('');
@@ -1005,11 +1045,11 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
     return () => window.removeEventListener(OPEN_GRPC_REQUEST, on);
   });
 
-  const addQuickHeader = (v: string) =>
-    set(
-      'extraHeaders',
-      form.extraHeaders ? `${form.extraHeaders.replace(/\n$/, '')}\n${v}` : v,
-    );
+  // a header already there is not added twice: its line is shown instead
+  const addQuickHeader = (name: string, v: string) => {
+    if (hasMetadata(form.extraHeaders, name)) return flash(`${name} is already in Metadata: edit its line`);
+    set('extraHeaders', form.extraHeaders ? `${form.extraHeaders.replace(/\n$/, '')}\n${v}` : v);
+  };
 
   // ----------------------------------------------------------------- send --
 
@@ -1038,6 +1078,42 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
   };
 
   const aborts = useRef<Record<number, AbortController>>({});
+  /**
+   * A server stream's messages so far, per tab, shown while the call is still out. Gathered here
+   * as they come and drawn at most once a frame: a fast stream would otherwise copy the list and
+   * redraw every message for each one that arrives.
+   */
+  const liveRef = useRef<Record<number, LiveMessage[]>>({});
+  const [, setLiveTick] = useState(0);
+  const liveFrame = useRef<number | null>(null);
+  const liveTo = (tid: number) => (m: LiveMessage) => {
+    if (closedTabs.current.has(tid)) return;
+    (liveRef.current[tid] ??= []).push(m);
+    liveFrame.current ??= requestAnimationFrame(() => {
+      liveFrame.current = null;
+      setLiveTick((t) => t + 1);
+    });
+  };
+  useEffect(() => () => {
+    if (liveFrame.current != null) cancelAnimationFrame(liveFrame.current);
+  }, []);
+  /** What a stream that failed or was cancelled had received by then, by its result: shown with
+   *  the error rather than lost when the call ends. */
+  const receivedOf = useRef(new WeakMap<CallResult, LiveMessage[]>());
+  const keepReceived = (tid: number, r: CallResult) => {
+    const got = liveRef.current[tid] ?? [];
+    if (!r.ok && got.length) receivedOf.current.set(r, got);
+    return r;
+  };
+  /**
+   * What History and the masked views hide for a call: the secrets the request was sent with
+   * (variables, the Auth box) and the values of its credential metadata (`x-api-key: …`), which a
+   * server may echo back, as the HTTP panel hides them.
+   */
+  const hiddenFor = (f: FormState, filledForm: FormState, filled: string[]) => [
+    ...aiSecrets({ env: activeEnv(envs), vars: f.vars.vars, auth: f.auth, filled }),
+    ...credentialValues(headersOf(filledForm)),
+  ];
   /** Tabs closed while a call was out: what comes back for them is dropped. */
   const closedTabs = useRef(new Set<number>());
   /**
@@ -1049,7 +1125,7 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
     if (!ctl.signal.aborted) return false;
     if (aborts.current[tid] === ctl) delete aborts.current[tid];
     if (!closedTabs.current.has(tid)) {
-      setResultFor(tid, { ok: false, stage: 'call', error: 'Cancelled: the response was not waited for.' });
+      setResultFor(tid, keepReceived(tid, { ok: false, stage: 'call', error: 'Cancelled: the response was not waited for.' }));
       setBusyMap((m) => ({ ...m, [tid]: false }));
     }
     return true;
@@ -1059,6 +1135,10 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
   const begin = (tid: number) => {
     const ctl = new AbortController();
     aborts.current[tid] = ctl;
+    // a new tab may take a closed one's number
+    closedTabs.current.delete(tid);
+    liveRef.current[tid] = [];
+    setLiveTick((t) => t + 1);
     setBusyMap((m) => ({ ...m, [tid]: true }));
     setTab('response');
     return ctl;
@@ -1163,23 +1243,27 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
         ...tlsOf(sentForm),
       };
       try {
-        const r = await fetch('/api/grpc/call', {
-          method: 'POST',
-          signal: ctl.signal,
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(req),
-        });
-        res = (await readJson(r)) as CallResult;
+        // a server stream shows each message as it arrives; a unary call is one answer
+        if (rpc.serverStream) res = await streamCall<CallResult>('/api/grpc/call', req, ctl.signal, liveTo(tid));
+        else {
+          const r = await fetch('/api/grpc/call', {
+            method: 'POST',
+            signal: ctl.signal,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(req),
+          });
+          res = (await readJson(r)) as CallResult;
+        }
       } catch (e) {
         res = { ok: false, stage: 'network', error: String(e) };
       }
     }
     if (cancelled(tid, ctl)) return;
-    setResultFor(tid, res);
+    setResultFor(tid, keepReceived(tid, res));
     reportAi(tid, res, filled.secrets);
     // JSON comes back from Connect and from a gateway asked for JSON; protobuf text otherwise
     extractAfter(sentForm, res, sentEnv, (direct && sentForm.rpcProtocol === 'connect') || (!direct && sentForm.webEncoding === 'json'));
-    pushHistory(historyEntry(sentForm, sentForm.rpc, url, res, filled.secrets));
+    pushHistory(historyEntry(sentForm, sentForm.rpc, url, res, hiddenFor(sentForm, filled.form, filled.secrets)));
     setBusyMap((m) => ({ ...m, [tid]: false }));
   };
 
@@ -1300,31 +1384,35 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
       }
     } else {
       try {
-        const r = await fetch('/api/grpc/reflect/call', {
-          method: 'POST',
-          signal: ctl.signal,
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            target: buildTarget(filled.form.targetHost, filled.form.targetPort),
-            plaintext: sentForm.plaintext,
-            service,
-            method,
-            requestJson: filled.form.body,
-            headers: headersOf(filled.form),
-            timeoutMs: Number(sentForm.timeoutMs) || 15000,
-            ...tlsOf(sentForm),
-          }),
-        });
-        res = (await readJson(r)) as CallResult;
+        const body = {
+          target: buildTarget(filled.form.targetHost, filled.form.targetPort),
+          plaintext: sentForm.plaintext,
+          service,
+          method,
+          requestJson: filled.form.body,
+          headers: headersOf(filled.form),
+          timeoutMs: Number(sentForm.timeoutMs) || 15000,
+          ...tlsOf(sentForm),
+        };
+        if (m.responseStream) res = await streamCall<CallResult>('/api/grpc/reflect/call', body, ctl.signal, liveTo(tid));
+        else {
+          const r = await fetch('/api/grpc/reflect/call', {
+            method: 'POST',
+            signal: ctl.signal,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          res = (await readJson(r)) as CallResult;
+        }
       } catch (e) {
         res = { ok: false, stage: 'network', error: String(e) };
       }
     }
     if (cancelled(tid, ctl)) return;
-    setResultFor(tid, res);
+    setResultFor(tid, keepReceived(tid, res));
     reportAi(tid, res, filled.secrets);
     extractAfter(sentForm, res, sentEnv, true);
-    pushHistory(historyEntry(sentForm, `${service}/${method}`, url, res, filled.secrets));
+    pushHistory(historyEntry(sentForm, `${service}/${method}`, url, res, hiddenFor(sentForm, filled.form, filled.secrets)));
     setBusyMap((mm) => ({ ...mm, [tid]: false }));
   };
 
@@ -1347,9 +1435,9 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
   const unsupported = !(reflecting ? reflMethod : current)
     ? ''
     : clientStreams
-      ? 'client / bidi streaming — not supported'
+      ? 'Client and bidirectional streaming calls cannot be sent from here: pick a unary or server-streaming method.'
       : serverStreams && direct && form.rpcProtocol === 'connect'
-        ? 'server streaming needs gRPC, not Connect'
+        ? 'Server streaming needs the gRPC protocol, not Connect: switch Protocol to gRPC.'
         : '';
   // what the form itself lacks before anything can be sent, in the words the action bar shows
   const formProblem =
@@ -1553,6 +1641,9 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
   // the secret variables a prepared call would send, named on its banner
   const aiSent = active.ai ? secretRefs(JSON.stringify({ ...form, vars: undefined }), activeEnv(envs), form.vars.vars, form.vars.computed) : [];
 
+  // the active tab's stream so far (see liveTo)
+  const liveNow = liveRef.current[active.id] ?? [];
+
   return (
     <div className="grpc-wrap">
       <ReqTabs
@@ -1598,9 +1689,16 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
               ))}
             </select>
             <SaveAs
+              key={`save-${pickedSaved}`}
               suggested={pickedSaved}
               canSave={() => (form.rpc.trim() ? null : 'Pick a method first')}
               onSave={(name) => {
+                // the call opened is saved over without asking; another one's name asks once more
+                if (name !== pickedSaved && name !== replacing && saved.some((x) => x.name === name)) {
+                  setReplacing(name);
+                  return { keepOpen: `"${name}" already exists. Press Save again to replace it.` };
+                }
+                setReplacing('');
                 // saved whole, auth included: saving is how a credential is kept past a reload
                 persistSaved([...saved.filter((x) => x.name !== name), { name, form }]);
                 setSavedOf((m) => ({ ...m, [active.id]: name }));
@@ -1608,23 +1706,40 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
               }}
               onMessage={flash}
             />
-            <button
-              className="btn-secondary btn-danger"
+            {pickedSaved && (
+              <SaveAs
+                key={`rename-${pickedSaved}`}
+                label="Rename"
+                placeholder="New name"
+                suggested={pickedSaved}
+                onSave={(name) => {
+                  if (name === pickedSaved) return;
+                  if (saved.some((x) => x.name === name)) return { keepOpen: `"${name}" already exists: choose another name.` };
+                  persistSaved(saved.map((x) => (x.name === pickedSaved ? { ...x, name } : x)));
+                  setSavedOf((m) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, v === pickedSaved ? name : v])));
+                  return `Renamed "${pickedSaved}" to "${name}"`;
+                }}
+                onMessage={flash}
+              />
+            )}
+            <ConfirmButton
+              action="delete"
               title={pickedSaved ? `Delete saved "${pickedSaved}"` : 'Open a saved request first'}
               disabled={!pickedSaved}
-              onClick={() => {
+              onConfirm={() => {
                 persistSaved(saved.filter((x) => x.name !== pickedSaved));
-                setSavedOf((m) => {
-                  const c = { ...m };
-                  delete c[active.id];
-                  return c;
-                });
+                flash(`Deleted "${pickedSaved}"`);
+                setSavedOf((m) => Object.fromEntries(Object.entries(m).filter(([, v]) => v !== pickedSaved)));
               }}
             >
               Delete
-            </button>
+            </ConfirmButton>
           </div>
-          {toast && <div className="toast">{toast}</div>}
+          {toast && (
+            <div className={`toast ${toastBad ? 'toast-bad' : ''}`} role={toastBad ? 'alert' : 'status'}>
+              {toast}
+            </div>
+          )}
 
           <Section title="Connection">
             <div className="seg" role="group" aria-label="Send via">
@@ -1671,9 +1786,14 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                     }}
                     onMessage={flash}
                   />
-                  <button className="btn-secondary btn-danger" disabled={!pickedTarget} onClick={deleteTarget}>
+                  <ConfirmButton
+                    action="delete"
+                    disabled={!pickedTarget}
+                    title={pickedTarget ? `Delete saved target "${pickedTarget}"` : 'Pick a saved target first'}
+                    onConfirm={deleteTarget}
+                  >
                     Delete
-                  </button>
+                  </ConfirmButton>
                 </div>
                 <div className="conn-row">
                   <div className="grow">
@@ -1796,14 +1916,14 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                     }}
                     onMessage={flash}
                   />
-                  <button
-                    className="btn-secondary btn-danger"
+                  <ConfirmButton
+                    action="delete"
                     disabled={!pickedEnv}
-                    title={pickedEnv ? `Delete saved "${pickedEnv}"` : 'Pick a saved gateway first'}
-                    onClick={() => removeBase(pickedEnv)}
+                    title={pickedEnv ? `Delete saved gateway "${pickedEnv}"` : 'Pick a saved gateway first'}
+                    onConfirm={() => removeBase(pickedEnv)}
                   >
                     Delete
-                  </button>
+                  </ConfirmButton>
                 </div>
                 <LongField
                   url
@@ -1833,18 +1953,25 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                       set('urlOverride', '');
                     }}
                   />
-                  <button className="btn-secondary" onClick={savePrefix}>
-                    Save
-                  </button>
-                  <button
-                    className="btn-secondary btn-danger"
-                    disabled={!savedPrefixes.includes(form.prefix)}
-                    onClick={() => removePrefix(form.prefix)}
-                  >
-                    Delete
-                  </button>
+                  {/* one action at a time: save a new prefix, or delete the saved one shown */}
+                  {savedPrefixes.includes(form.prefix.trim()) ? (
+                    <ConfirmButton
+                      action="delete"
+                      className="btn-ghost btn-danger"
+                      title={`Delete the saved prefix "${form.prefix.trim()}"`}
+                      onConfirm={() => removePrefix(form.prefix.trim())}
+                    >
+                      Delete
+                    </ConfirmButton>
+                  ) : (
+                    <button className="btn-ghost" disabled={!form.prefix.trim()} title="Keep this prefix in the list to pick from" onClick={savePrefix}>
+                      Save
+                    </button>
+                  )}
                 </div>
-                <div className="hint">The gateway path inserted before /package.Service/Method.</div>
+                <div className="hint">
+                  The gateway path inserted before /package.Service/Method.{savedPrefixes.length > 0 && ' Saved ones are offered as you type.'}
+                </div>
 
                 <div className="inline mt-3">
                   <span className="block-label m-0">Encoding</span>
@@ -2137,6 +2264,15 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
               aria-label="Metadata"
               onChange={(e) => set('extraHeaders', e.target.value)}
             />
+            {badMetadataLines(form.extraHeaders).length > 0 && (
+              <div className="hint text-bad" role="alert">
+                Not sent:{' '}
+                {badMetadataLines(form.extraHeaders)
+                  .map((b) => `line ${b.line} (${b.why})`)
+                  .join(', ')}
+                .
+              </div>
+            )}
             {authLineOverridden(form) && (
               <div className="hint text-warn">The Auth box&apos;s authorization is sent; the authorization line here is not.</div>
             )}
@@ -2147,7 +2283,7 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                   key={k}
                   className="chip chip-mono"
                   title={k === 'authorization' ? 'Add an authorization line. The Auth box above sets the same header, and wins when both are set.' : `Add the ${k} header`}
-                  onClick={() => addQuickHeader(v)}
+                  onClick={() => addQuickHeader(k, v)}
                 >
                   + {k}
                 </button>
@@ -2302,7 +2438,19 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
 
           {tab === 'response' && (
             <>
-              {busy && <OutcomeView o={{ ok: false, busy: true, text: `Calling ${form.rpc || 'the method'}…` }} secrets={[]} />}
+              {busy && (
+                <OutcomeView
+                  o={{
+                    ok: false,
+                    busy: true,
+                    text: liveNow.length
+                      ? `Receiving the stream of ${form.rpc || 'the method'}: ${liveNow.length} message${liveNow.length === 1 ? '' : 's'} so far…`
+                      : `Calling ${form.rpc || 'the method'}…`,
+                  }}
+                  secrets={[]}
+                />
+              )}
+              {busy && liveNow.length > 0 && <LiveMessages messages={liveNow} live />}
               <div className={busy && result ? 'stale' : undefined}>
               {result && !result.ok && (
                 <OutcomeView
@@ -2317,6 +2465,7 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                   secrets={secretsMap[active.id] ?? []}
                 />
               )}
+              {result && !result.ok && receivedOf.current.has(result) && <LiveMessages messages={receivedOf.current.get(result)!} />}
               {result?.ok && (
                 <div className={`status ${statusOk ? 'ok' : 'bad'}`} role="status">
                   <span>{statusLabel(result.grpcStatus)}</span>
@@ -2343,6 +2492,15 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
 
               {result?.ok && (
                 <div className="result-bar">
+                  <BodyViewSeg
+                    views={respViews.views}
+                    view={respViews.view}
+                    inactive={logOpen}
+                    onChange={(v) => {
+                      setRespView(v);
+                      setLogOpen(false);
+                    }}
+                  />
                   {(result.headers || result.trailers || result.reqHeaders) && (
                     <button
                       type="button"
@@ -2354,7 +2512,7 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                       Headers
                     </button>
                   )}
-                  <AttemptLogBar log={result.log} secrets={secretsMap[active.id] ?? []} />
+                  <AttemptLogBar log={result.log} secrets={secretsMap[active.id] ?? []} open={logOpen} onOpenChange={setLogOpen} />
                   <span className="spacer" />
                   {result.decoded && <CopyButton text={result.decoded} label="Copy response" title="Copy the decoded response" />}
                 </div>
@@ -2381,19 +2539,32 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                     icon="↗"
                     title="No response yet"
                     hint={
-                      <>
-                        For a direct call: enter host and port, press <kbd>Reflect services</kbd>, pick a method, edit the
-                        JSON body, then <kbd>Send</kbd>. Try the public test server <code>grpcb.in:9000</code>.
-                      </>
+                      reflecting && reflSvcs?.length ? (
+                        <>
+                          {reflSvcs.length} service{reflSvcs.length === 1 ? '' : 's'} reflected from {reflEntry?.target}. Pick a method on the
+                          left, edit its JSON body, then press <kbd>Send</kbd>.
+                        </>
+                      ) : !reflecting && current ? (
+                        <>
+                          Edit the body of <code>{current.method}</code> on the left, then press <kbd>Send</kbd>.
+                        </>
+                      ) : (
+                        <>
+                          For a direct call: enter host and port, press <kbd>Reflect services</kbd>, pick a method, edit the
+                          JSON body, then <kbd>Send</kbd>. Try the public test server <code>grpcb.in:9000</code>.
+                        </>
+                      )
                     }
                   >
-                    <button className="btn-secondary btn-sm" onClick={() => loadExample(EXAMPLES.grpc)}>
-                      Try grpcb.in:9000
-                    </button>
+                    {!(reflecting && reflSvcs?.length) && !(!reflecting && current) && (
+                      <button className="btn-secondary btn-sm" onClick={() => loadExample(EXAMPLES.grpc)}>
+                        Try grpcb.in:9000
+                      </button>
+                    )}
                   </Empty>
                 )
               ) : (
-                result.ok && <GrpcBody result={result} />
+                result.ok && !(logOpen && result.log) && <GrpcBody result={result} view={respViews.view} />
               )}
               </div>
             </>
@@ -2502,7 +2673,24 @@ function HeaderTable({
 }
 
 /** A call the server answered: its error details, if any, then the decoded response. */
-const GrpcBody = memo(function GrpcBody({ result }: { result: Extract<CallResult, { ok: true }> }) {
+/** The marker line the server puts before each message of a stream. */
+const MESSAGE_MARK = /^──── message (\d+)(?: of \d+)? ────$/m;
+
+/** A decoded answer as its messages: one for a unary call, each of a stream apart (its JSON
+ *  parsed when it is JSON), so a stream reads as a tree per message too. */
+export function messagesOf(decoded: string): { n: number; text: string; parsed: unknown }[] {
+  if (!MESSAGE_MARK.test(decoded)) return [{ n: 1, text: decoded, parsed: parseBody(decoded) }];
+  const parts = decoded.split(/^──── message (\d+)(?: of \d+)? ────\n?/m).slice(1);
+  const out: { n: number; text: string; parsed: unknown }[] = [];
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const text = parts[i + 1].replace(/\n$/, '');
+    out.push({ n: Number(parts[i]), text, parsed: parseBody(text) });
+  }
+  return out;
+}
+
+const GrpcBody = memo(function GrpcBody({ result, view }: { result: Extract<CallResult, { ok: true }>; view: BodyViewKind }) {
+  const messages = useMemo(() => (result.decoded ? messagesOf(result.decoded) : []), [result.decoded]);
   return (
     <>
       {result.statusDetails && (
@@ -2511,7 +2699,18 @@ const GrpcBody = memo(function GrpcBody({ result }: { result: Extract<CallResult
           <pre>{JSON.stringify(result.statusDetails, null, 2)}</pre>
         </div>
       )}
-      <pre>{result.decoded || (result.grpcStatus === '0' ? '(empty response body)' : '(no response body)')}</pre>
+      {!result.decoded ? (
+        <pre>{result.grpcStatus === '0' ? '(empty response body)' : '(no response body)'}</pre>
+      ) : view === 'raw' || messages.length < 2 ? (
+        <BodyView text={view === 'raw' ? result.decoded : messages[0].text} parsed={view === 'raw' ? undefined : messages[0].parsed} view={view} />
+      ) : (
+        messages.map((m) => (
+          <div key={m.n}>
+            <div className="list-label">Message {m.n}</div>
+            <BodyView text={m.text} parsed={m.parsed} view={view} />
+          </div>
+        ))
+      )}
     </>
   );
 });
@@ -2655,5 +2854,39 @@ function HealthCheck({
         check just that one.
       </div>
     </>
+  );
+}
+
+/** How many of a stream's latest messages are drawn while it runs: the list of every message
+ *  comes with the response when it ends. */
+const LIVE_SHOWN = 50;
+
+/**
+ * A server stream's messages: arriving (`live`), only the latest {@link LIVE_SHOWN} drawn so a
+ * long stream stays quick; or every one received before the call failed or was cancelled, drawn
+ * once.
+ */
+function LiveMessages({ messages, live = false }: { messages: LiveMessage[]; live?: boolean }) {
+  const shown = live ? messages.slice(-LIVE_SHOWN) : messages;
+  const hidden = messages.length - shown.length;
+  return (
+    <div className="live-msgs mb-3" aria-live={live ? 'polite' : undefined}>
+      {!live && (
+        <div className="list-label">
+          Received before it stopped: {messages.length} message{messages.length === 1 ? '' : 's'}
+        </div>
+      )}
+      {hidden > 0 && (
+        <div className="hint">
+          The latest {LIVE_SHOWN} of {messages.length} are shown while the stream runs; every one is listed when it ends.
+        </div>
+      )}
+      {shown.map((m) => (
+        <div key={m.n}>
+          <div className="list-label">Message {m.n}</div>
+          <pre>{m.text}</pre>
+        </div>
+      ))}
+    </div>
   );
 }

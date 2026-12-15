@@ -267,7 +267,31 @@ pub(crate) fn credential_field(name: &str) -> bool {
         || ["password", "passwords", "passwd", "token", "secret", "apikey", "accesskey", "privatekey", "credential"]
             .iter()
             .any(|w| joined.ends_with(w))
+        // in the user's own language: a note written in Chinese says `密码：…`, a German config
+        // `Passwort=…`; read as one word with what comes before (`数据库密码`, `任务密钥`)
+        || OTHER_LANGUAGES.iter().any(|w| joined.ends_with(w))
 }
+
+/// A credential's name in languages other than English, lower-cased, as the end of a name.
+const OTHER_LANGUAGES: [&str; 17] = [
+    "密码",
+    "密碼",
+    "口令",
+    "密钥",
+    "秘钥",
+    "密鑰",
+    "金鑰",
+    "令牌",
+    "凭证",
+    "凭据",
+    "憑證",
+    "パスワード",
+    "비밀번호",
+    "passwort",
+    "kennwort",
+    "contraseña",
+    "senha",
+];
 
 /// Every value saved anywhere in Conduit that the assistant must not see (see
 /// [`collect_secrets`]).
@@ -545,7 +569,7 @@ pub fn mask_text_for_ai(text: &str) -> String {
     mask_string(text, &masker(), false)
 }
 
-/// Notes the user and the assistant wrote (tasks, memory, summaries, the inbox) as the assistant
+/// Text the user and the assistant wrote (tasks, notes, summaries, the inbox) as the assistant
 /// reads them: every saved secret, a token after `Bearer`, a JWT and a URL's password masked as
 /// anywhere, but after a credential's name (`token:`, `secret =`) only a value shaped like a
 /// secret. A note names settings and talks about tokens (`token: REQUEST_SIGNING.verify.requesters`,
@@ -559,25 +583,31 @@ pub fn mask_notes_text_for_ai(text: &str) -> String {
     mask_string(text, &masker(), true)
 }
 
-/// The first part of a note that would be masked, and why: what the user sees when memory turns
-/// text down as a secret.
+/// The first part of a text that the notes' masking would change ([`mask_notes_text_for_ai`]),
+/// the value itself masked: for what the assistant puts into a request it prepares, where any
+/// credential is a `{{variable}}` instead. What it writes into Conduit's own lists is checked by
+/// the narrower [`secret_in_writing`].
 pub fn secret_in_note(text: &str) -> Option<String> {
     let masked = mask_string(text, &masker(), true);
     if masked == text {
         return None;
     }
     // the stretch that differs, widened to whole words, with a few words of what came before
-    let start = text
-        .bytes()
-        .zip(masked.bytes())
+    // compared by characters, not bytes: a value starting with `“`, `–` or `…` shares its first
+    // two bytes with the mask's `•`, and a byte count would end inside that character
+    let start: usize = text
+        .chars()
+        .zip(masked.chars())
         .take_while(|(a, b)| a == b)
-        .count();
-    let tail = text
-        .bytes()
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    let tail: usize = text
+        .chars()
         .rev()
-        .zip(masked.bytes().rev())
+        .zip(masked.chars().rev())
         .take_while(|(a, b)| a == b)
-        .count();
+        .map(|(a, _)| a.len_utf8())
+        .sum();
     let end = text.len().saturating_sub(tail).max(start);
     let mut from = text[..start]
         .rfind(char::is_whitespace)
@@ -586,15 +616,282 @@ pub fn secret_in_note(text: &str) -> Option<String> {
         .trim_end()
         .rfind(char::is_whitespace)
         .map_or(0, |i| i + 1);
-    let mut to = end;
-    while to < text.len() && !text.is_char_boundary(to) {
-        to += 1;
-    }
-    let around = &text[from..to];
+    let around = &text[from..end];
     let shown: String = around.chars().take(60).collect();
     // the secret itself is not repeated: only its name and its first characters
     let hidden = mask_string(&shown, &masker(), true);
     Some(hidden)
+}
+
+/// The first part of what the assistant writes into Conduit's own lists (a task, a note, a
+/// question, a summary, a skill) that really is a secret, with a few words before it and the
+/// value masked; `None` for ordinary work text. Read back, those lists are masked as notes are
+/// anyway, so this refuses only what is unmistakable, never a word that happens to look like a
+/// setting (`Signature=adhoc`, `auth: oauth2`, `postgres://app:${DB_PASSWORD}@db`):
+///
+/// - a token that says what it is: a private key block, an AWS, GitHub, GitLab, Slack, OpenAI,
+///   Anthropic, Stripe, Google, npm, SendGrid, Heroku or Shopify key, an AWS secret key beside its
+///   key id, a whole JWT (three parts; a cut example `eyJhbGciOi...` is none);
+/// - the credential after `Bearer`/`Token`/`Digest` when long and token-like, and after `Basic`
+///   when it decodes to `user:password`;
+/// - a URL's password, a value after a credential's name in any language (`password=`,
+///   `api_key:`, `"secret": "…"`, `密码：`), a password on a command line (`curl -u`, `mysql -p`)
+///   or in a sentence (`the password is …`), when [`unmistakable`] (not a word, a name, an
+///   identifier, a placeholder or an address), whatever characters it holds;
+/// - a value the user saved as a secret, written as a whole word, when it is distinctive enough
+///   to be no ordinary word ([`distinctive`]): a database password `postgres` does not stop a
+///   task about Postgres.
+pub fn secret_in_writing(text: &str) -> Option<String> {
+    let m = masker();
+    let known: Vec<&str> = m
+        .raw
+        .iter()
+        .map(String::as_str)
+        .filter(|s| distinctive(s))
+        .collect();
+    let (a, _) = secret_span(text, &known)?;
+    Some(shown_before(text, a))
+}
+
+/// The byte range of the first secret in `text` as [`secret_in_writing`] judges it.
+fn secret_span(text: &str, known: &[&str]) -> Option<(usize, usize)> {
+    use base64::Engine;
+    let mut found: Vec<(usize, usize)> = vec![];
+    let mut add = |m: regex::Match| found.push((m.start(), m.end()));
+    if let Some(m) = PEM.find(text) {
+        add(m);
+    }
+    if let Some(m) = PREFIXED.find(text) {
+        add(m);
+    }
+    if let Some(m) = JWT.find(text) {
+        add(m);
+    }
+    found.extend(aws_secret_hits(text).into_iter().take(1));
+    for c in SCHEME.captures_iter(text) {
+        let tok = c.get(3).expect("always captured");
+        // an example cut short (`eyJhbGciOi...`) or a JWT's header alone is no credential: a whole
+        // JWT is found above
+        let t = tok.as_str().trim_end_matches('.');
+        if t.starts_with("eyJ") || placeholder(t) {
+            continue;
+        }
+        let real = if c[1].eq_ignore_ascii_case("basic") {
+            base64::engine::general_purpose::STANDARD
+                .decode(t)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .is_some_and(|d| d.contains(':'))
+        } else {
+            t.len() >= 16 && (t.chars().any(|c| c.is_ascii_digit()) || t.len() >= 24)
+        };
+        if real {
+            found.push((tok.start(), tok.start() + t.len()));
+            break;
+        }
+    }
+    for c in USERINFO.captures_iter(text) {
+        let whole = c.get(0).expect("always captured");
+        let (a, b) = (c.get(1).expect("always").end(), whole.end() - 1);
+        if unmistakable(&text[a..b], 6, true) {
+            found.push((a, b));
+            break;
+        }
+    }
+    found.extend(key_value_secret(text));
+    // a password given on a command line (`curl -u user:pw`, `mysql -pPW`) or said in a sentence
+    // (`the password is …`, `密码是…`)
+    for re in [&*CLI_PASSWORD, &*SAID_PASSWORD] {
+        if let Some(v) = re
+            .captures_iter(text)
+            .filter_map(|c| c.get(1).or(c.get(2)))
+            .find(|v| unmistakable(v.as_str(), 6, true))
+        {
+            found.push((v.start(), v.end()));
+        }
+    }
+    // the user's own saved secrets, as whole words
+    for k in known {
+        let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        if let Some(at) = text.match_indices(k).map(|(i, _)| i).find(|&i| {
+            !word(text[..i].chars().next_back()) && !word(text[i + k.len()..].chars().next())
+        }) {
+            found.push((at, at + k.len()));
+        }
+    }
+    found.into_iter().min()
+}
+
+/// The first value after a credential's name in `text` that is [`unmistakable`]; a value under
+/// any other name is looked into too (`msg: password=…`).
+fn key_value_secret(text: &str) -> Option<(usize, usize)> {
+    for c in KEY_VALUE.captures_iter(text) {
+        let Some(v) = (3..=7).find_map(|i| c.get(i)) else {
+            continue;
+        };
+        if credential_field(&c[1]) {
+            // a password's or a secret's name says what follows more surely than `auth` or
+            // `session` does: a shorter value counts there (`password: hunter2`)
+            let parts = name_parts(&c[1]);
+            let named = parts.iter().any(|p| {
+                [
+                    "password",
+                    "passwd",
+                    "pwd",
+                    "pass",
+                    "passphrase",
+                    "pw",
+                    "secret",
+                ]
+                .contains(&p.as_str())
+            }) || ["password", "secret"]
+                .iter()
+                .any(|w| parts.concat().ends_with(w))
+                || OTHER_LANGUAGES.iter().any(|w| parts.concat().ends_with(w));
+            if unmistakable(v.as_str(), if named { 6 } else { 8 }, named) {
+                return Some((v.start(), v.end()));
+            }
+        } else if let Some((a, b)) = key_value_secret(v.as_str()) {
+            return Some((v.start() + a, v.start() + b));
+        }
+    }
+    None
+}
+
+/// Whether `v` is written in place of a value: `{{name}}`, `<name>`, `${NAME}`, `$NAME`,
+/// `%NAME%`, `***`, `•••`, `xxx`, `…`. A `$` before a mixed-case run (`$ecretPa55`) starts a
+/// password, not a variable: a shell or `.env` variable is written in one case.
+fn placeholder(v: &str) -> bool {
+    let variable = v.strip_prefix('$').is_some_and(|n| {
+        let ident = !n.is_empty()
+            && !n.starts_with(|c: char| c.is_ascii_digit())
+            && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let one_case = !n.chars().any(|c| c.is_ascii_uppercase())
+            || !n.chars().any(|c| c.is_ascii_lowercase());
+        ident && one_case
+    });
+    (v.starts_with("{{") && v.ends_with("}}"))
+        || (v.starts_with('<') && v.ends_with('>'))
+        || (v.starts_with("${") && v.ends_with('}'))
+        || variable
+        || (v.starts_with('%') && v.ends_with('%'))
+        || v.chars().all(|c| "*•x.X-_…–—".contains(c))
+}
+
+/// Whether a value after a credential's name, or in a URL's password, can only be a secret: not a
+/// placeholder, a word or a name (`adhoc`, `oauth2`, `sha256`, `REQUEST_SIGNING.verify`), an
+/// identifier or a version (`AWS4-HMAC-SHA256`, `gpt-4o-2024-08-06`, `v2alpha1`, `kv/v2/app1`),
+/// an address or a path (`https://…/token`, `~/.aws/credentials`); but letters mixed with digits
+/// in `min` characters or more, or any long run. Whatever else the value holds counts: a
+/// generated password has `$`, `:`, `#` or `“` in it as often as not.
+///
+/// `named` is for a password's or a secret's name, which says what follows more surely than
+/// `auth` or `token` does: letters with a sign (`p@ssword!`), a long run of letters alone, and a
+/// quoted passphrase with letters, digits and a sign (`"p@ss w0rd 123"`) count there too, and only
+/// a path or a version passes as an identifier.
+fn unmistakable(v: &str, min: usize, named: bool) -> bool {
+    let v = v
+        .trim()
+        .trim_matches(['"', '\'', '“', '”', '‘', '’', '「', '」', ',', '.']);
+    if v.is_empty() || placeholder(v) || v.contains("://") || v.starts_with(['/', '~', '.']) {
+        return false;
+    }
+    let len = v.chars().count();
+    let letters = v.chars().any(char::is_alphabetic);
+    let digits = v.chars().any(|c| c.is_ascii_digit());
+    let signed = v.chars().any(|c| "!@#$%^&*+=?~".contains(c));
+    if v.contains(char::is_whitespace) {
+        // words: a description (`min 12 chars`), unless a password's name holds a passphrase
+        return named && len >= min && letters && digits && signed;
+    }
+    if identifier(v, named) {
+        return false;
+    }
+    let name_like = v.chars().all(|c| c.is_alphabetic() || "._-/".contains(c));
+    if name_like {
+        // a long run of letters alone, with nothing to join words: generated, not written
+        return len >= if named { 16 } else { 32 } && !v.contains(['.', '_', '/', '-']);
+    }
+    (len >= min && letters && (digits || (named && signed))) || len >= 24
+}
+
+/// Whether `v` reads as a name made of parts rather than a secret: a model, a profile, an
+/// algorithm or a path (`gpt-4o-2024-08-06`, `aws-profile-prod2`, `AWS4-HMAC-SHA256`,
+/// `kv/v2/app1`) or a version (`v2alpha1`, `k8s-v1.29`). Every part is a word, a number, or a word
+/// with a number (`prod2`, `4o`, `k8s`), and the letters are in one case: a password mixes them
+/// (`hunter2-Xy9`). Under a password's name only a path or a version passes: `my-pass-123` is a
+/// password there.
+fn identifier(v: &str, named: bool) -> bool {
+    static VERSION: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(r"(?i)^v\d+(?:alpha|beta|rc|dev|pre)\d*$|(?:^|[^A-Za-z0-9.])v?\d+(?:\.\d+)+(?:$|[^A-Za-z0-9.])")
+            .expect("compiles")
+    });
+    let one_case = !v.chars().any(char::is_uppercase) || !v.chars().any(char::is_lowercase);
+    let parts: Vec<&str> = v
+        .split(['-', '.', '_', '/', ':', ',', ';'])
+        .filter(|p| !p.is_empty())
+        .collect();
+    let readable = |p: &str| {
+        let is_hex = p.len() >= 4
+            && p.chars().any(|c| c.is_ascii_digit())
+            && p.chars().all(|c| c.is_ascii_hexdigit());
+        // letters and digits switch at most twice (`k8s`), as a word with a number does; a
+        // generated run switches all the time (`a1b2c3`)
+        let switches = p
+            .chars()
+            .zip(p.chars().skip(1))
+            .filter(|(a, b)| a.is_ascii_digit() != b.is_ascii_digit())
+            .count();
+        let max = if p.chars().any(|c| c.is_ascii_digit()) {
+            12
+        } else {
+            20
+        };
+        p.chars().all(char::is_alphanumeric)
+            && (p.chars().all(|c| c.is_ascii_digit())
+                || VERSION.is_match(p)
+                || (!is_hex && switches <= 2 && p.chars().count() <= max))
+    };
+    let version = VERSION.is_match(v);
+    if parts.len() < 2 {
+        return version && !named;
+    }
+    if !(one_case && parts.iter().all(|p| readable(p))) {
+        return false;
+    }
+    !named || version || v.contains('/')
+}
+
+/// Whether a saved secret is distinctive enough that finding it as a word in text means it is
+/// there, not an ordinary word that happens to be the same: eight characters or more, no space,
+/// with a letter, and not letters alone (`postgres`, `password`, `changeme`): digits or signs
+/// mixed in (`hunter2x`, `Tr0ub4dor&3`).
+fn distinctive(s: &str) -> bool {
+    s.chars().count() >= 8
+        && !s.contains(char::is_whitespace)
+        && s.chars().any(char::is_alphabetic)
+        && !s.chars().all(|c| c.is_alphabetic() || "._-/".contains(c))
+        && !placeholder(s)
+}
+
+/// Up to two words before byte `a` of `text`, and the mask for the secret that starts there.
+fn shown_before(text: &str, a: usize) -> String {
+    let before = &text[..a];
+    let mut from = before.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    from = text[..from]
+        .trim_end()
+        .rfind(char::is_whitespace)
+        .map_or(0, |i| i + 1);
+    let lead: Vec<char> = text[from..a].chars().collect();
+    let lead: String = lead[lead.len().saturating_sub(50)..].iter().collect();
+    // what comes before may hold a secret of its own: masked as any note is
+    format!("{}{MASK}", mask_string(&lead, &masker(), true))
+}
+
+/// Whether a value given under a credential's name is shaped like a secret ([`secret_shaped`]),
+/// for what the assistant prepares: `Bearer {{token}}` is not, `Bearer 8f2c41d0…` is.
+pub(crate) fn secret_shaped_value(v: &str) -> bool {
+    secret_shaped(v)
 }
 
 /// Whether an item of a flat list reads as a field's name holding a credential (`password` in a
@@ -762,59 +1059,83 @@ fn secret_data_in_yaml(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out.join("\n"))
 }
 
+// The shapes a credential takes in text, for masking it ([`credentials_in`]) and for refusing it
+// in what the assistant writes ([`secret_in_writing`]).
+static SCHEME: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(r"(?i)\b(bearer|basic|digest|token)(\s+)([A-Za-z0-9._~+/=-]{8,})")
+        .expect("compiles")
+});
+static JWT: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}")
+        .expect("compiles")
+});
+// `name: value`, `name=value`, `"name": "value"`: a name in any script (`密码`), `：` and `＝` as a
+// Chinese input method types them, and the value in straight or curly quotes, or plain (a curly
+// quote never closed is part of a plain value)
+static KEY_VALUE: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(
+        r#"([\p{L}\p{N}_.-]{2,40})(["'”’]?[ \t]*[:=：＝][ \t]*)(?:"([^"]*)"|'([^']*)'|“([^”]*)”|‘([^’]*)’|([^\s;&"'{}]+))"#,
+    )
+    .expect("compiles")
+});
+// a URL's password, the user's name before it possibly empty (`redis://:pw@host`)
+static USERINFO: Lazy<regex::Regex> =
+    Lazy::new(|| regex::Regex::new(r"(://[^\s/:@]*:)[^\s/@]+@").expect("compiles"));
+// a password on a command line: `curl -u user:pw`, `--user=user:pw`, `mysql -pPW`
+static CLI_PASSWORD: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(
+        r#"(?:^|\s)(?:-u|--user)(?:\s+|=)["']?[^\s:"']*:([^\s"']+)|\bmysql(?:dump|admin)?\b[^\n]*?\s-p([^\s"']+)"#,
+    )
+    .expect("compiles")
+});
+// a password said in a sentence: `the password is …`, `密码是…`
+static SAID_PASSWORD: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(
+        r#"(?i)\b(?:password|passphrase|passwd)\s+(?:is|was)\s+["'“‘]?([^\s"'“”‘’,;]+)|(?:密码|密碼|口令)(?:是|为|為)\s*["'“‘]?([^\s"'“”‘’,，;。]+)"#,
+    )
+    .expect("compiles")
+});
+static COOKIE: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(r"(?i)\b((?:set-)?cookie\s*:\s*)((?:[^=;\s]+=[^;\s]*;?\s*)+)")
+        .expect("compiles")
+});
+// a private key block, its BEGIN and END lines kept (to its end, when the text is cut there)
+static PEM: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(
+        r"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)(?s:.*?)(-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
+    )
+    .expect("compiles")
+});
+// tokens that say what they are by their prefix, wherever they stand: AWS access key ids,
+// GitHub, GitLab, Slack, OpenAI and Anthropic, Stripe, Google API, npm and SendGrid keys, a
+// Slack webhook's path, Heroku and Shopify tokens
+static PREFIXED: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(concat!(
+        r"\b(?:A3T[A-Z0-9]|AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[A-Z0-9]{16}\b",
+        r"|\bgh[pousr]_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{30,}",
+        r"|\bgl(?:pat|dt|rt|ptt|cbt|ft|oas)-[A-Za-z0-9_-]{20,}",
+        r"|\bxox[abposre]-[A-Za-z0-9-]{10,}|\bxapp-[A-Za-z0-9-]{10,}",
+        r"|\bsk-(?:proj-|ant-[a-z0-9]+-|svcacct-)?[A-Za-z0-9_-]{20,}",
+        r"|\b[rsp]k_(?:live|test)_[A-Za-z0-9]{16,}|\bwhsec_[A-Za-z0-9]{20,}",
+        r"|\bAIza[0-9A-Za-z_-]{35}|\bnpm_[A-Za-z0-9]{36}\b",
+        r"|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
+        r"|hooks\.slack\.com/services/[A-Za-z0-9/_-]+",
+        r"|\bHRKU-[A-Za-z0-9_-]{30,}|\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b",
+    ))
+    .expect("compiles")
+});
+
 /// `text` with what is shaped like a credential masked, whether or not Conduit knows it: the
 /// token after `Bearer`/`Basic`/`Token`, a JWT, the value after a credential-named key
 /// (`password=…`, `api_key: …`, `"secret": "…"`), a URL's password, a cookie's values. For text
 /// from elsewhere (a log line, a command's output) that holds secrets Conduit never saved. With
 /// `notes`, a value after a credential's name only when shaped like one ([`secret_shaped`]).
 fn credentials_in(text: &str, notes: bool) -> String {
-    static SCHEME: Lazy<regex::Regex> = Lazy::new(|| {
-        regex::Regex::new(r"(?i)\b(bearer|basic|digest|token)(\s+)([A-Za-z0-9._~+/=-]{8,})")
-            .expect("compiles")
-    });
-    static JWT: Lazy<regex::Regex> = Lazy::new(|| {
-        regex::Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}")
-            .expect("compiles")
-    });
-    static KEY_VALUE: Lazy<regex::Regex> = Lazy::new(|| {
-        regex::Regex::new(
-            r#"([A-Za-z0-9_.-]{2,40})(["']?[ \t]*[:=][ \t]*)(?:"([^"]*)"|'([^']*)'|([^\s;&"'{}]+))"#,
-        )
-        .expect("compiles")
-    });
-    static USERINFO: Lazy<regex::Regex> =
-        Lazy::new(|| regex::Regex::new(r"(://[^\s/:@]+:)[^\s/@]+@").expect("compiles"));
-    static COOKIE: Lazy<regex::Regex> = Lazy::new(|| {
-        regex::Regex::new(r"(?i)\b((?:set-)?cookie\s*:\s*)((?:[^=;\s]+=[^;\s]*;?\s*)+)")
-            .expect("compiles")
-    });
-    // a private key block, its BEGIN and END lines kept (to its end, when the text is cut there)
-    static PEM: Lazy<regex::Regex> = Lazy::new(|| {
-        regex::Regex::new(
-            r"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)(?s:.*?)(-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
-        )
-        .expect("compiles")
-    });
-    // tokens that say what they are by their prefix, wherever they stand: AWS access key ids,
-    // GitHub, GitLab, Slack, OpenAI and Anthropic, Stripe, Google API, npm and SendGrid keys, a
-    // Slack webhook's path
-    static PREFIXED: Lazy<regex::Regex> = Lazy::new(|| {
-        regex::Regex::new(concat!(
-            r"\b(?:A3T[A-Z0-9]|AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[A-Z0-9]{16}\b",
-            r"|\bgh[pousr]_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{30,}",
-            r"|\bgl(?:pat|dt|rt|ptt|cbt|ft|oas)-[A-Za-z0-9_-]{20,}",
-            r"|\bxox[abposre]-[A-Za-z0-9-]{10,}|\bxapp-[A-Za-z0-9-]{10,}",
-            r"|\bsk-(?:proj-|ant-[a-z0-9]+-|svcacct-)?[A-Za-z0-9_-]{20,}",
-            r"|\b[rsp]k_(?:live|test)_[A-Za-z0-9]{16,}|\bwhsec_[A-Za-z0-9]{20,}",
-            r"|\bAIza[0-9A-Za-z_-]{35}|\bnpm_[A-Za-z0-9]{36}\b",
-            r"|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
-            r"|hooks\.slack\.com/services/[A-Za-z0-9/_-]+",
-        ))
-        .expect("compiles")
-    });
     let t = PEM.replace_all(text, |c: &regex::Captures| {
         format!("{}\n{MASK}\n{}", &c[1], c.get(2).map_or("", |m| m.as_str()))
     });
+    // before the key id is masked, which is what finds its secret key
+    let t = aws_secret_keys(&t);
     let t = PREFIXED.replace_all(&t, MASK);
     let t = secret_data_in_yaml(&t);
     // a token after the scheme, not a word: `basic authentication is off` stays
@@ -849,12 +1170,14 @@ fn credentials_in(text: &str, notes: bool) -> String {
     KEY_VALUE
         .replace_all(&t, |c: &regex::Captures| {
             // quoted: to the closing quote; plain: to the next space, `;` or `&`
-            let (value, shown) = match (c.get(3), c.get(4), c.get(5)) {
-                (Some(v), _, _) => (v.as_str(), format!("\"{MASK}\"")),
-                (_, Some(v), _) => (v.as_str(), format!("'{MASK}'")),
-                (_, _, Some(v)) => (v.as_str(), MASK.to_owned()),
-                _ => return c[0].to_owned(),
+            let quotes = [("\"", "\""), ("'", "'"), ("“", "”"), ("‘", "’"), ("", "")];
+            let Some((value, (open, close))) = (3..=7)
+                .zip(quotes)
+                .find_map(|(i, q)| Some((c.get(i)?.as_str(), q)))
+            else {
+                return c[0].to_owned();
             };
+            let shown = format!("{open}{MASK}{close}");
             if credential_field(&c[1])
                 && value != MASK
                 && !value.is_empty()
@@ -876,11 +1199,83 @@ fn credentials_in(text: &str, notes: bool) -> String {
         .into_owned()
 }
 
+/// `text` with an AWS secret access key masked when it stands near its access key id (`AKIA…`,
+/// `ASIA…`): 40 characters of base64 with no prefix of its own, under any name or none
+/// (`AKIA… wJalr…`, a CSV of credentials, `"SecretAccessKey": …`). Alone, 40 such characters
+/// could be anything (a hash, an id), so only the stretch within 300 characters of a key id on
+/// either side is looked at; a run of hex only (a git commit) is left.
+fn aws_secret_keys(text: &str) -> std::borrow::Cow<'_, str> {
+    let hits = aws_secret_hits(text);
+    if hits.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (a, b) in hits {
+        out.push_str(&text[at..a]);
+        out.push_str(MASK);
+        at = b;
+    }
+    out.push_str(&text[at..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Where [`aws_secret_keys`] finds a secret access key: the byte ranges, in order.
+fn aws_secret_hits(text: &str) -> Vec<(usize, usize)> {
+    static KEY_ID: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(r"\b(?:AKIA|ASIA|A3T[A-Z0-9])[A-Z0-9]{16}\b").expect("compiles")
+    });
+    static SECRET: Lazy<regex::Regex> =
+        Lazy::new(|| regex::Regex::new(r"[A-Za-z0-9/+]{40}").expect("compiles"));
+    const NEAR: usize = 300;
+    // in order and apart, so each one's end is in order too
+    let ids: Vec<(usize, usize)> = KEY_ID
+        .find_iter(text)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+    if ids.is_empty() {
+        return vec![];
+    }
+    // `=` ends base64 (padding), so it can follow a longer run but never start one: on the left it
+    // is a separator (`aws_key=wJalr…`)
+    let edge_before = |i: usize| {
+        text[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || "/+".contains(c)))
+    };
+    let edge_after = |i: usize| {
+        text[i..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || "/+=".contains(c)))
+    };
+    let mut hits = vec![];
+    for m in SECRET.find_iter(text) {
+        let (a, b) = (m.start(), m.end());
+        // the first key id that does not end more than NEAR before this run, found by halving
+        // (a dump of thousands of key ids stays quick); near when it starts within NEAR after
+        let first = ids.partition_point(|(_, e)| e + NEAR <= a);
+        let near = ids.get(first).is_some_and(|(s, _)| *s < b + NEAR);
+        let v = m.as_str();
+        let mixed =
+            v.chars().any(|c| c.is_ascii_uppercase()) && v.chars().any(|c| c.is_ascii_lowercase());
+        if near && mixed && edge_before(a) && edge_after(b) {
+            hits.push((a, b));
+        }
+    }
+    hits
+}
+
 /// The values of credential-named fields in every JSON object or array inside `s`: the whole
 /// text, one per line (NDJSON, a log), or one inside a line (`body={"password":…}`). Looks at the
 /// first megabyte, and tries at most a thousand starts, so a large text stays quick.
 fn embedded_json_fields(s: &str, out: &mut Vec<String>) {
-    let limit = s.len().min(1 << 20);
+    // the megabyte mark may fall inside a character (CJK, emoji): back to where it starts
+    let mut limit = s.len().min(1 << 20);
+    while !s.is_char_boundary(limit) {
+        limit -= 1;
+    }
     let mut tries = 0;
     let mut i = 0;
     while i < limit && tries < 1000 {
@@ -1084,6 +1479,200 @@ mod tests {
             part.contains("password") && !part.contains("hunter2x"),
             "{part}"
         );
+        // a value starting with a character that shares its first bytes with the mask's `•`
+        // (`“`, `–`, `…`, all U+20xx) once cut the text inside that character and panicked
+        for (t, value) in [
+            ("password: “Zq7kd9Lm2x”", "Zq7kd9Lm2x"),
+            ("password=–Zq7kd9Lm2x", "Zq7kd9Lm2x"),
+            ("token: …Zq7kd9Lm2x…", "Zq7kd9Lm2x"),
+            ("支付回调 – “ok” password: “Zq7kd9Lm2x” 然后…", "Zq7kd9Lm2x"),
+        ] {
+            let part = secret_in_note(t).unwrap_or_else(|| panic!("not found: {t}"));
+            assert!(!part.contains(value), "{t} -> {part}");
+        }
+        assert_eq!(secret_in_note("支付回调 – “ok” then… done"), None);
+    }
+
+    #[test]
+    fn writing_refuses_only_what_really_is_a_secret() {
+        // the user's saved secrets, as secret_in_writing filters them: a dictionary-like one
+        // (`postgres`, a common development password) is no reason to refuse a word
+        let saved = ["postgres", "changeme", "Tr0ub4dor&3", "12345678"];
+        let known: Vec<&str> = saved.iter().copied().filter(|s| distinctive(s)).collect();
+        assert_eq!(known, ["Tr0ub4dor&3"]);
+        // ordinary work text: never refused
+        for t in [
+            "Signature=adhoc",
+            "codesign -dv says Identifier=app.conduit, Signature=adhoc, TeamIdentifier=not set",
+            "Migrate postgres schema for orders",
+            "tags: postgres, changeme-flow",
+            "DSN is postgres://app:${DB_PASSWORD}@db:5432/orders",
+            "postgres://app:password@db/orders in the example config",
+            "Send it with Bearer eyJhbGciOi... in the header",
+            "Authorization: Bearer {{token}}",
+            "commit 3f2a9c1e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a39 fixed it",
+            "image sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "request id 550e8400-e29b-41d4-a716-446655440000 failed",
+            "token: REQUEST_SIGNING.verify.requesters",
+            "auth: oauth2 via Keycloak",
+            "x-signature: sha256 over the raw body",
+            "password: <ask the user>",
+            "secret: {{api_key}}",
+            "token_url: https://auth.example.com/oauth/token",
+            "Token validation failed after the rotation",
+            "Basic authentication is off on staging",
+            "session_count=12, auth_type=jwt",
+            "password_policy: min 12 chars",
+            "keys live in ~/.aws/credentials",
+            "检查支付回调 password 字段不能为空",
+            // identifiers, versions and paths under a credential's name
+            "auth: AWS4-HMAC-SHA256",
+            "token: gpt-4o-2024-08-06",
+            "token: claude-3-5-sonnet",
+            "pass: k8s-v1.29",
+            "credentials: aws-profile-prod2",
+            "auth: basic-v2",
+            "session: v2alpha1",
+            "secret: kv/v2/app1",
+            "token: see-the-wiki-page-for-details",
+            // words, descriptions and variables under a password's name
+            r#"{"password": "min 12 chars"}"#,
+            "password: required",
+            "password: …",
+            "password: $DB_PASSWORD",
+            "password=${DB_PASSWORD}",
+            "密码：<ask the user>",
+            "密码是必填项",
+            "the password is reset daily",
+            "curl -u admin:$PASS https://api.example.com",
+            "mysql -p orders",
+            "note: “支付回调” – done…",
+        ] {
+            assert_eq!(secret_span(t, &known), None, "{t}");
+        }
+        // what really is a secret: refused, and the part shown never repeats it
+        for (t, value) in [
+            ("password: hunter2", "hunter2"),
+            (
+                "Login for UAT: user admin, password: hunter2x, then open the page",
+                "hunter2x",
+            ),
+            ("token=9f8e7d6c5b4a39281706", "9f8e7d6c5b4a39281706"),
+            (
+                "Authorization: Bearer abcdefghij0123456789",
+                "abcdefghij0123456789",
+            ),
+            (
+                "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJl",
+                "eyJhbGciOiJIUzI1NiJ9",
+            ),
+            (
+                "use ghp_0123456789abcdefghijABCDEFGHIJ0123 for CI",
+                "ghp_0123456789",
+            ),
+            ("key id AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"),
+            ("bot xoxb-1234567890-abcdefghij", "xoxb-1234567890"),
+            ("DSN postgres://app:s3cretPass9@db/orders", "s3cretPass9"),
+            ("header Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA"),
+            (
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+                "MIIEowIBAAKCAQEA",
+            ),
+            (
+                r#"body {"api_key": "a1b2c3d4e5f6g7h8"}"#,
+                "a1b2c3d4e5f6g7h8",
+            ),
+            ("log line msg: password=hunter2x", "hunter2x"),
+            ("ping with Tr0ub4dor&3 later", "Tr0ub4dor&3"),
+            // whatever characters a generated password holds
+            ("DB_PASSWORD=Xk9$mPq2wZ", "Xk9$mPq2wZ"),
+            (
+                "SECRET_KEY='django-insecure-k#2$x9pq!m@z8w'",
+                "django-insecure-k#2$x9pq",
+            ),
+            ("ftp://user:pa:ss9x@host/file", "pa:ss9x"),
+            ("password: “Zq7$kd9-Lm2”", "Zq7$kd9-Lm2"),
+            (r#"{"password":"p@ss w0rd 123"}"#, "p@ss w0rd 123"),
+            ("password: hunter2-Xy9", "hunter2-Xy9"),
+            ("password: my-pass-123", "my-pass-123"),
+            ("password=$ecretPa55", "$ecretPa55"),
+            ("password: p@ssword!", "p@ssword!"),
+            ("password=–Zq7kd9Lm2x", "Zq7kd9Lm2x"),
+            ("token: …Zq7kd9Lm2x…", "Zq7kd9Lm2x"),
+            (
+                "DB_PASSWORD=correcthorsebatterystaple",
+                "correcthorsebatterystaple",
+            ),
+            // in other shapes and languages
+            ("redis://:Zq7kd9Lm@cache:6379", "Zq7kd9Lm"),
+            ("curl -u admin:Zq7kd9Lm https://api.example.com", "Zq7kd9Lm"),
+            ("mysql -uroot -pZq7kd9Lm orders", "Zq7kd9Lm"),
+            ("the password is Zq7kd9Lm for now", "Zq7kd9Lm"),
+            ("UAT 的密码是Zq7kd9Lm，用完改掉", "Zq7kd9Lm"),
+            ("password：Zq7kd9Lm", "Zq7kd9Lm"),
+            ("密码: Zq7kd9Lm", "Zq7kd9Lm"),
+            ("任务密钥=Zq7kd9Lm2x", "Zq7kd9Lm2x"),
+            ("Passwort=Zq7kd9Lm", "Zq7kd9Lm"),
+            (
+                "deploy with HRKU-AAbbCCddEEffGGhhIIjjKKllMMnnOOppQQ",
+                "HRKU-AAbb",
+            ),
+            (
+                // split so the fixture is not taken for a live token by secret scanners
+                concat!("shop token shp", "at_0123456789abcdef0123456789abcdef"),
+                "shpat_0123",
+            ),
+        ] {
+            let (a, b) = secret_span(t, &known).unwrap_or_else(|| panic!("not refused: {t}"));
+            assert!(
+                t[a..b].contains(value) || value.contains(&t[a..b]),
+                "{t}: {}",
+                &t[a..b]
+            );
+            let shown = shown_before(t, a);
+            assert!(!shown.contains(value), "{t} -> {shown}");
+        }
+        // through the store's masker as the tools call it
+        assert_eq!(secret_in_writing("Signature=adhoc"), None);
+        let part = secret_in_writing("Login for UAT: user admin, password: hunter2x").unwrap();
+        assert!(
+            part.contains("password") && !part.contains("hunter2x"),
+            "{part}"
+        );
+    }
+
+    #[test]
+    fn an_aws_secret_key_after_an_equals_sign_is_masked_and_many_key_ids_stay_quick() {
+        let id = "AKIAIOSFODNN7EXAMPLE";
+        let key = "wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY12";
+        assert_eq!(key.len(), 40);
+        for t in [format!("aws_key={key} {id}"), format!("{id},{key}")] {
+            assert!(!aws_secret_keys(&t).contains(key), "{t}");
+        }
+        // longer base64 (padding after it) is not one
+        let long = format!("{id} blob={key}AAAA==");
+        assert_eq!(aws_secret_keys(&long), long);
+        // thousands of key ids and runs: found by halving, not by trying each id
+        let dump: String = (0..5000)
+            .map(|i| format!("AKIA{:016} {key}\n", i))
+            .collect();
+        let started = std::time::Instant::now();
+        let masked = aws_secret_keys(&dump);
+        assert!(!masked.contains(key));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_large_text_cut_at_the_megabyte_inside_a_character_does_not_panic() {
+        // the megabyte mark falls inside 支 (three bytes)
+        let mut t = "a".repeat((1 << 20) - 1);
+        t.push_str("支付 {\"password\": \"hunter2x9\"}");
+        let mut out = vec![];
+        embedded_json_fields(&t, &mut out);
     }
 
     #[test]
@@ -1317,6 +1906,30 @@ mod tests {
         }
         assert!(shown.starts_with("found "), "{shown}");
 
+        // an AWS secret access key has no prefix: masked beside its key id, under any name or none
+        for pair in [
+            "AKIAIOSFODNN7EXAMPLE wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "id,secret\nAKIAIOSFODNN7EXAMPLE,wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "keys: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY (for AKIAIOSFODNN7EXAMPLE)",
+        ] {
+            let shown = credentials_in_text(pair);
+            assert!(!shown.contains("wJalrXUtnFEMI"), "{shown}");
+            let shown = credentials_in(pair, true);
+            assert!(!shown.contains("wJalrXUtnFEMI"), "{shown}");
+        }
+        // a commit hash beside a key id, and 40 characters with no key id near, stay
+        let shown =
+            credentials_in_text("AKIAIOSFODNN7EXAMPLE at 9397311c0ffee9397311c0ffee9397311c0ffee0");
+        assert!(
+            shown.contains("9397311c0ffee9397311c0ffee9397311c0ffee0"),
+            "{shown}"
+        );
+        let shown = credentials_in_text("trace wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY");
+        assert!(
+            shown.contains("wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY"),
+            "{shown}"
+        );
+
         let pem = "key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA\nQyNTUxOQAAACB\n-----END OPENSSH PRIVATE KEY-----\ndone";
         let shown = credentials_in_text(pem);
         assert!(
@@ -1455,6 +2068,27 @@ mod tests {
     }
 
     #[test]
+    fn a_panels_field_names_keep_their_placeholders_as_notes() {
+        // flag_fields lists the fields a panel has: a token field's placeholder after its label
+        // read as a hash's value and came back as •••; flag_fields answers as notes, so it stays
+        assert!(crate::server::ai::mcp::answers_notes_for_test(
+            "flag_fields"
+        ));
+        let names =
+            json!({ "available": ["URL", "Token", "eyJhbGciOi…", "Authorization: are dropped"] });
+        let shown = mask_with(names.clone(), &Masker::new(&[]), true);
+        assert_eq!(shown, names);
+        // a real token among them is still masked
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let shown = mask_with(
+            json!({ "available": ["Token", jwt] }),
+            &Masker::new(&[]),
+            true,
+        );
+        assert!(!shown.to_string().contains("dozjgNryP4J3"), "{shown}");
+    }
+
+    #[test]
     fn what_the_assistant_reads_has_secrets_masked_and_numbers_kept() {
         let secrets = vec!["SV-secret".to_string()];
         let body = r#"{"x":"SV-secret","access_token":"FT-fresh","id":123456789012345678901234,"key":"k1"}"#;
@@ -1473,6 +2107,48 @@ mod tests {
         );
         assert_eq!(v["key"], "k1");
         assert!(has_text(&v, "k1") && !has_text(&v, "FT-"));
+    }
+
+    /// A deploy's ordinary inputs are not credentials, in any form the assistant reads them; a
+    /// credential-named one still is (the AI-prepared trigger once showed `environment: •••`,
+    /// which turned out to be the confirmation hiding values until the pipeline's kinds came).
+    #[test]
+    fn ordinary_deploy_inputs_are_kept_and_credential_named_ones_are_masked() {
+        let m = Masker::new(&[]);
+        for (k, v) in [
+            ("environment", "staging"),
+            ("env", "production"),
+            ("ENV", "staging"),
+            ("region", "ap-southeast-1"),
+            ("branch", "release/2026-12"),
+            ("tag", "v1.4.2"),
+            ("version", "1.4.2"),
+            ("ref", "main"),
+            ("DRY_RUN", "true"),
+        ] {
+            assert!(!credential_field(k), "{k}");
+            assert!(!looks_secret(k, v), "{k}={v}");
+            let json = mask_with(serde_json::json!({ k: v }), &m, false);
+            assert_eq!(json[k], v, "{k}");
+            for t in [format!("{k}: {v}"), format!("{k}={v}"), format!("{k}：{v}")] {
+                assert_eq!(mask_string(&t, &m, false), t);
+            }
+        }
+        for (k, v) in [
+            ("DEPLOY_PW", "hunter2-deploy"),
+            ("password", "staging"),
+            ("api_key", "ak-1234567890"),
+            ("deploy_token", "abc123def456"),
+            ("DB_SECRET", "s3cr3t-value"),
+        ] {
+            assert!(looks_secret(k, v), "{k}={v}");
+            let json = mask_with(serde_json::json!({ k: v }), &m, false);
+            assert_eq!(json[k], MASK, "{k}");
+            assert!(
+                !mask_string(&format!("{k}: {v}"), &m, false).contains(v),
+                "{k}: {v}"
+            );
+        }
     }
 }
 

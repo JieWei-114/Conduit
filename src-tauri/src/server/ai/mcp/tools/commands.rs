@@ -43,10 +43,9 @@ impl Conduit {
         Parameters(a): Parameters<RunCommandArgs>,
     ) -> Result<CallToolResult, McpError> {
         let params = a.params.clone().unwrap_or_default();
-        let detail = json!({ "name": a.name, "params": params });
         let c = match assistant::runnable(&a.name) {
             Ok(c) => c,
-            Err(e) => return refused("run_command", e, detail),
+            Err(e) => return refused("run_command", e),
         };
         // Only plain values from the assistant: one word of letters, digits and `. _ : / @ % + = , -`,
         // not starting with `-` (an option: `--output=…` writes a file). A command that runs its
@@ -58,11 +57,7 @@ impl Conduit {
                     .all(|c| c.is_alphanumeric() || "._:/@%+=,-".contains(c))
         };
         if let Some((k, _)) = params.iter().find(|(_, v)| !plain(v)) {
-            return refused(
-                "run_command",
-                format!("the value for {k} is not a plain value: one word of letters, digits and . _ : / @ % + = , - that does not start with -. Ask the user to run it"),
-                detail,
-            );
+            return refused("run_command", format!("the value for {k} is not a plain value: one word of letters, digits and . _ : / @ % + = , - that does not start with -. Ask the user to run it"));
         }
         // what it prints goes to the provider: a value that would point the command at a local
         // file (`cat {{f}}`, `curl {{url}}`) only where the user said that parameter takes a path
@@ -80,17 +75,12 @@ impl Conduit {
                 crate::server::operate::commands::local_path_in(v, cwd).map(|why| (k, why))
             })
         {
-            return refused(
-                "run_command",
-                format!("the value for {k} looks like a local file or folder ({why}); the user has not let you give a path for {k}. Ask them to run it, or to tick \"AI may give a path\" for {k}"),
-                detail,
-            );
+            return refused("run_command", format!("the value for {k} looks like a local file or folder ({why}); the user has not let you give a path for {k}. Ask them to run it, or to tick \"AI may give a path\" for {k}"));
         }
         let Ok(_slot) = RUNS.try_acquire() else {
             return refused(
                 "run_command",
                 "four commands are already running; wait for one to end".into(),
-                detail,
             );
         };
         let mut spec = crate::server::operate::commands::Spec::from_saved(&c, params);
@@ -108,7 +98,7 @@ impl Conduit {
                 out["error"].as_str().unwrap_or("failed")
             )
         };
-        assistant::record("run_command", &summary, ok, detail);
+        assistant::record(&summary);
         // each output on its own: its matching lines, the last `lines` of them, masked, then cut
         // at 64 KB, so a long stdout does not hide stderr
         let keep = a.lines.unwrap_or(200).clamp(1, 2000);

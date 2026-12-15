@@ -228,4 +228,38 @@ describe('Logs', () => {
     await panel().getByLabel('Since').fill('');
     await panel().getByRole('button', { name: 'File', exact: true }).click();
   });
+
+  it('offers every zone places keep, the half and three-quarter hours too', async () => {
+    const zones = await panel().getByLabel('Times without a zone are in').locator('option').allTextContents();
+    for (const z of ['UTC+05:30', 'UTC+05:45', 'UTC+09:30', 'UTC−03:30', 'UTC+14:00']) assert.ok(zones.includes(z), `${z} missing from ${zones.join(', ')}`);
+  });
+
+  it('brings an opened line into view, and closes it on another source’s tab', async () => {
+    await panel().getByRole('tab', { name: /^app/ }).click();
+    await lines().getByText('rotated in').click();
+    const detail = panel().locator('.log-detail');
+    await detail.waitFor();
+    // its detail sits under the list: it is scrolled to, not left below the fold
+    await page.waitForTimeout(300);
+    assert.ok(await detail.evaluate((el) => el.getBoundingClientRect().top < window.innerHeight), 'the line opened is out of view');
+    await panel().getByRole('tab', { name: /^api/ }).click();
+    await detail.waitFor({ state: 'detached' });
+  });
+
+  it('reopens the tabs after a reload, says what was not kept, and runs no command by itself', async () => {
+    const before = await panel().getByRole('tab').allTextContents();
+    await page.reload();
+    await page.getByRole('tab', { name: 'Logs', exact: true }).click();
+    await panel().getByRole('note').getByText(/Reopened .* open before the reload\. Not kept: the lines shown before it/).waitFor({ timeout: 10000 });
+    const names = (await panel().getByRole('tab').allTextContents()).map((t) => t.replace(' (stopped)', ''));
+    for (const t of before) assert.ok(names.includes(t.replace(' (stopped)', '')), `${t} was not reopened (${names.join(', ')})`);
+    // a file starts again from its last lines; the command's tab waits for Restart
+    await panel().getByRole('tab', { name: /^app/ }).click();
+    await lines().getByText('rotated in').waitFor({ timeout: 5000 });
+    await panel().getByRole('tab', { name: /^ticker/ }).click();
+    await panel().getByRole('tab', { name: 'ticker (stopped)' }).waitFor();
+    assert.equal(await lines().getByText('tick 1').count(), 0, 'the command ran again by itself');
+    await panel().getByRole('button', { name: 'Dismiss' }).click();
+    await panel().getByRole('note').filter({ hasText: 'Reopened' }).waitFor({ state: 'detached' });
+  });
 });

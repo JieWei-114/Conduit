@@ -68,12 +68,30 @@ describe('parseCurl', () => {
     expect(parseCurl(`curl https://h/x -H 'content-type: application/grpc-web+proto' --data-binary @f`)).toEqual({ error: expect.stringMatching(/gRPC/) });
   });
 
+  it('keeps an explicit Authorization header over -u, in either order, as curl does', () => {
+    for (const cmd of [`curl https://h -H 'Authorization: Bearer tok' -u user:pass`, `curl https://h -u user:pass -H 'Authorization: Bearer tok'`]) {
+      const r = req(cmd);
+      expect(r.auth).toEqual({ type: 'bearer', bearer: 'tok' });
+      expect(r.notes.join(' ')).toContain('-u is not used');
+    }
+    expect(req(`curl https://h -u user:pa:ss`).auth).toEqual({ type: 'basic', user: 'user', pass: 'pa:ss' });
+  });
+
   it('reads cookies, --url, Bearer auth and -m', () => {
     const r = req(`curl --url https://h/x -b 'sid=1; t=2' -H 'Authorization: Bearer abc' -m 2.5`);
     expect(r.url).toBe('https://h/x');
     expect(r.headers).toEqual(['Cookie: sid=1; t=2']);
     expect(r.auth).toEqual({ type: 'bearer', bearer: 'abc' });
     expect(r.timeoutMs).toBe('2500');
+  });
+
+  it('keeps the type curl sends with a -d body that is not a form and names none', () => {
+    const r = req(`curl https://h/x -d 'opaque text'`);
+    expect(r.bodyKind).toBe('raw');
+    expect(r.headers).toEqual(['Content-Type: application/x-www-form-urlencoded']);
+    // one named in the command is kept as it is, not doubled
+    const t = req(`curl https://h/x -H 'content-type: text/csv' -d 'a b'`);
+    expect(t.headers).toEqual(['content-type: text/csv']);
   });
 
   it('keeps a raw body raw when its content type says so, and adds http:// to a bare host', () => {

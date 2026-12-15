@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { CopyButton } from '../../components/AttemptLog';
 import { LineChart } from '../../components/LineChart';
+import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
+import { plural } from '../../lib/text';
 import { call, size, when, type Agent, type ToolInfo, type Topic } from './api';
 import { ErrorLine, MarkdownField, useDraft, useLoad, useResetWhenGone } from './ui';
 
@@ -23,7 +25,7 @@ const WEBHOOK = 'conduit.webhook.aiRead.v1';
 /** The groups tools are switched on and off by: a panel's (one you do not use costs nothing),
  *  the AI panel's own, and those every panel shares. */
 const TOOL_GROUPS: [string, RegExp][] = [
-  ['Tasks, memory, notes and the inbox', /^((task|memory|note|inbox|agent|skill|summary|session)_|briefing$|ask$|get$)/],
+  ['Tasks, notes and the inbox', /^((task|note|inbox|agent|skill|summary|session)_|briefing$|ask$|get$)/],
   ['HTTP, gRPC, WS/SSE, Webhook', /^(http|grpc|ws|webhook)_/],
   ['DB and Redis', /^(db|redis)_/],
   ['Kafka and Pulsar', /^(produce_|broker_topics$)/],
@@ -101,7 +103,7 @@ export default function RulesPage() {
         <div className="hint">What it may not change waits in your inbox as a proposal.</div>
         <label className="check">
           <input type="checkbox" checked={v['tasks.aiMayEditDefault'] === true} onChange={(e) => void set({ 'tasks.aiMayEditDefault': e.target.checked })} />
-          New tasks let it change them (each task can say otherwise)
+          New tasks let it change them, the ones it adds too (each task can say otherwise)
         </label>
         <label className="check">
           <input type="checkbox" checked={v['notes.aiDirect'] === true} onChange={(e) => void set({ 'notes.aiDirect': e.target.checked })} />
@@ -325,27 +327,35 @@ function InstructionsText({ scope, name, body, onError }: { scope: string; name:
   );
 }
 
+/** Calls a minute over the last hour as the chart draws them: a minute with no call is 0, not a
+ *  gap in the line. Minutes are the server's (UTC, `YYYY-MM-DDTHH:MM`). */
+export function everyMinute(minutes: { minute: string; calls: number }[], now = Date.now()): { t: number; v: number }[] {
+  const by = new Map(minutes.map((m) => [Date.parse(`${m.minute}:00Z`), m.calls]));
+  const last = Math.floor(now / 60_000) * 60_000;
+  return Array.from({ length: 60 }, (_, i) => {
+    const t = last - (59 - i) * 60_000;
+    return { t, v: by.get(t) ?? 0 };
+  });
+}
+
 function Usage({ callsLine, kbLine, onLines, onError }: { callsLine: number; kbLine: number; onLines: (c: Settings) => Promise<boolean>; onError: (e: string) => void }) {
   const line = (key: string) => (d: string) => (/^\d+$/.test(d.trim()) ? onLines({ [key]: Number(d) }) : (onError('A line is a whole number.'), false));
   const calls = useDraft(String(callsLine), line('usage.callsPerMinute'));
   const kb = useDraft(String(kbLine), line('usage.kbPerMinute'));
   const u = useLoad(() => call<{ minutes: { minute: string; calls: number; bytes: number }[]; tools: { tool: string; calls: number; bytes: number }[]; above: boolean }>('GET', '/sessions/usage'), ['activity']);
-  const lines = useMemo(() => {
-    const m = u.value?.minutes ?? [];
-    return [{ label: 'calls a minute', points: m.map((x) => ({ t: Date.parse(`${x.minute}:00Z`), v: x.calls })) }];
-  }, [u.value]);
+  const lines = useMemo(() => [{ label: 'calls a minute', points: everyMinute(u.value?.minutes ?? []) }], [u.value]);
   return (
     <section className="rules-section" aria-label="Usage">
       <h3>Usage</h3>
       <div className="hint">Calls a minute over the last hour. Above your lines it shows amber here and in the overview; nothing is stopped: pause it if you want it to stop.</div>
       {u.value?.above && <div className="status">Above your lines this minute.</div>}
-      {(u.value?.minutes.length ?? 0) > 0 ? <LineChart title="Calls a minute" lines={lines} above={callsLine} /> : <div className="hint">No calls in the last hour.</div>}
+      {(u.value?.minutes.length ?? 0) > 0 ? <LineChart title="Calls a minute" lines={lines} above={callsLine} floor={0} limitLabel="Your line:" /> : <div className="hint">No calls in the last hour.</div>}
       {(u.value?.tools.length ?? 0) > 0 && (
         <ul className="usage-tools">
           {u.value!.tools.map((t) => (
             <li key={t.tool}>
               <span className="mono grow">{t.tool}</span>
-              <span>{t.calls} calls</span>
+              <span>{plural(t.calls, 'call')}</span>
               <span className="faint">{size(t.bytes)}</span>
             </li>
           ))}
@@ -369,6 +379,7 @@ function Tokens() {
   const [agent, setAgent] = useState('');
   useResetWhenGone(agent, agentsLoad.value?.map((a) => a.name), () => setAgent(''));
   const [made, setMade] = useState<string | null>(null);
+  const armed = useArmedConfirm();
   const make = async () => {
     try {
       const t = await call<{ token: string }>('POST', '/rules/tokens', { name: name.trim(), agent: agent || undefined });
@@ -404,18 +415,30 @@ function Tokens() {
             {!t.revokedAt && (
               <>
                 <button
-                  className="btn-ghost btn-sm"
-                  title="A new token in its place, for the same agent; this one stops working"
-                  onClick={() =>
+                  className={`btn-ghost btn-sm ${armed.showsArmed(`r-${t.id}`) ? 'btn-on' : ''}`}
+                  title="A new secret for this token, same name and agent; the old one stops working and the sessions using it end"
+                  onBlur={armed.disarm}
+                  onClick={() => {
+                    if (!armed.isArmed(`r-${t.id}`)) return armed.arm(`r-${t.id}`);
+                    armed.disarm();
                     void call<{ token: string }>('POST', `/rules/tokens/${t.id}/replace`)
                       .then((n) => setMade(n.token))
-                      .catch((e) => tokens.setError((e as Error).message))
-                  }
+                      .catch((e) => tokens.setError((e as Error).message));
+                  }}
                 >
-                  Replace
+                  {armed.showsArmed(`r-${t.id}`) ? confirmLabel('replace it') : 'Replace'}
                 </button>
-                <button className="btn-ghost btn-sm btn-danger" onClick={() => void call('POST', `/rules/tokens/${t.id}/revoke`).catch((e) => tokens.setError((e as Error).message))}>
-                  Revoke
+                <button
+                  className={`btn-ghost btn-sm btn-danger ${armed.showsArmed(`x-${t.id}`) ? 'btn-on' : ''}`}
+                  title="It stops working, and the sessions using it end"
+                  onBlur={armed.disarm}
+                  onClick={() => {
+                    if (!armed.isArmed(`x-${t.id}`)) return armed.arm(`x-${t.id}`);
+                    armed.disarm();
+                    void call('POST', `/rules/tokens/${t.id}/revoke`).catch((e) => tokens.setError((e as Error).message));
+                  }}
+                >
+                  {armed.showsArmed(`x-${t.id}`) ? confirmLabel('revoke it') : 'Revoke'}
                 </button>
               </>
             )}

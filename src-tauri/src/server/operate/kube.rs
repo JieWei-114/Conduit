@@ -227,27 +227,50 @@ async fn namespaces_route(Json(t): Json<Target>) -> Json<Value> {
     }
 }
 
+/// The namespace's Deployments with their rollout state; or, when `deployment` is named, that one
+/// only: the form reads the chosen one again every few seconds, and a whole namespace's pods (in
+/// full) every time is a load on a busy cluster's API server that one Deployment's do not need.
 async fn deployments_route(Json(t): Json<Target>) -> Json<Value> {
     let r = async {
         let c = client(&t.kubeconfig, &t.context).await?;
-        let list =
-            timed(Api::<Deployment>::namespaced(c, &t.namespace).list(&ListParams::default()))
-                .await?;
-        let mut out: Vec<Value> = list
-            .items
+        let deps = Api::<Deployment>::namespaced(c.clone(), &t.namespace);
+        let pods_api = Api::<Pod>::namespaced(c, &t.namespace);
+        let one = t.deployment.trim();
+        let (items, pods) = if one.is_empty() {
+            let list = timed(deps.list(&ListParams::default())).await?;
+            // the pods too, for what the Deployment's own counts hide: a pod that crashes is ready
+            // between crashes, so a crash-looping rollout reads "2/2 ready, complete". An account
+            // that may not list pods still gets the Deployments.
+            let pods = timed(pods_api.list(&ListParams::default()))
+                .await
+                .map(|l| l.items)
+                .unwrap_or_default();
+            (list.items, pods)
+        } else {
+            // a Deployment deleted since it was listed is no row: the list drops it
+            let Some(d) = timed(deps.get_opt(one)).await? else {
+                return Ok(Vec::new());
+            };
+            let selector = d
+                .spec
+                .as_ref()
+                .map(|s| selector_text(&s.selector))
+                .unwrap_or_default();
+            // an empty selector would list every pod; `selects` matches none for it anyway
+            let pods = if selector.is_empty() {
+                Vec::new()
+            } else {
+                timed(pods_api.list(&ListParams::default().labels(&selector)))
+                    .await
+                    .map(|l| l.items)
+                    .unwrap_or_default()
+            };
+            (vec![d], pods)
+        };
+        let now = chrono::Utc::now();
+        let mut out: Vec<Value> = items
             .iter()
-            .map(|d| {
-                let (state, why) = rollout_state(d);
-                let s = d.status.clone().unwrap_or_default();
-                json!({
-                    "name": d.name_any(),
-                    "replicas": d.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1),
-                    "ready": s.ready_replicas.unwrap_or(0),
-                    "state": state,
-                    "why": why,
-                    "images": images_of(d.spec.as_ref().and_then(|s| s.template.spec.as_ref())),
-                })
-            })
+            .map(|d| deployment_row(d, &pods, now))
             .collect();
         out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         Ok::<_, String>(out)
@@ -256,6 +279,26 @@ async fn deployments_route(Json(t): Json<Target>) -> Json<Value> {
         Ok(list) => Json(json!({ "ok": true, "deployments": list })),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
+}
+
+/// One Deployment as the form lists it, with what its pods (of `pods`, those it selects) show.
+fn deployment_row(d: &Deployment, pods: &[Pod], now: chrono::DateTime<chrono::Utc>) -> Value {
+    let (state, why) = rollout_state(d);
+    let s = d.status.clone().unwrap_or_default();
+    let mine: Vec<&Pod> = d
+        .spec
+        .as_ref()
+        .map(|sp| pods.iter().filter(|p| selects(&sp.selector, p)).collect())
+        .unwrap_or_default();
+    json!({
+        "name": d.name_any(),
+        "replicas": d.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1),
+        "ready": s.ready_replicas.unwrap_or(0),
+        "state": state,
+        "why": why,
+        "trouble": pods_trouble(&mine, now),
+        "images": images_of(d.spec.as_ref().and_then(|s| s.template.spec.as_ref())),
+    })
 }
 
 // ---------- what a rollout is doing ----------
@@ -325,10 +368,10 @@ fn rollout_state(d: &Deployment) -> (&'static str, String) {
     }
     (
         "complete",
-        if want == 0 {
-            "scaled to zero".into()
-        } else {
-            format!("all {want} pods updated and available")
+        match want {
+            0 => "scaled to zero".into(),
+            1 => "its pod updated and available".into(),
+            _ => format!("all {want} pods updated and available"),
         },
     )
 }
@@ -688,6 +731,78 @@ fn failing_state(state: &str) -> bool {
     ]
     .iter()
     .any(|w| state.contains(w))
+}
+
+/// Whether selector `s` picks pod `p` by its labels; an empty selector picks none, as the API
+/// refuses one on a Deployment.
+fn selects(s: &LabelSelector, p: &Pod) -> bool {
+    let empty = std::collections::BTreeMap::new();
+    let labels = p.metadata.labels.as_ref().unwrap_or(&empty);
+    let ml = s.match_labels.iter().flatten();
+    let me = s.match_expressions.iter().flatten();
+    if s.match_labels.as_ref().is_none_or(|m| m.is_empty())
+        && s.match_expressions.as_ref().is_none_or(|m| m.is_empty())
+    {
+        return false;
+    }
+    ml.into_iter().all(|(k, v)| labels.get(k) == Some(v))
+        && me.into_iter().all(|e| {
+            let values = e.values.clone().unwrap_or_default();
+            match e.operator.as_str() {
+                "In" => labels.get(&e.key).is_some_and(|v| values.contains(v)),
+                "NotIn" => labels.get(&e.key).is_none_or(|v| !values.contains(v)),
+                "Exists" => labels.contains_key(&e.key),
+                "DoesNotExist" => !labels.contains_key(&e.key),
+                _ => false,
+            }
+        })
+}
+
+/// What is wrong with a Deployment's pods that its counts do not say, in words, or None: how many
+/// are in a state that waiting will not fix (`CrashLoopBackOff`, `ImagePullBackOff`, `OOMKilled`),
+/// or crashed in the last few minutes though they run again now.
+fn pods_trouble(pods: &[&Pod], now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let mut states: Vec<String> = Vec::new();
+    let (mut failing, mut crashed) = (0, 0);
+    for p in pods {
+        if p.metadata.deletion_timestamp.is_some() {
+            continue;
+        }
+        let st = p.status.clone().unwrap_or_default();
+        let statuses = st.container_statuses.clone().unwrap_or_default();
+        let bad = init_state(&st)
+            .map(|(s, _)| s)
+            .filter(|s| failing_state(s))
+            .or_else(|| {
+                statuses
+                    .iter()
+                    .map(|c| container_state(c).0)
+                    .find(|s| failing_state(s))
+            });
+        if let Some(s) = bad {
+            failing += 1;
+            if !states.contains(&s) {
+                states.push(s);
+            }
+        } else if statuses.iter().any(|c| crashed_lately(c, now)) {
+            crashed += 1;
+        }
+    }
+    let pods_word = |n: usize| if n == 1 { "pod" } else { "pods" };
+    if failing > 0 {
+        states.sort();
+        return Some(format!(
+            "{failing} {} failing ({})",
+            pods_word(failing),
+            states.join(", ")
+        ));
+    }
+    (crashed > 0).then(|| {
+        format!(
+            "{crashed} {} crashed in the last few minutes",
+            pods_word(crashed)
+        )
+    })
 }
 
 /// A label selector as the API's query text (`app=api,tier in (web,edge)`).
@@ -1131,12 +1246,38 @@ pub async fn pod_log(
         since_seconds: since.filter(|s| *s > 0),
         ..Default::default()
     };
-    let lines = api.log_stream(pod, &params).await.map_err(|e| why(&e))?;
+    let lines = api.log_stream(pod, &params).await.map_err(|e| {
+        let w = why(&e);
+        if previous {
+            previous_log_why(&w)
+        } else {
+            w
+        }
+    })?;
     use futures_util::AsyncBufReadExt;
     Ok((
         container,
         lines.lines().map(|l| l.map_err(|e| e.to_string())),
     ))
+}
+
+/// Why the log of a container's run before its last restart could not be read, in words: the
+/// cluster answers with the runtime's bare "unable to retrieve container logs for containerd://…"
+/// when the node no longer has that log, and "previous terminated container … not found" when
+/// there was no earlier run.
+fn previous_log_why(cluster: &str) -> String {
+    let lower = cluster.to_ascii_lowercase();
+    if lower.contains("unable to retrieve container logs") {
+        format!(
+            "the log of its run before the last restart is no longer on the node: the container runtime keeps only the last run's log, and drops it once that container is removed (a restart after it, the pod moved or cleaned up). Try again right after its next restart, or read its current log ({cluster})"
+        )
+    } else if lower.contains("previous terminated container") && lower.contains("not found") {
+        format!(
+            "it has not restarted since it started, so there is no earlier run to read ({cluster})"
+        )
+    } else {
+        cluster.to_string()
+    }
 }
 
 /// The last `n` lines of a pod's log, or of every pod of `t`'s Deployment (`pod` empty), in time
@@ -1331,6 +1472,58 @@ pub async fn generation(t: &Target) -> Result<i64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_log_before_the_last_restart_is_explained() {
+        let bare = "unable to retrieve container logs for containerd://4f1c9a";
+        let w = previous_log_why(bare);
+        assert!(
+            w.starts_with("the log of its run before the last restart is no longer on the node"),
+            "{w}"
+        );
+        assert!(w.contains(bare), "the cluster's own words are kept: {w}");
+        assert!(previous_log_why(
+            "previous terminated container \"api\" in pod \"api-1\" not found"
+        )
+        .starts_with("it has not restarted"));
+        assert_eq!(previous_log_why("not allowed: x"), "not allowed: x");
+    }
+
+    #[test]
+    fn a_crash_looping_deployment_is_not_listed_as_only_ready_and_complete() {
+        // a container without a readiness probe is ready between crashes: the Deployment's own
+        // counts said "2/2 ready, complete" while its pods crash-looped
+        let pod = |name: &str, app: &str, waiting: Option<&str>| -> Pod {
+            let state = match waiting {
+                Some(r) => json!({ "waiting": { "reason": r } }),
+                None => json!({ "running": {} }),
+            };
+            serde_json::from_value(json!({
+                "metadata": { "name": name, "labels": { "app": app } },
+                "status": { "phase": "Running", "containerStatuses": [{ "name": "c", "ready": true, "restartCount": 4, "image": "", "imageID": "", "state": state }] },
+            }))
+            .unwrap()
+        };
+        let sel: LabelSelector =
+            serde_json::from_value(json!({ "matchLabels": { "app": "api" } })).unwrap();
+        let (a, b, other) = (
+            pod("api-1", "api", Some("CrashLoopBackOff")),
+            pod("api-2", "api", None),
+            pod("web-1", "web", Some("ImagePullBackOff")),
+        );
+        let mine: Vec<&Pod> = [&a, &b, &other]
+            .into_iter()
+            .filter(|p| selects(&sel, p))
+            .collect();
+        assert_eq!(mine.len(), 2);
+        assert_eq!(
+            pods_trouble(&mine, chrono::Utc::now()).as_deref(),
+            Some("1 pod failing (CrashLoopBackOff)")
+        );
+        assert_eq!(pods_trouble(&[&b], chrono::Utc::now()), None);
+        // an empty selector picks nothing
+        assert!(!selects(&LabelSelector::default(), &a));
+    }
 
     fn deployment(v: Value) -> Deployment {
         serde_json::from_value(v).unwrap()

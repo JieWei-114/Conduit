@@ -93,6 +93,24 @@ async fn tcp(Json(req): Json<TcpReq>) -> Json<Value> {
 /// (`https://api.x.com/health` → `api.x.com`, 443), `host:443`, `[::1]:8443`, `user@host`. A bare
 /// IPv6 address (`::1`) is a host, not a host and a port.
 pub fn split_target(input: &str) -> (String, Option<u16>) {
+    let (host, port) = split_raw(input);
+    (ascii_host(&host), port)
+}
+
+/// A host name as DNS, TCP and TLS take it: an internationalised one (`例子.测试`) in its ASCII
+/// form (`xn--fsqu00a.xn--0zwm56d`), as browsers send it; an address or a name already in ASCII
+/// as it is. One that is not a valid name stays as typed, for the check to say why it fails.
+fn ascii_host(host: &str) -> String {
+    if host.is_ascii() {
+        return host.to_string();
+    }
+    match url::Host::parse(host) {
+        Ok(url::Host::Domain(d)) => d,
+        _ => host.to_string(),
+    }
+}
+
+fn split_raw(input: &str) -> (String, Option<u16>) {
     let mut s = input.trim();
     let mut port = None;
     if let Some((scheme, rest)) = s.split_once("://") {
@@ -306,9 +324,43 @@ fn cert_error(e: &tokio_rustls::rustls::Error) -> String {
                 _ => why,
             }
         }
+        // rustls says these in UNIX seconds; the dates and how long ago read better
+        Error::InvalidCertificate(CertificateError::ExpiredContext { time, not_after }) => {
+            let (now, end) = (time.as_secs() as i64, not_after.as_secs() as i64);
+            format!("expired on {} ({} ago)", human_date(end), span(now - end))
+        }
+        Error::InvalidCertificate(CertificateError::NotValidYetContext { time, not_before }) => {
+            let (now, start) = (time.as_secs() as i64, not_before.as_secs() as i64);
+            format!(
+                "not valid until {} (in {})",
+                human_date(start),
+                span(start - now)
+            )
+        }
+        Error::InvalidCertificate(CertificateError::Expired) => "expired".into(),
+        Error::InvalidCertificate(CertificateError::NotValidYet) => "not valid yet".into(),
         Error::InvalidCertificate(c) => c.to_string(),
         other => attempt::describe(other),
     }
+}
+
+/// A moment in unix seconds as a date and time in UTC (`2024-12-01 10:00 UTC`).
+fn human_date(secs: i64) -> String {
+    chrono::DateTime::from_timestamp(secs, 0)
+        .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|| format!("{secs} (unix seconds)"))
+}
+
+/// A length of time in its largest whole unit: `3 days`, `5 hours`, `1 minute`.
+fn span(secs: i64) -> String {
+    let secs = secs.max(0);
+    let (n, unit) = match secs {
+        s if s >= 86_400 => (s / 86_400, "day"),
+        s if s >= 3_600 => (s / 3_600, "hour"),
+        s if s >= 60 => (s / 60, "minute"),
+        s => (s, "second"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 /// One certificate of the chain as served: whom it is for and who issued it.
@@ -774,6 +826,10 @@ async fn ping(Json(req): Json<PingReq>) -> Json<Value> {
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Json(json!({ "ok": false, "error": "url must be http(s)://" }));
     }
+    // said in words here, rather than as the client's "Parsed Url is not a valid Uri"
+    if let Err(e) = url::Url::parse(&url) {
+        return Json(json!({ "ok": false, "error": format!("not a valid URL: {e}") }));
+    }
     let client = match reqwest::Client::builder()
         .user_agent(crate::server::protocols::http::user_agent())
         .redirect(reqwest::redirect::Policy::none())
@@ -848,6 +904,44 @@ fn health_verdict(status: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_internationalised_host_is_checked_in_its_ascii_form() {
+        assert_eq!(
+            split_target("https://例子.测试/health"),
+            ("xn--fsqu00a.xn--0zwm56d".to_string(), Some(443))
+        );
+        assert_eq!(
+            split_target("例子.测试:8443"),
+            ("xn--fsqu00a.xn--0zwm56d".to_string(), Some(8443))
+        );
+        assert_eq!(split_target("api.example.com").0, "api.example.com");
+        assert_eq!(split_target("[::1]:80"), ("::1".to_string(), Some(80)));
+    }
+
+    #[test]
+    fn an_expired_certificate_says_when_in_dates() {
+        use tokio_rustls::rustls::pki_types::UnixTime;
+        use tokio_rustls::rustls::{CertificateError, Error};
+        let at = |s: u64| UnixTime::since_unix_epoch(std::time::Duration::from_secs(s));
+        // 2024-12-01 10:00 UTC, three days before the check
+        let e = Error::InvalidCertificate(CertificateError::ExpiredContext {
+            time: at(1_733_047_200 + 3 * 86_400 + 60),
+            not_after: at(1_733_047_200),
+        });
+        assert_eq!(
+            cert_error(&e),
+            "expired on 2024-12-01 10:00 UTC (3 days ago)"
+        );
+        let e = Error::InvalidCertificate(CertificateError::NotValidYetContext {
+            time: at(1_733_047_200 - 7_200),
+            not_before: at(1_733_047_200),
+        });
+        assert_eq!(
+            cert_error(&e),
+            "not valid until 2024-12-01 10:00 UTC (in 2 hours)"
+        );
+    }
 
     #[test]
     fn a_redirect_is_not_healthy() {

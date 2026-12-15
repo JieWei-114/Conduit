@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { call, type Call, type Session, type ToolInfo } from './api';
+import { call, type Call, type Session, type ToolInfo, type Topic } from './api';
 import { CallList } from './SessionsPage';
 import { ErrorLine, useLoad } from './ui';
 
@@ -9,14 +9,17 @@ export default function ActivityPage() {
   const [tool, setTool] = useState('');
   const [agent, setAgent] = useState('');
   const [outcome, setOutcome] = useState('');
+  const [topic, setTopic] = useState('');
   // how far back the timeline is open: the newest page at first; "Older calls" takes it back a
   // page, and from then on every call from there on is read, so new calls add to it and none
   // falls out of view between two pages
   const [floor, setFloor] = useState<number | null>(null);
   const [end, setEnd] = useState(false);
-  const qs = new URLSearchParams({ session, tool, agent, outcome });
-  const latest = useLoad(() => call<Call[]>('GET', `/sessions/calls?${qs}${floor != null ? `&since=${floor}` : ''}`), ['activity'], [session, tool, agent, outcome, floor]);
-  const sessions = useLoad(() => call<Session[]>('GET', '/sessions'), ['sessions']).value ?? [];
+  const qs = new URLSearchParams({ session, tool, agent, outcome, topic });
+  const latest = useLoad(() => call<Call[]>('GET', `/sessions/calls?${qs}${floor != null ? `&since=${floor}` : ''}`), ['activity'], [session, tool, agent, outcome, topic, floor]);
+  // newest first, by the name the Sessions page gives each; one that made no call has none to show
+  const sessions = [...(useLoad(() => call<Session[]>('GET', '/sessions'), ['sessions']).value ?? [])].filter((s) => s.calls > 0).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  const topics = useLoad(() => call<Topic[]>('GET', '/tasks/topics'), ['topics']).value ?? [];
   const tools =
     useLoad(
       () =>
@@ -58,7 +61,7 @@ export default function ActivityPage() {
           <option value="">Every session</option>
           {sessions.map((s) => (
             <option key={s.id} value={s.id}>
-              {s.client || 'An assistant'} · {new Date(s.startedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+              {s.name} · {new Date(s.startedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
             </option>
           ))}
         </select>
@@ -76,6 +79,16 @@ export default function ActivityPage() {
             {agents.map((a) => (
               <option key={a} value={a}>
                 {a}
+              </option>
+            ))}
+          </select>
+        )}
+        {topics.length > 0 && (
+          <select aria-label="Topic" value={topic} onChange={filter(setTopic)}>
+            <option value="">Every topic</option>
+            {topics.map((t) => (
+              <option key={t.name} value={t.name}>
+                {t.name}
               </option>
             ))}
           </select>

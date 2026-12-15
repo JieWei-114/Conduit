@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { AUTH_DEFAULTS } from '../../components/AuthBox';
-import { authLineOverridden, grpcurlOf, headersOf, portProblem, timeoutProblem } from './grpcForm';
+import { authLineOverridden, badMetadataLines, grpcurlOf, hasMetadata, headersOf, portProblem, timeoutProblem } from './grpcForm';
 import { maskProtoText } from '../../lib/share';
 
 describe('gRPC metadata', () => {
@@ -80,5 +80,21 @@ describe('protobuf text for the assistant', () => {
     expect(out).not.toContain('tok-1');
     expect(out).toContain('access_token: "•••"');
     expect(out).toContain('session_id: "•••"');
+  });
+});
+
+describe('metadata lines', () => {
+  it('names the lines that are not sent and why', () => {
+    expect(badMetadataLines('x-a: 1\njust words\n\nbad name: 2\n:x')).toEqual([
+      { line: 2, why: 'not name: value' },
+      { line: 4, why: '"bad name" is not a metadata name' },
+      { line: 5, why: 'not name: value' },
+    ]);
+    expect(badMetadataLines('x-api-key: k\nAuthorization: Bearer t')).toEqual([]);
+  });
+
+  it('finds a header already there, in any case, so a chip does not add it twice', () => {
+    expect(hasMetadata('X-Api-Key: k', 'x-api-key')).toBe(true);
+    expect(hasMetadata('x-api-keys: k', 'x-api-key')).toBe(false);
   });
 });

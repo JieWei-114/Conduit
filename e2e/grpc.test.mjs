@@ -189,4 +189,67 @@ describe('gRPC against a live server', { skip: !GRPC && unproven('gRPC calls aga
     await panel.getByText('reply: "hello kept"').first().waitFor({ timeout: 15000 });
     await page.context().close();
   });
+  it('streams a server stream message by message, masks echoed metadata in History, and asks before a delete', async () => {
+    // the API the panel reads: a line per message as it arrives, then the result
+    const res = await fetch(`${c.base}/api/grpc/reflect/call`, {
+      method: 'POST',
+      headers: { cookie: `conduit_session=${c.session}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ target: GRPC, plaintext: true, service: 'hello.HelloService', method: 'LotsOfReplies', requestJson: '{"greeting":"live"}', headers: {}, timeoutMs: 10000, stream: true }),
+    });
+    assert.equal(res.headers.get('content-type'), 'application/x-ndjson');
+    const lines = (await res.text()).trim().split('\n').map((l) => JSON.parse(l));
+    assert.ok(lines.length > 2 && lines[0].message?.n === 1, JSON.stringify(lines[0]));
+    assert.match(lines[0].message.text, /hello live/);
+    assert.equal(lines.at(-1).result.grpcStatus, '0');
+    assert.equal(lines.at(-1).result.frames, lines.length - 1);
+
+    const page = await c.page(browser, { tab: 'gRPC' });
+    const panel = page.getByRole('tabpanel', { name: 'gRPC' });
+    // a tab of its own, closed at the end, so the tests after start where they expect
+    const strip = page.getByRole('tablist', { name: 'Request tabs' });
+    await page.getByRole('button', { name: /^New tab/ }).click();
+    await panel.getByRole('button', { name: 'Direct to host:port' }).click();
+    await panel.getByRole('textbox', { name: 'Host' }).fill(host);
+    await panel.getByRole('textbox', { name: 'Port' }).fill(port);
+    // a new tab keeps the listing it was opened beside: refreshed, or asked for the first time
+    await panel.getByRole('button', { name: /^(Reflect services|Refresh)$/ }).click();
+    await panel.getByRole('button', { name: 'Refresh', exact: true }).waitFor({ timeout: 15000 });
+    await panel.getByRole('combobox', { name: 'Service', exact: true }).selectOption('grpcbin.GRPCBin', { timeout: 15000 });
+    await panel.getByRole('combobox', { name: 'Method', exact: true }).selectOption('HeadersUnary');
+    // the empty state speaks of what was reflected, not of reflecting
+    // a header chip is not added twice; a line that is not a header is named
+    await panel.getByRole('textbox', { name: 'Metadata' }).fill('x-api-key: key-e2e-secret\njust words');
+    await panel.getByRole('button', { name: '+ x-api-key' }).click();
+    assert.equal(await panel.getByRole('textbox', { name: 'Metadata' }).inputValue(), 'x-api-key: key-e2e-secret\njust words');
+    await panel.getByText(/Not sent: line 2 \(not name: value\)/).waitFor();
+    await panel.getByRole('textbox', { name: 'Metadata' }).fill('x-api-key: key-e2e-secret');
+    await panel.getByRole('button', { name: 'Send', exact: true }).click();
+    // Tree, Pretty and Raw as in HTTP; grpcbin echoes the metadata it got
+    await panel.getByRole('button', { name: 'Raw', exact: true }).click();
+    await panel.locator('.right pre', { hasText: 'key-e2e-secret' }).first().waitFor({ timeout: 15000 });
+    await page.waitForTimeout(300);
+    const history = await page.evaluate(() => localStorage.getItem('grpcwebtester.history.v1'));
+    assert.ok(history && history.includes('HeadersUnary'), 'the call is in History');
+    // the answer kept (grpcbin echoes the metadata) masks it, as HTTP's History does; the
+    // request's own metadata line stays as written, like HTTP's headers (the keychain keeps it
+    // out of the data file)
+    const entry = JSON.parse(history)[0];
+    assert.ok(!JSON.stringify(entry.response).includes('key-e2e-secret'), JSON.stringify(entry.response).slice(0, 300));
+    // a saved call is deleted on the second click only
+    await panel.getByRole('button', { name: 'Save', exact: true }).first().click();
+    await panel.getByPlaceholder('Name to save as').fill('to delete');
+    await panel.getByPlaceholder('Name to save as').press('Enter');
+    await panel.getByText('Saved "to delete"').waitFor();
+    await panel.getByRole('button', { name: 'Delete', exact: true }).first().click();
+    assert.ok((await page.evaluate(() => localStorage.getItem('conduit.grpc.saved.v1'))).includes('to delete'));
+    await page.waitForTimeout(700);
+    await panel.getByRole('button', { name: 'Click again to delete' }).click();
+    assert.ok(!(await page.evaluate(() => localStorage.getItem('conduit.grpc.saved.v1'))).includes('to delete'));
+    // its close button sits beside the tab (a control inside a tab is not reached as one)
+    await strip.getByRole('button', { name: /^Close / }).last().click();
+    await page.waitForTimeout(500);
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  });
+
 });

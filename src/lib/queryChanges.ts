@@ -1,6 +1,7 @@
 /** What a query or command would change, for a second click before it runs. Each function
  *  returns a short description ("DELETE", "FLUSHALL"), or null when it only reads. They lean to
- *  asking: anything unrecognised or ambiguous counts as a change.
+ *  asking: anything unrecognised or ambiguous asks too, and for SQL and MongoDB says that it could
+ *  not tell (`sure: false`) rather than calling a typo a change.
  *
  *  Known gap: a SELECT that calls a function with side effects defined in the database itself
  *  (not one of the built-ins listed below) still reads as a read. Left so because only the
@@ -83,25 +84,49 @@ function writesAsStatement(text: string): boolean {
 }
 
 /** Locking reads, and built-in functions that change state, called from a SELECT. */
-const SQL_SIDE_EFFECTS = /\bfor\s+(update|share|no\s+key\s+update|key\s+share)\b|\block\s+in\s+share\s+mode\b|\b(nextval|setval|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|set_config|dblink_exec|dblink|lo_unlink|lo_import|lo_export|pg_advisory_lock|pg_advisory_xact_lock|pg_file_write|sleep|pg_sleep|benchmark|get_lock|load_file)\s*\(/i;
+const SQL_SIDE_EFFECTS = /\bfor\s+(update|share|no\s+key\s+update|key\s+share)\b|\block\s+in\s+share\s+mode\b|\b(nextval|setval|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|set_config|dblink_exec|dblink|lo_unlink|lo_import|lo_export|pg_advisory_lock|pg_advisory_xact_lock|pg_file_write|get_lock|load_file)\s*\(/i;
+/** Built-ins that hold the server rather than change it: asked about as not known to be a read. */
+const SQL_STALLS = /\b(sleep|pg_sleep|pg_sleep_for|pg_sleep_until|benchmark)\s*\(/i;
 
-/** A SQL statement (or several) that writes, or null for one plain read. */
-export function sqlChange(sql: string): string | null {
-  const { statements, ask } = sqlStatements(sql);
-  if (statements.length === 0) return null;
-  if (ask) return 'an executable comment';
-  if (statements.length > 1) return `${statements.length} statements`;
-  const text = statements[0];
+/** Verbs that write, beyond the words that write inside a statement: transaction control and
+ *  maintenance. Any other verb is unknown (a typo, a dialect's own) and is asked about as such. */
+const SQL_WRITE_VERBS = new Set([...SQL_WRITE_WORDS, 'begin', 'start', 'commit', 'rollback', 'savepoint', 'release', 'analyze', 'analyse', 'optimize', 'rename', 'comment', 'prepare', 'execute', 'deallocate', 'handler', 'kill', 'flush', 'purge', 'install', 'uninstall', 'attach', 'detach', 'system', 'use', 'listen', 'notify', 'discard', 'security', 'import', 'export']);
+
+/** What a query changes: `what` names it; `sure` is false when it could not be told that it only
+ *  reads (an unknown first word, a stalling call, an executable comment), which is not the same
+ *  as knowing that it writes. */
+export interface Change {
+  what: string;
+  sure: boolean;
+}
+
+/** One statement's change, or null for a plain read. */
+function statementChange(text: string): Change | null {
   const verb = (text.match(/^\(*\s*([a-z]+)/i)?.[1] ?? '').toLowerCase();
   // EXPLAIN ANALYZE (or ANALYSE) runs the statement it explains.
-  if (verb === 'explain' && /\banaly[sz]e\b/i.test(text)) return 'EXPLAIN ANALYZE (runs it)';
+  if (verb === 'explain' && /\banaly[sz]e\b/i.test(text)) return { what: 'EXPLAIN ANALYZE (runs it)', sure: true };
   if (verb === 'show' || verb === 'describe' || verb === 'desc') return null;
   if (verb === 'with' || SQL_READS.has(verb)) {
-    if (SQL_SIDE_EFFECTS.test(text)) return `${verb.toUpperCase()} … (locks or changes state)`;
-    if (writesAsStatement(text)) return `${verb.toUpperCase()} … (writes)`;
+    if (SQL_SIDE_EFFECTS.test(text)) return { what: `${verb.toUpperCase()} … (locks or changes state)`, sure: true };
+    if (writesAsStatement(text)) return { what: `${verb.toUpperCase()} … (writes)`, sure: true };
+    const stall = text.match(SQL_STALLS)?.[1];
+    if (stall) return { what: `${verb.toUpperCase()} … ${stall.toLowerCase()}()`, sure: false };
     return null;
   }
-  return verb ? verb.toUpperCase() : 'this statement';
+  if (!verb) return { what: 'this statement', sure: false };
+  return { what: SQL_WRITE_VERBS.has(verb) ? verb.toUpperCase() : `"${text.match(/^\(*\s*([a-z]+)/i)![1]}"`, sure: SQL_WRITE_VERBS.has(verb) };
+}
+
+/** A SQL statement (or several) that may write, or null when every statement only reads. */
+export function sqlChange(sql: string): Change | null {
+  const { statements, ask } = sqlStatements(sql);
+  if (statements.length === 0) return null;
+  if (ask) return { what: 'an executable comment', sure: false };
+  const each = statements.map(statementChange);
+  if (statements.length === 1) return each[0];
+  const changes = each.filter((c): c is Change => !!c);
+  if (!changes.length) return null;
+  return { what: `${statements.length} statements`, sure: changes.some((c) => c.sure) };
 }
 
 /** The commands that only read: one list with the server's, which runs the assistant's reads. */
@@ -114,8 +139,12 @@ function mongoWrites(v: unknown): boolean {
   return false;
 }
 
-/** A Mongo query (the panel's JSON form) that writes, or null for a read. */
-export function mongoChange(query: string): string | null {
+/** MongoDB commands known to write; any other command that is not a known read is asked about as
+ *  one that could not be told to be a read. */
+const MONGO_WRITE_COMMANDS = new Set(['insert', 'update', 'delete', 'findandmodify', 'drop', 'dropdatabase', 'create', 'createindexes', 'dropindexes', 'renamecollection', 'collmod', 'createuser', 'dropuser', 'updateuser', 'grantrolestouser', 'revokerolesfromuser', 'shutdown', 'killop', 'compact', 'reindex', 'convertToCapped'.toLowerCase(), 'clonecollectionascapped', 'bulkwrite']);
+
+/** A Mongo query (the panel's JSON form) that may write, or null for a read. */
+export function mongoChange(query: string): Change | null {
   let q: unknown;
   try {
     q = JSON.parse(query);
@@ -126,10 +155,10 @@ export function mongoChange(query: string): string | null {
   const o = q as Record<string, unknown>;
   if (o.command && typeof o.command === 'object') {
     const name = Object.keys(o.command as object)[0] ?? '';
-    if (!MONGO_READ_COMMANDS.has(name.toLowerCase())) return `command ${name}`;
-    return mongoWrites(o.command) ? `command ${name} with $out/$merge` : null;
+    if (!MONGO_READ_COMMANDS.has(name.toLowerCase())) return { what: `command ${name}`, sure: MONGO_WRITE_COMMANDS.has(name.toLowerCase()) };
+    return mongoWrites(o.command) ? { what: `command ${name} with $out/$merge`, sure: true } : null;
   }
-  if (Array.isArray(o.pipeline) && mongoWrites(o.pipeline)) return 'aggregate with $out/$merge';
+  if (Array.isArray(o.pipeline) && mongoWrites(o.pipeline)) return { what: 'aggregate with $out/$merge', sure: true };
   return null;
 }
 

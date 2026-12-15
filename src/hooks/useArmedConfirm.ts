@@ -3,8 +3,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 /** A confirming click this soon after arming is treated as a double-click. */
 const MIN_ARM_MS = 600;
 
-/** An armed control disarms itself after this long, so it cannot linger. */
-const AUTO_DISARM_MS = 4000;
+/** An armed control disarms itself after this long (or when the pointer or focus leaves), so it
+ * cannot linger; long enough to read what it is about to do. */
+export const AUTO_DISARM_MS = 10_000;
+
+/** The one wording an armed control shows across the panels: "Click again to delete" or, with
+ * where it acts, "Click again to delete on 127.0.0.1:6381". */
+export function confirmLabel(action: string, where?: string): string {
+  return where ? `Click again to ${action} on ${where}` : `Click again to ${action}`;
+}
 
 /**
  * Two-step confirmation for a destructive action, keyed so a list of rows can

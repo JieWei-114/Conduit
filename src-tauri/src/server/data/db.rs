@@ -23,8 +23,15 @@ const ROWS_MAX: usize = 500;
 const LOG_ROWS: usize = 20;
 /// How long Postgres, MySQL and MongoDB get to open a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long one call gets, connecting included, before it is stopped and reported as timed out.
-const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long one call gets, connecting included, before it is stopped and reported as timed out,
+/// unless the panel asks for another time within [`QUERY_TIMEOUT_RANGE_S`].
+pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+/// The times a query may be given, in seconds: a second, up to half an hour.
+const QUERY_TIMEOUT_RANGE_S: std::ops::RangeInclusive<u64> = 1..=1800;
+/// The longest a MongoDB `$out` / `$merge` target is counted after the write, and the part of the
+/// Run's Timeout kept free of it: the count only adds to the report, so it never fails the Run.
+const MONGO_COUNT_LIMIT: Duration = Duration::from_secs(5);
+const MONGO_COUNT_MARGIN: Duration = Duration::from_millis(500);
 /// How long a Postgres connection task gets to report why it ended, after a query failed.
 const PG_CONN_GRACE: Duration = Duration::from_millis(500);
 /// How long MongoDB looks for a usable server before it gives up.
@@ -74,6 +81,23 @@ struct QueryReq {
     query: Option<String>,
     /// The window's own id for this run, for `/cancel`.
     id: Option<String>,
+    /// How long it may run, in seconds (see [`query_limit`]).
+    #[serde(rename = "timeoutS")]
+    timeout_s: Option<f64>,
+}
+
+/// The time a query asked for, whole seconds kept within [`QUERY_TIMEOUT_RANGE_S`]; the default
+/// when none (or not a number).
+fn query_limit(asked: Option<f64>) -> Duration {
+    asked
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .map(|t| {
+            Duration::from_secs(
+                (t.round() as u64)
+                    .clamp(*QUERY_TIMEOUT_RANGE_S.start(), *QUERY_TIMEOUT_RANGE_S.end()),
+            )
+        })
+        .unwrap_or(QUERY_TIMEOUT)
 }
 
 /// What a query produced: rows (with their columns in SELECT order), or a count of affected rows.
@@ -88,6 +112,9 @@ struct Out {
     affected: Option<u64>,
     /// Something to know about how it ran ("no database in the URL: using test").
     note: Option<String>,
+    /// What a statement that writes without returning rows did, when a count of affected rows
+    /// does not say it (MongoDB's `$out` and `$merge`).
+    wrote: Option<String>,
 }
 
 impl Out {
@@ -100,6 +127,7 @@ impl Out {
             total: None,
             affected: Some(n),
             note: None,
+            wrote: None,
         }
     }
 
@@ -115,6 +143,7 @@ impl Out {
             total: None,
             affected: None,
             note: None,
+            wrote: None,
         }
     }
 }
@@ -138,16 +167,17 @@ async fn within<T>(
 
 fn timeout_hint(driver: &str, limit: Duration) -> String {
     format!(
-        "Stopped after {} s{} Narrow it (a WHERE clause, a LIMIT) or run it closer to the data.",
+        "Stopped after {} s{} Narrow it (a WHERE clause, a LIMIT), run it closer to the data, or raise the Timeout beside Run (up to {} s).",
         limit.as_secs(),
-        stop_note(driver)
+        stop_note(driver),
+        QUERY_TIMEOUT_RANGE_S.end()
     )
 }
 
 /// What Cancel did, by driver: a statement that had already written keeps what it wrote.
 fn cancel_text(driver: &str) -> &'static str {
     match driver {
-        "mongodb" => "Cancelled: no longer waited for. MongoDB stops a find or aggregate on its own within 60 s; a command may still finish on the server.",
+        "mongodb" => "Cancelled: no longer waited for. MongoDB stops a find or aggregate on its own once the query's timeout passes; a command may still finish on the server.",
         _ => "Cancelled: the database was asked to stop the statement. One that had already finished still counts.",
     }
 }
@@ -156,7 +186,7 @@ fn cancel_text(driver: &str) -> &'static str {
 fn stop_note(driver: &str) -> &'static str {
     match driver {
         "postgres" | "mysql" | "clickhouse" => ", and the database was asked to cancel the statement.",
-        "mongodb" => "; MongoDB stops a find or aggregate on its own within 60 s, but a command may still finish on the server.",
+        "mongodb" => "; MongoDB stops a find or aggregate on its own at the same time, but a command may still finish on the server.",
         _ => "; the server may still finish it on its own.",
     }
 }
@@ -240,12 +270,16 @@ async fn schema(Json(req): Json<SchemaReq>) -> Json<Value> {
     } else {
         let run = async {
             match driver.as_str() {
-                "clickhouse" => ch_query(&url, what, 100_000, false).await.map(|r| {
-                    r.data
-                        .iter()
-                        .filter_map(|x| x.get("name").and_then(|v| v.as_str()).map(String::from))
-                        .collect()
-                }),
+                "clickhouse" => ch_query(&url, what, 100_000, false, QUERY_TIMEOUT)
+                    .await
+                    .map(|r| {
+                        r.data
+                            .iter()
+                            .filter_map(|x| {
+                                x.get("name").and_then(|v| v.as_str()).map(String::from)
+                            })
+                            .collect()
+                    }),
                 "postgres" => pg_schema(&url).await,
                 "mysql" => my_schema(&url).await,
                 "mongodb" => mongo_schema(&url).await,
@@ -409,6 +443,7 @@ async fn table_columns(driver: &str, url: &str, table: &str) -> Result<Vec<Value
                     url,
                     &format!("DESCRIBE TABLE {}", table_ref("clickhouse", table)),
                     true,
+                    QUERY_TIMEOUT,
                 )
                 .await?,
             );
@@ -515,6 +550,7 @@ async fn query(Json(req): Json<QueryReq>) -> Json<Value> {
         req.url.unwrap_or_default().trim().to_string(),
         req.query.unwrap_or_default(),
         false,
+        query_limit(req.timeout_s),
     );
     let Some(id) = req.id.filter(|i| !i.is_empty()) else {
         return run.await;
@@ -537,12 +573,14 @@ async fn query(Json(req): Json<QueryReq>) -> Json<Value> {
 
 /// Run `query` and answer as the panel's query endpoint does. With `read_only`, the query must
 /// be one that only reads (see [`read_only_refusal`]) and runs where the database itself
-/// refuses writes: a read-only transaction, or ClickHouse's `readonly` setting.
+/// refuses writes: a read-only transaction, or ClickHouse's `readonly` setting. It is stopped once
+/// `limit` passes, on the server too where the database keeps a limit of its own.
 pub(crate) async fn run_query(
     driver: String,
     url: String,
     query: String,
     read_only: bool,
+    limit: Duration,
 ) -> Json<Value> {
     let attempt = Attempt::start(
         &format!("QUERY ({driver})"),
@@ -565,14 +603,14 @@ pub(crate) async fn run_query(
     } else {
         let run = async {
             match driver.as_str() {
-                "clickhouse" => ch_run(&url, &query, read_only).await,
+                "clickhouse" => ch_run(&url, &query, read_only, limit).await,
                 "postgres" => pg_run(&url, &query, read_only).await,
                 "mysql" => my_run(&url, &query, read_only).await,
-                "mongodb" => mongo_run(&url, &query, read_only).await,
+                "mongodb" => mongo_run(&url, &query, read_only, limit).await,
                 other => Err(DbErr::input(format!("unknown driver {other}"))),
             }
         };
-        within(QUERY_TIMEOUT, &driver, run).await
+        within(limit, &driver, run).await
     };
     match res {
         Ok(out) => {
@@ -587,6 +625,7 @@ pub(crate) async fn run_query(
                     "totalRows": out.total,
                     "affected": out.affected,
                     "truncated": out.truncated,
+                    "wrote": out.wrote,
                     "firstRows": out.rows.iter().take(LOG_ROWS).collect::<Vec<_>>(),
                 }),
                 bytes,
@@ -600,6 +639,7 @@ pub(crate) async fn run_query(
                 "affected": out.affected,
                 "truncated": out.truncated,
                 "note": out.note,
+                "wrote": out.wrote,
                 "durationMs": attempt.elapsed_ms(),
                 "log": log,
             }))
@@ -753,6 +793,9 @@ struct ChResult {
     more: bool,
     /// the body when it is not the row format asked for (`FORMAT CSV`, `TSV`, `JSON`…)
     text: Option<String>,
+    /// a statement that returns no result at all (INSERT, CREATE, ALTER…): the rows it wrote, as
+    /// the server's summary header counts them
+    written: Option<u64>,
 }
 
 /// The format the rows are asked in: one JSON array per line, so they can be counted as they
@@ -772,6 +815,7 @@ fn ch_parse(format: &str, lines: &[String], more: bool) -> Result<ChResult, DbEr
             data: vec![],
             more,
             text: (!t.is_empty()).then(|| t.to_string()),
+            written: None,
         });
     }
     let columns: Vec<String> = lines
@@ -795,6 +839,7 @@ fn ch_parse(format: &str, lines: &[String], more: bool) -> Result<ChResult, DbEr
         data,
         more,
         text: None,
+        written: None,
     })
 }
 
@@ -865,6 +910,7 @@ async fn ch_query(
     sql: &str,
     max_rows: usize,
     read_only: bool,
+    limit: Duration,
 ) -> Result<ChResult, DbErr> {
     let mut u = Url::parse(raw_url).map_err(|e| DbErr::input(attempt::describe(&e)))?;
     let db = {
@@ -895,15 +941,15 @@ async fn ch_query(
         urlenc(&db),
         // and a time limit the server keeps: it does not stop a query when the client goes away
         if read_only {
-            "&readonly=2&max_execution_time=60"
+            format!("&readonly=2&max_execution_time={}", limit.as_secs().max(1))
         } else {
-            ""
+            String::new()
         }
     );
 
     let client = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(QUERY_TIMEOUT)
+        .timeout(limit)
         .build()
         .map_err(|e| DbErr::of("request", &e))?;
 
@@ -912,7 +958,7 @@ async fn ch_query(
         timeout_ms: if e.is_connect() {
             CONNECT_TIMEOUT
         } else {
-            QUERY_TIMEOUT
+            limit
         }
         .as_millis() as u64,
         ..DbErr::of(stage, &e.without_url())
@@ -980,15 +1026,45 @@ async fn ch_send(
             ..DbErr::msg("query", chain)
         });
     }
+    let written = ch_written(resp.headers().get("x-clickhouse-summary"));
     // names, types, and one row past the cap so a cut shows
     let (lines, more) = ch_lines(resp, max_rows + 3)
         .await
         .map_err(|e| net("body", e))?;
+    // A statement that returns no result (INSERT, CREATE…) has an empty body: it is reported by
+    // what it wrote, as Postgres reports it. The servers probed send no `X-ClickHouse-Format` for
+    // one; a server that names the format anyway is told by it being ours, whose names line a
+    // SELECT always sends, even matching nothing. A SELECT's body is empty only when it asked for
+    // a format with no header (`FORMAT CSV`) and matched nothing.
+    if (format.is_empty() || format == CH_FORMAT) && lines.iter().all(|l| l.trim().is_empty()) {
+        return Ok(ChResult {
+            columns: vec![],
+            data: vec![],
+            more: false,
+            text: None,
+            written: Some(written),
+        });
+    }
     ch_parse(&format, &lines, more)
 }
 
-async fn ch_run(url: &str, query: &str, read_only: bool) -> Result<Out, DbErr> {
-    let r = ch_query(url, query, ROWS_MAX, read_only).await?;
+/// The rows a statement wrote, from ClickHouse's `X-ClickHouse-Summary` header
+/// (`{"written_rows":"3",…}`, the numbers as strings); 0 when it has none.
+fn ch_written(summary: Option<&reqwest::header::HeaderValue>) -> u64 {
+    summary
+        .and_then(|v| serde_json::from_slice::<Value>(v.as_bytes()).ok())
+        .and_then(|j| match &j["written_rows"] {
+            Value::String(n) => n.parse().ok(),
+            n => n.as_u64(),
+        })
+        .unwrap_or(0)
+}
+
+async fn ch_run(url: &str, query: &str, read_only: bool, limit: Duration) -> Result<Out, DbErr> {
+    let r = ch_query(url, query, ROWS_MAX, read_only, limit).await?;
+    if let Some(n) = r.written {
+        return Ok(Out::affected(n));
+    }
     if let Some(text) = r.text {
         return Ok(ch_text_out(&text, r.more));
     }
@@ -2530,33 +2606,228 @@ async fn my_exec(conn: &mut mysql_async::Conn, query: &str, read_only: bool) -> 
         .query_iter(query)
         .await
         .map_err(|e| my_err("query", &e))?;
-    if qr.columns_ref().is_empty() {
-        // INSERT / UPDATE / DELETE / DDL: report what it touched
-        let n = qr.affected_rows();
-        qr.drop_result().await.map_err(|e| my_err("query", &e))?;
-        return Ok(Out::affected(n));
-    }
-    let names = unique_names(qr.columns_ref().iter().map(|c| c.name_str().into_owned()));
-    // read at most ROWS_MAX + 1 rows; the rest are never kept
-    let mut rows = Vec::new();
-    if let Some(stream) = qr
-        .stream::<mysql_async::Row>()
-        .await
-        .map_err(|e| my_err("query", &e))?
-    {
-        futures_util::pin_mut!(stream);
-        while rows.len() <= ROWS_MAX {
-            match stream.try_next().await.map_err(|e| my_err("query", &e))? {
-                Some(r) => rows.push(my_row_to_json(&r, &names)),
-                None => break,
+    // Several statements come back as result sets in order: one each, except a CALL, which sends
+    // one per SELECT inside the procedure and then a closing status of its own. Every set is read
+    // (later statements only run once the earlier sets are read) and the last statement's result
+    // is shown, as on Postgres; a CALL shows its procedure's last rows.
+    let script = mysql_script(query);
+    // without a sure layout, a CALL is told by an empty status right after rows
+    let maybe_call = script.is_none() && may_call(query);
+    // A failure after a result set was read is a later statement's (MySQL sends it in place of its
+    // set): only then did anything before it run. A cut connection rolls back an open transaction.
+    let failed = |finished: usize, e: mysql_async::Error| {
+        let mut err = my_err("query", &e);
+        if finished > 0 {
+            err.hints
+                .push(ran_before_failing(script.as_ref().map(|s| s.transaction)).into());
+        }
+        err
+    };
+    // statements finished, and result sets read in all
+    let (mut done, mut sets) = (0usize, 0usize);
+    let mut last: Option<Out> = None;
+    // the running CALL's last rows, and how many row sets it has sent
+    let (mut held, mut call_sets, mut last_call_sets) = (None::<Out>, 0usize, 0usize);
+    // the last set was rows (for `maybe_call`)
+    let mut after_rows = false;
+    loop {
+        sets += 1;
+        let in_call = script
+            .as_ref()
+            .is_some_and(|s| s.calls.get(done).copied().unwrap_or(false));
+        let last_statement = script.as_ref().is_some_and(|s| done + 1 == s.calls.len());
+        // the last statement's only set: its unread rows are never fetched
+        let final_set = last_statement && !in_call;
+        // a set of the last statement's CALL: past the cap the answer comes at once; the rest of
+        // the procedure's output is read and dropped in the background as the connection closes
+        // (see `my_run`), so the procedure is not stopped: it runs to its end
+        let final_call = last_statement && in_call;
+        if qr.columns_ref().is_empty() {
+            // INSERT / UPDATE / DELETE / DDL, or a CALL's closing status
+            let affected = qr.affected_rows();
+            if in_call {
+                last = Some(held.take().unwrap_or_else(|| Out::affected(affected)));
+                last_call_sets = call_sets;
+                call_sets = 0;
+                done += 1;
+            } else if maybe_call && after_rows && affected == 0 {
+                // a CALL's closing status: the rows before it are its result
+            } else {
+                last = Some(Out::affected(affected));
+                last_call_sets = 0;
+                done += 1;
+            }
+            after_rows = false;
+            qr.next().await.map_err(|e| failed(sets, e))?;
+        } else {
+            let names = unique_names(qr.columns_ref().iter().map(|c| c.name_str().into_owned()));
+            // at most ROWS_MAX + 1 rows are kept; the rest are counted when read at all
+            let mut rows = Vec::new();
+            let mut seen = 0u64;
+            let mut ended = false;
+            while rows.len() <= ROWS_MAX {
+                match qr.next().await.map_err(|e| failed(sets - 1, e))? {
+                    Some(r) => {
+                        seen += 1;
+                        rows.push(my_row_to_json(&r, &names));
+                    }
+                    None => {
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+            if !ended && !final_set && !final_call {
+                // statements after this one only run once it is read to its end
+                while qr.next().await.map_err(|e| failed(sets - 1, e))?.is_some() {
+                    seen += 1;
+                }
+                ended = true;
+            }
+            let mut out = Out::capped(names, rows);
+            if out.truncated && ended {
+                out.total = Some(seen);
+            }
+            if !ended {
+                // the connection is dropped with the rest unread (see `my_run`)
+                out.note = script_note(script.as_ref(), done + 1, 0);
+                if final_call {
+                    let cut = format!(
+                        "The procedure's result set {} has more than {ROWS_MAX} rows: these are its first {ROWS_MAX}, and any result sets it sends after this one are not shown. The procedure was not stopped: Conduit reads the rest of its output in the background without showing it, so the procedure runs to its end, and what it does after this point (its writes too) may finish a moment after this result appears. An error it meets after this point is not shown here.",
+                        call_sets + 1
+                    );
+                    out.note = Some(match out.note.take() {
+                        Some(n) => format!("{n} {cut}"),
+                        None => cut,
+                    });
+                }
+                return Ok(out);
+            }
+            if in_call {
+                held = Some(out);
+                call_sets += 1;
+            } else {
+                last = Some(out);
+                last_call_sets = 0;
+                after_rows = true;
+                done += 1;
             }
         }
+        // a pending result set is the next statement's; an error the server sent for it is
+        // raised by `next`
+        if qr.columns().is_none() {
+            qr.next().await.map_err(|e| failed(sets, e))?;
+            break;
+        }
     }
-    let out = Out::capped(names, rows);
-    if !out.truncated {
-        qr.drop_result().await.map_err(|e| my_err("query", &e))?;
+    let mut last = last.or(held).unwrap_or_else(|| Out::affected(0));
+    last.note = script_note(script.as_ref(), done, last_call_sets);
+    Ok(last)
+}
+
+/// The note under a MySQL script's result: how many statements ran (when the layout is sure and
+/// the server sent what it said), and which of a procedure's result sets is shown.
+fn script_note(script: Option<&Script>, done: usize, call_sets: usize) -> Option<String> {
+    const RUNS: &str = "Each one commits as it runs unless the script starts a transaction, and each Run opens its own connection, so SET, BEGIN and temporary tables last for that Run only.";
+    let mut parts = Vec::new();
+    match script {
+        Some(s) if s.calls.len() == done => {
+            if done > 1 {
+                parts.push(format!(
+                    "Ran {done} statements; this is the last one's result. {RUNS}"
+                ));
+            }
+        }
+        // no sure layout, or the server sent another one than the scan read: no count is claimed
+        _ if done > 1 => parts.push(format!(
+            "Ran several statements; this is the last one's result. {RUNS}"
+        )),
+        _ => {}
     }
-    Ok(out)
+    if call_sets > 1 {
+        parts.push(format!(
+            "The procedure returned {call_sets} result sets; this is the last one."
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// The hints under a script that failed part way: MySQL commits each statement as it runs,
+/// unless a transaction is open, and a failed Run closes its connection, which rolls that back.
+const RAN_BEFORE_FAILING: &str =
+    "The statements before the one that failed ran, each committed as it ran: what they wrote stays written.";
+const RAN_BEFORE_FAILING_IN_TRANSACTION: &str =
+    "The statements before the one that failed ran, but the Run closed its connection, which rolled back the script's open transaction: only what was committed before the failure stays written.";
+/// When the script's layout is not sure (a routine's body, EXECUTE), whether it opened a
+/// transaction is not known either: neither outcome is claimed.
+const RAN_BEFORE_FAILING_UNSURE: &str =
+    "The statements before the one that failed ran. What they wrote stays written unless the script had a transaction open (the Run closed its connection, which rolls one back): check the data before running it again.";
+
+/// The hint under a script that failed after earlier statements ran, by whether it opened a
+/// transaction (`None`: not known).
+fn ran_before_failing(transaction: Option<bool>) -> &'static str {
+    match transaction {
+        Some(true) => RAN_BEFORE_FAILING_IN_TRANSACTION,
+        Some(false) => RAN_BEFORE_FAILING,
+        None => RAN_BEFORE_FAILING_UNSURE,
+    }
+}
+
+/// Whether a script whose layout is not sure may hold a CALL or an EXECUTE, by its words: a
+/// `callback` column or an `executed_at` table is neither.
+fn may_call(query: &str) -> bool {
+    query
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .any(|w| w.eq_ignore_ascii_case("call") || w.eq_ignore_ascii_case("execute"))
+}
+
+/// How a MySQL script is laid out, as every reading of its quotes and comments agrees.
+#[derive(Debug, PartialEq)]
+struct Script {
+    /// per statement in order, whether it is a CALL (rows per SELECT in the procedure, then a
+    /// closing status)
+    calls: Vec<bool>,
+    /// it opens a transaction or turns autocommit off
+    transaction: bool,
+}
+
+/// `query`'s layout, or `None` when it cannot be sure: the readings disagree or cannot be made,
+/// a routine's body holds `;` of its own, or a prepared EXECUTE may send any number of sets.
+fn mysql_script(query: &str) -> Option<Script> {
+    let lower = query.to_lowercase();
+    let mut found: Option<Script> = None;
+    for d in dialects("mysql") {
+        let scan = calls_in(&lower, d).ok()?;
+        let statements: Vec<&[String]> = scan
+            .words
+            .split(|w| w == ";")
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut calls = Vec::new();
+        let mut transaction = false;
+        for s in &statements {
+            let first = s[0].as_str();
+            let body = matches!(first, "create" | "alter")
+                && s.iter()
+                    .any(|w| matches!(w.as_str(), "procedure" | "function" | "trigger" | "event"));
+            // `BEGIN` opens a transaction; `BEGIN NOT ATOMIC …` (MariaDB) is a block of its own
+            let block = first == "begin" && s.get(1).is_some_and(|w| w != "work");
+            if body || block || first == "execute" {
+                return None;
+            }
+            transaction |= first == "begin"
+                || first == "xa"
+                || (first == "start" && s.get(1).is_some_and(|w| w == "transaction"))
+                || s.iter().any(|w| w == "autocommit");
+            calls.push(first == "call");
+        }
+        let this = Script { calls, transaction };
+        match &found {
+            Some(f) if *f != this => return None,
+            _ => found = Some(this),
+        }
+    }
+    found.filter(|s| !s.calls.is_empty())
 }
 
 fn my_row_to_json(row: &mysql_async::Row, names: &[String]) -> Value {
@@ -2864,7 +3135,9 @@ fn doc_columns(docs: &[Value]) -> Vec<String> {
     out
 }
 
-async fn mongo_run(url: &str, query: &str, read_only: bool) -> Result<Out, DbErr> {
+async fn mongo_run(url: &str, query: &str, read_only: bool, limit: Duration) -> Result<Out, DbErr> {
+    // the Run's Timeout started about now (see `within` in the caller)
+    let started = std::time::Instant::now();
     use mongodb::bson::Document;
 
     let q: Value = serde_json::from_str(query).map_err(|e| {
@@ -2886,7 +3159,7 @@ async fn mongo_run(url: &str, query: &str, read_only: bool) -> Result<Out, DbErr
     let mut docs: Vec<Value> = Vec::new();
     let mut cap = u64::MAX;
     // the server's own limit, so a read stopped on the way (a timeout, Cancel) does not run on
-    let max_time = QUERY_TIMEOUT;
+    let max_time = limit;
 
     if let Some(cmd) = q.get("command") {
         let mut cmd = to_doc(cmd)?;
@@ -2919,6 +3192,7 @@ async fn mongo_run(url: &str, query: &str, read_only: bool) -> Result<Out, DbErr
         let writes = stages
             .last()
             .is_some_and(|s| s.contains_key("$out") || s.contains_key("$merge"));
+        let target = stages.last().and_then(mongo_write_target);
         if !writes {
             stages.push(mongodb::bson::doc! { "$limit": fetch as i64 });
         }
@@ -2934,6 +3208,56 @@ async fn mongo_run(url: &str, query: &str, read_only: bool) -> Result<Out, DbErr
             .map_err(|e| mongo_err("query", &e, url))?
         {
             docs.push(bson_to_json(d));
+        }
+        // A pipeline that writes returns nothing: what it wrote is told instead, counted where it
+        // went. The write has finished by now, so the count is best effort: from the collection's
+        // metadata (no scan of a big target), bounded in time, and a failure (no read right on
+        // another database, a timeout) still reports the write, so it is not run twice.
+        if let Some(t) = target {
+            let into = match &t.db {
+                Some(other) => db.client().database(other),
+                None => db.clone(),
+            };
+            // what is left of the Run's Timeout, less a margin so the count never times the
+            // whole Run out
+            let left = limit.saturating_sub(started.elapsed() + MONGO_COUNT_MARGIN);
+            let count_limit = left.min(MONGO_COUNT_LIMIT);
+            let n = if count_limit.is_zero() {
+                Err("no time was left within the Timeout".to_string())
+            } else {
+                let counted = tokio::time::timeout(
+                    count_limit,
+                    into.collection::<Document>(&t.coll)
+                        .estimated_document_count()
+                        .max_time(count_limit),
+                )
+                .await;
+                match counted {
+                    Ok(Ok(n)) => Ok(n),
+                    Ok(Err(e)) => Err(mongo_err("count", &e, url).chain.join(": ")),
+                    Err(_) => Err(format!("no answer within {} ms", count_limit.as_millis())),
+                }
+            };
+            let mut out = Out::affected(0);
+            out.wrote = Some(t.outcome(n.as_ref().ok().copied()));
+            out.affected = n.as_ref().ok().copied().filter(|_| t.replaces);
+            out.note = match n {
+                Ok(_) => note,
+                Err(why) => Some(
+                    [
+                        note,
+                        Some(format!(
+                            "The write finished, but counting {} failed ({why}). Run a find on it to see what it holds rather than running the pipeline again.",
+                            t.name()
+                        )),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                ),
+            };
+            return Ok(out);
         }
     } else {
         let (c, fetch) = mongo_window(requested, 50);
@@ -2978,6 +3302,74 @@ async fn mongo_run(url: &str, query: &str, read_only: bool) -> Result<Out, DbErr
         total: None,
         affected: None,
         note,
+        wrote: None,
+    })
+}
+
+/// Where a pipeline's last stage writes: `$out` (which replaces the collection) or `$merge`.
+struct MongoTarget {
+    db: Option<String>,
+    coll: String,
+    replaces: bool,
+}
+
+impl MongoTarget {
+    fn name(&self) -> String {
+        match &self.db {
+            Some(d) => format!("{d}.{}", self.coll),
+            None => self.coll.clone(),
+        }
+    }
+
+    /// The outcome line: `$out` leaves exactly what it wrote; `$merge` adds to what was there.
+    /// `n` is what the collection holds now by its metadata (`estimatedDocumentCount`, no scan:
+    /// it can be off after an unclean shutdown or with orphans on a sharded cluster, so it is said
+    /// to be about that many), `None` when it could not be counted.
+    fn outcome(&self, n: Option<u64>) -> String {
+        let name = self.name();
+        let docs = |n: u64| if n == 1 { "document" } else { "documents" };
+        const ESTIMATE: &str = "by the collection's metadata, which MongoDB keeps without counting";
+        match (self.replaces, n) {
+            (true, Some(n)) => format!("$out wrote about {n} {} to {name} ({ESTIMATE}), replacing what it held", docs(n)),
+            (true, None) => format!("$out wrote to {name}, replacing what it held"),
+            (false, Some(n)) => format!("$merge wrote into {name}, which now holds about {n} {} ({ESTIMATE}); MongoDB does not say how many this run inserted or updated", docs(n)),
+            (false, None) => format!("$merge wrote into {name}; MongoDB does not say how many this run inserted or updated"),
+        }
+    }
+}
+
+/// The collection a `$out` or `$merge` stage writes to, in any of their forms: `"c"`,
+/// `{db, coll}`, `{into: "c"}` or `{into: {db, coll}}`; `None` for any other stage.
+fn mongo_write_target(stage: &mongodb::bson::Document) -> Option<MongoTarget> {
+    use mongodb::bson::Bson;
+    let named = |v: &Bson| -> Option<(Option<String>, String)> {
+        match v {
+            Bson::String(c) => Some((None, c.clone())),
+            Bson::Document(d) => Some((
+                d.get_str("db").ok().map(str::to_string),
+                d.get_str("coll").ok()?.to_string(),
+            )),
+            _ => None,
+        }
+    };
+    if let Some(v) = stage.get("$out") {
+        let (db, coll) = named(v)?;
+        return Some(MongoTarget {
+            db,
+            coll,
+            replaces: true,
+        });
+    }
+    let m = stage.get("$merge")?;
+    let into = match m {
+        Bson::Document(d) => d.get("into")?,
+        other => other,
+    };
+    let (db, coll) = named(into)?;
+    Some(MongoTarget {
+        db,
+        coll,
+        replaces: false,
     })
 }
 
@@ -3739,6 +4131,7 @@ mod tests {
             &format!("http://{addr}/"),
             "select number from numbers(1000000)",
             false,
+            QUERY_TIMEOUT,
         )
         .await
         .ok()
@@ -3748,6 +4141,40 @@ mod tests {
             (ROWS_MAX as u64, true, None)
         );
         assert_eq!(out.rows[0], json!({ "n": 0 }));
+    }
+
+    #[tokio::test]
+    async fn a_clickhouse_write_is_a_write_whether_or_not_the_server_names_a_format() {
+        // one server version sends no format for an INSERT, another names the default one
+        for named in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = axum::Router::new().route(
+                "/",
+                axum::routing::post(move || async move {
+                    let mut headers = axum::http::HeaderMap::new();
+                    headers.insert(
+                        "x-clickhouse-summary",
+                        r#"{"written_rows":"3"}"#.parse().unwrap(),
+                    );
+                    if named {
+                        headers.insert("x-clickhouse-format", CH_FORMAT.parse().unwrap());
+                    }
+                    (headers, "")
+                }),
+            );
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let out = ch_run(
+                &format!("http://{addr}/"),
+                "insert into t values (1),(2),(3)",
+                false,
+                QUERY_TIMEOUT,
+            )
+            .await
+            .ok()
+            .unwrap();
+            assert_eq!(out.affected, Some(3), "format named: {named}");
+        }
     }
 
     #[test]
@@ -3792,6 +4219,362 @@ mod tests {
             shown_url("host=h password='a b c' dbname=d"),
             "host=h password=••• dbname=d"
         );
+    }
+    #[test]
+    fn a_query_timeout_is_kept_within_its_range() {
+        assert_eq!(query_limit(None), QUERY_TIMEOUT);
+        assert_eq!(query_limit(Some(0.0)), QUERY_TIMEOUT);
+        assert_eq!(query_limit(Some(f64::NAN)), QUERY_TIMEOUT);
+        assert_eq!(query_limit(Some(5.4)), Duration::from_secs(5));
+        assert_eq!(query_limit(Some(0.2)), Duration::from_secs(1));
+        assert_eq!(query_limit(Some(1e9)), Duration::from_secs(1800));
+        assert!(timeout_hint("postgres", Duration::from_secs(5)).contains("raise the Timeout"));
+    }
+
+    /// A MySQL `CALL` showed "affected: 0" and lost its procedure's rows: the layout tells a CALL,
+    /// whose closing status is not a statement of its own, from the statements around it.
+    #[test]
+    fn a_mysql_script_is_laid_out_by_statement() {
+        let calls = |q: &str| mysql_script(q).map(|s| s.calls);
+        assert_eq!(calls("CALL p()"), Some(vec![true]));
+        assert_eq!(calls("call p(); select 1;"), Some(vec![true, false]));
+        assert_eq!(
+            calls("INSERT INTO t VALUES (1); SELECT COUNT(*) FROM t"),
+            Some(vec![false, false])
+        );
+        for q in [
+            "SELECT 1;",
+            "SELECT ';SELECT 2' AS x",
+            "SELECT 1; -- done",
+            "SELECT 1 # ; x\n",
+        ] {
+            assert_eq!(calls(q), Some(vec![false]), "{q}");
+        }
+        // a routine's body holds `;` of its own, and EXECUTE may send any number of sets
+        for q in [
+            "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END",
+            "PREPARE s FROM 'CALL p()'; EXECUTE s",
+            "BEGIN NOT ATOMIC SELECT 1; END",
+        ] {
+            assert_eq!(calls(q), None, "{q}");
+        }
+        // a `\` one server setting (NO_BACKSLASH_ESCAPES) reads as an escape and another as text
+        assert_eq!(calls(r"SELECT 'a\';SELECT 2'"), None);
+        let tx = |q: &str| mysql_script(q).unwrap().transaction;
+        assert!(tx("BEGIN; INSERT INTO t VALUES (1); SELECT 1"));
+        assert!(tx("start transaction; delete from t"));
+        assert!(tx("SET autocommit = 0; delete from t"));
+        assert!(!tx("INSERT INTO t VALUES (1); SELECT 1"));
+    }
+
+    #[test]
+    fn a_script_without_a_sure_layout_claims_neither_commit_nor_rollback() {
+        // a routine's body makes the layout unsure; a `transactions` table or a `begin_date`
+        // column says nothing about a transaction
+        let q = "CREATE PROCEDURE p() BEGIN SELECT 1; END; INSERT INTO transactions (begin_date) VALUES (NOW())";
+        assert!(mysql_script(q).is_none());
+        assert_eq!(
+            ran_before_failing(mysql_script(q).map(|s| s.transaction)),
+            RAN_BEFORE_FAILING_UNSURE
+        );
+        assert_eq!(
+            ran_before_failing(Some(true)),
+            RAN_BEFORE_FAILING_IN_TRANSACTION
+        );
+        assert_eq!(ran_before_failing(Some(false)), RAN_BEFORE_FAILING);
+        // a CALL is looked for by word
+        assert!(may_call("PREPARE s FROM 'x'; EXECUTE s"));
+        assert!(may_call("call p()"));
+        for q in [
+            "SELECT callback, recall FROM t; UPDATE executed_at SET n = 1",
+            "UPDATE t SET call_count = 1",
+        ] {
+            assert!(!may_call(q), "{q}");
+        }
+    }
+
+    #[test]
+    fn a_script_note_counts_statements_only_when_sure() {
+        let two = mysql_script("call p(); select 1").unwrap();
+        assert!(script_note(Some(&two), 2, 0)
+            .unwrap()
+            .starts_with("Ran 2 statements; this is the last one's result."));
+        // the server sent another layout than the scan read
+        assert!(script_note(Some(&two), 3, 0)
+            .unwrap()
+            .starts_with("Ran several statements"));
+        assert!(script_note(None, 2, 0)
+            .unwrap()
+            .starts_with("Ran several statements"));
+        let one = mysql_script("CALL p()").unwrap();
+        assert_eq!(script_note(Some(&one), 1, 0), None);
+        assert_eq!(
+            script_note(Some(&one), 1, 2).as_deref(),
+            Some("The procedure returned 2 result sets; this is the last one.")
+        );
+    }
+
+    /// The panel showed "0 rows · Nothing matched" for a `$out`: what it wrote must be told.
+    #[test]
+    fn a_pipeline_that_writes_names_where_and_what() {
+        use mongodb::bson::doc;
+        let out = mongo_write_target(&doc! { "$out": "summary" }).unwrap();
+        assert_eq!(
+            out.outcome(Some(12)),
+            "$out wrote about 12 documents to summary (by the collection's metadata, which MongoDB keeps without counting), replacing what it held"
+        );
+        let other = mongo_write_target(&doc! { "$out": { "db": "rep", "coll": "s" } }).unwrap();
+        assert_eq!(
+            (other.db.as_deref(), other.coll.as_str()),
+            (Some("rep"), "s")
+        );
+        let merge = mongo_write_target(&doc! { "$merge": { "into": "agg", "on": "_id" } }).unwrap();
+        assert!(!merge.replaces);
+        assert!(merge
+            .outcome(Some(1))
+            .starts_with("$merge wrote into agg, which now holds about 1 document ("));
+        // a count that failed still reports the write
+        assert_eq!(
+            other.outcome(None),
+            "$out wrote to rep.s, replacing what it held"
+        );
+        assert!(merge.outcome(None).starts_with("$merge wrote into agg; "));
+        let short = mongo_write_target(&doc! { "$merge": "agg" }).unwrap();
+        assert_eq!(short.coll, "agg");
+        assert!(mongo_write_target(&doc! { "$match": {} }).is_none());
+    }
+
+    /// ClickHouse's INSERT and CREATE answer with an empty body: shown as rows written, not as a
+    /// SELECT that matched nothing.
+    #[tokio::test]
+    async fn a_clickhouse_write_reports_the_rows_it_wrote() {
+        use axum::routing::post;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/",
+            post(|| async {
+                (
+                    [(
+                        "x-clickhouse-summary",
+                        r#"{"read_rows":"0","written_rows":"3","written_bytes":"24"}"#,
+                    )],
+                    "",
+                )
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let out = ch_run(
+            &format!("http://{addr}/"),
+            "INSERT INTO t VALUES (1),(2),(3)",
+            false,
+            QUERY_TIMEOUT,
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!((out.affected, out.columns.len()), (Some(3), 0));
+        assert_eq!(ch_written(None), 0);
+    }
+
+    /// A `SELECT … FORMAT CSV` that matched nothing has an empty body too, and was shown as
+    /// "0 rows affected": the format header ClickHouse sends only for a result tells them apart.
+    #[tokio::test]
+    async fn a_clickhouse_select_with_no_rows_is_not_a_write() {
+        use axum::routing::post;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/",
+            post(|| async {
+                (
+                    [
+                        ("x-clickhouse-format", "CSV"),
+                        (
+                            "x-clickhouse-summary",
+                            r#"{"read_rows":"2","written_rows":"0","result_rows":"0"}"#,
+                        ),
+                    ],
+                    "",
+                )
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let out = ch_run(
+            &format!("http://{addr}/"),
+            "SELECT n FROM t WHERE n > 9 FORMAT CSV",
+            false,
+            QUERY_TIMEOUT,
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!((out.affected, out.row_count), (None, 0));
+    }
+
+    /// MySQL showed the first statement's result of a script and lost the rest: every statement
+    /// runs and the last one's result is shown, as on Postgres.
+    #[tokio::test]
+    #[ignore = "needs MySQL: set CONDUIT_E2E_MYSQL and run with -- --ignored"]
+    async fn a_mysql_script_shows_its_last_statement() {
+        let url = std::env::var("CONDUIT_E2E_MYSQL")
+            .expect("CONDUIT_E2E_MYSQL names the sandbox server (mysql://root:conduit@127.0.0.1:3307/conduit)");
+        let t = format!("conduit_script_{}", uuid::Uuid::new_v4().simple());
+        let run = |q: String| {
+            let url = url.clone();
+            async move { my_run(&url, &q, false).await.ok().unwrap() }
+        };
+        run(format!("CREATE TABLE {t} (n INT)")).await;
+        let two = run(format!(
+            "INSERT INTO {t} VALUES (1); INSERT INTO {t} VALUES (2),(3)"
+        ))
+        .await;
+        assert_eq!(two.affected, Some(2));
+        assert!(two.note.as_deref().unwrap().starts_with("Ran 2 statements"));
+        let counted = run(format!(
+            "INSERT INTO {t} VALUES (4); SELECT COUNT(*) AS c FROM {t}"
+        ))
+        .await;
+        assert_eq!(counted.rows, vec![json!({ "c": 4 })]);
+        // a cut result in the middle is read past, so the last statement is still the one shown
+        let past = run(format!(
+            "SELECT * FROM {t} a, {t} b, {t} c, {t} d, {t} e; SELECT 'last' AS s"
+        ))
+        .await;
+        assert_eq!(past.rows, vec![json!({ "s": "last" })]);
+        // a statement that fails after another ran says the first one's write stays
+        let e = my_run(&url, &format!("INSERT INTO {t} VALUES (5); SELEC 1"), false)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            e.hints.iter().any(|h| h == RAN_BEFORE_FAILING),
+            "{:?}",
+            e.hints
+        );
+        let one = run(format!("SELECT COUNT(*) AS c FROM {t}")).await;
+        assert_eq!(one.rows, vec![json!({ "c": 5 })]);
+        assert!(one.note.is_none());
+
+        // inside a transaction the failed Run's closed connection rolls the write back, and the
+        // hint says so; a failure in the first statement claims nothing ran before it
+        let e = my_run(
+            &url,
+            &format!("BEGIN; INSERT INTO {t} VALUES (6); SELEC 1"),
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            e.hints
+                .iter()
+                .any(|h| h == RAN_BEFORE_FAILING_IN_TRANSACTION),
+            "{:?}",
+            e.hints
+        );
+        let e = my_run(&url, "SELEC 1; SELECT 2", false)
+            .await
+            .err()
+            .unwrap();
+        assert!(!e
+            .hints
+            .iter()
+            .any(|h| h.starts_with("The statements before")));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let kept = run(format!("SELECT COUNT(*) AS c FROM {t}")).await;
+        assert_eq!(kept.rows, vec![json!({ "c": 5 })]);
+
+        // a CALL shows its procedure's rows, not its closing status, and counts as one statement
+        let p = format!("{t}_p");
+        let q = format!("{t}_q");
+        run(format!(
+            "CREATE PROCEDURE {p}() BEGIN SELECT COUNT(*) AS c FROM {t}; END"
+        ))
+        .await;
+        run(format!(
+            "CREATE PROCEDURE {q}() BEGIN SELECT 1 AS a; SELECT 2 AS b; END"
+        ))
+        .await;
+        let called = run(format!("CALL {p}()")).await;
+        assert_eq!(called.rows, vec![json!({ "c": 5 })]);
+        assert!(called.note.is_none(), "{:?}", called.note);
+        let both = run(format!("CALL {q}()")).await;
+        assert_eq!(both.rows, vec![json!({ "b": 2 })]);
+        assert_eq!(
+            both.note.as_deref(),
+            Some("The procedure returned 2 result sets; this is the last one.")
+        );
+        let then = run(format!("CALL {p}(); SELECT 'after' AS s")).await;
+        assert_eq!(then.rows, vec![json!({ "s": "after" })]);
+        assert!(then.note.unwrap().starts_with("Ran 2 statements"));
+        let last = run(format!("INSERT INTO {t} VALUES (7); CALL {p}()")).await;
+        assert_eq!(last.rows, vec![json!({ "c": 6 })]);
+        assert!(last.note.unwrap().starts_with("Ran 2 statements"));
+
+        // the last statement's cut result keeps its cap: the rest is never read (no total)
+        let big = run(format!(
+            "SET @x = 1; SELECT * FROM {t} a, {t} b, {t} c, {t} d, {t} e"
+        ))
+        .await;
+        assert_eq!(
+            (big.rows.len(), big.truncated, big.total),
+            (ROWS_MAX, true, None)
+        );
+        assert!(big.note.unwrap().starts_with("Ran 2 statements"));
+        // a CALL as the last statement keeps the cap too: its big set is not read to its end
+        // before the answer, and the procedure still runs to its end (the write after the big set
+        // lands), as the note says
+        let r = format!("{t}_r");
+        run(format!(
+            "CREATE PROCEDURE {r}() BEGIN SELECT * FROM {t} a, {t} b, {t} c, {t} d, {t} e; SELECT 'never shown' AS s; INSERT INTO {t} VALUES (100); END"
+        ))
+        .await;
+        let called_big = run(format!("CALL {r}()")).await;
+        assert_eq!(
+            (
+                called_big.rows.len(),
+                called_big.truncated,
+                called_big.total
+            ),
+            (ROWS_MAX, true, None)
+        );
+        assert!(
+            called_big
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("result set 1 has more than 500 rows"),
+            "{:?}",
+            called_big.note
+        );
+        assert!(
+            called_big
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("The procedure was not stopped"),
+            "{:?}",
+            called_big.note
+        );
+        let mut landed = false;
+        for _ in 0..100 {
+            let n = run(format!("SELECT COUNT(*) AS c FROM {t} WHERE n = 100")).await;
+            if n.rows == vec![json!({ "c": 1 })] {
+                landed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            landed,
+            "the procedure stopped at the cap: its last write never landed"
+        );
+        run(format!(
+            "DROP PROCEDURE {p}; DROP PROCEDURE {q}; DROP PROCEDURE {r}"
+        ))
+        .await;
+        run(format!("DROP TABLE {t}")).await;
     }
 }
 #[cfg(test)]

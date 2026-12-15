@@ -1,13 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useArmedConfirm } from '../../hooks/useArmedConfirm';
+import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { DateField, MarkdownField, RefChip, useDraft, useLoad } from './ui';
 import { openNotesOf } from './NotesPage';
 import { TopicTools } from './TopicTools';
 import { goTo } from '../../lib/nav';
-import { PRIORITIES, STATUSES, byWord, call, closed, daysOn, dueOf, useChanges, type Attention, type HistoryEntry, type Link, type Status, type Step, type Task, type Topic } from './api';
+import { PRIORITIES, STATUSES, byWord, call, closed, daysOn, dueOf, useChanges, type Attention, type HandoffLine, type HistoryEntry, type Link, type Status, type Step, type Task, type Topic } from './api';
 
-type Show = 'active' | Status | 'all';
-const SHOWS: { id: Show; label: string }[] = [{ id: 'active', label: 'Active' }, ...STATUSES, { id: 'all', label: 'All' }];
+type Show = 'active' | Status | 'overdue' | 'done_week' | 'all';
+const SHOWS: { id: Show; label: string }[] = [{ id: 'active', label: 'Active' }, ...STATUSES, { id: 'overdue', label: 'Overdue' }, { id: 'done_week', label: 'Done this week' }, { id: 'all', label: 'All' }];
+
+/** What the Overview's cards count, read from what the server lists: open work past its due day
+ *  that the user is not still on (snoozed), and work done in the last 7 days. */
+export function matchesShow(t: Task, show: Show, now = new Date()): boolean {
+  if (show === 'overdue') return !closed(t.status) && dueOf(t.due, now)?.level === 'over' && !(t.snoozeUntil && t.snoozeUntil >= daysOn(0, now));
+  if (show === 'done_week') return t.status === 'done' && !!t.closedAt && now.getTime() - Date.parse(t.closedAt) <= 7 * 86_400_000;
+  return true;
+}
 const LS = 'conduit.ai.tasks.view.v1';
 
 /** Where a link can take the user: a Conduit panel by its id, or a web address. */
@@ -31,7 +39,7 @@ function loadView(): { show: Show; topic: string } {
   }
 }
 
-export default function TasksPage({ focus }: { focus?: string | null }) {
+export default function TasksPage({ focus, show }: { focus?: string | null; show?: { show: string; n: number } | null }) {
   const [view, setView] = useState(loadView);
   const [q, setQ] = useState('');
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -46,6 +54,11 @@ export default function TasksPage({ focus }: { focus?: string | null }) {
     setSelected(focus);
     setView((v) => ({ ...v, show: 'all', topic: '' }));
   }, [focus]);
+  // opened from an overview card: on what it counts, every topic
+  useEffect(() => {
+    if (show && SHOWS.some((x) => x.id === show.show)) keepView({ show: show.show as Show, topic: '' });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [show]);
 
   const keepView = (v: typeof view) => {
     setView(v);
@@ -58,12 +71,12 @@ export default function TasksPage({ focus }: { focus?: string | null }) {
 
   const load = async () => {
     const n = ++seq.current;
-    const status = view.show === 'active' ? 'open,in_progress,blocked' : view.show === 'all' ? '' : view.show;
+    const status = view.show === 'active' || view.show === 'overdue' ? 'open,in_progress,blocked' : view.show === 'all' ? '' : view.show === 'done_week' ? 'done' : view.show;
     const qs = new URLSearchParams({ status, topic: view.topic, q: q.trim() });
     try {
       const [ts, tp] = await Promise.all([call<Task[]>('GET', `/tasks?${qs}`), call<Topic[]>('GET', '/tasks/topics')]);
       if (n !== seq.current) return;
-      setTasks(ts);
+      setTasks(ts.filter((t) => matchesShow(t, view.show)));
       setTopics(tp);
       setError('');
       // its topic renamed or deleted meanwhile: every topic again, not a list filtered on nothing
@@ -300,15 +313,24 @@ function TaskRow({
       <input type="checkbox" checked={t.status === 'done'} aria-label={`${t.status === 'done' ? 'Open again' : 'Mark done'}: ${t.title}`} onChange={onToggle} />
       <button type="button" className="task-row-main" aria-current={active || undefined} onClick={onOpen}>
         <span className="task-row-title">
-          {t.priority > 0 && <span className={`prio prio-${t.priority}`} title={`${PRIORITIES[t.priority]} priority`} aria-label={`${PRIORITIES[t.priority]} priority`} />}
+          {/* the dot's place is kept with no priority, so every number starts in one column */}
+          {t.priority > 0 ? <span className={`prio prio-${t.priority}`} title={`${PRIORITIES[t.priority]} priority`} aria-label={`${PRIORITIES[t.priority]} priority`} /> : <span className="prio" aria-hidden="true" />}
           <span className="ref-no">{t.ref}</span>
-          {t.title}
+          <span className="task-row-text" title={t.title}>
+            {t.title}
+          </span>
+          {/* on the title's line: alone on a line of its own it doubled the row */}
+          {t.createdBy === 'assistant' && (
+            <span className="task-ai" title="Added by the AI assistant">
+              AI
+            </span>
+          )}
         </span>
         <span className="task-row-meta">
           {t.status !== 'open' && t.status !== 'done' && <span className={`task-status s-${t.status}`}>{STATUSES.find((s) => s.id === t.status)?.label}</span>}
-          {!closed(t.status) && nextStep(t.handoff) && (
+          {!closed(t.status) && t.next && (
             <span className="task-next" title="The next step, from its handoff">
-              next: {nextStep(t.handoff)}
+              next: {t.next}
             </span>
           )}
           {due && <span className={`task-due due-${due.level}`}>{due.text}</span>}
@@ -328,11 +350,6 @@ function TaskRow({
               #{g}
             </span>
           ))}
-          {t.createdBy === 'assistant' && (
-            <span className="task-ai" title="Added by the AI assistant">
-              AI
-            </span>
-          )}
           {!t.aiMayEdit && (
             <span className="faint" title="The AI assistant may not change it without asking">
               locked
@@ -382,6 +399,36 @@ function TaskDetail({
   const resolutionRef = useRef<HTMLTextAreaElement>(null);
   const del = useArmedConfirm();
   const clearHistory = useArmedConfirm();
+  // with sub-tasks, Delete asks which way: the question stays until it is answered, cancelled,
+  // or left (Esc, a press elsewhere, or Tab taking the focus elsewhere), its first answer focused
+  const [askDelete, setAskDelete] = useState(false);
+  const askRef = useRef<HTMLDivElement>(null);
+  const askToggleRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!askDelete) return;
+    askRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
+    // not on blur: WebKit (the app's window on macOS) does not focus a button that is pressed, so
+    // the focus leaves the group for the page as the press starts, and closing on that would take
+    // the buttons away before the click lands on them
+    const inside = (n: EventTarget | null) => n instanceof Node && (!!askRef.current?.contains(n) || !!askToggleRef.current?.contains(n));
+    const press = (e: PointerEvent) => !inside(e.target) && setAskDelete(false);
+    const focus = (e: FocusEvent) => !inside(e.target) && setAskDelete(false);
+    // Esc on the document too: after a press in the group WebKit leaves the focus on the page,
+    // where the group would never hear the key; taken before anything else that reads Esc
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || !(inside(e.target) || e.target === document.body || e.target === document.documentElement)) return;
+      e.stopPropagation();
+      setAskDelete(false);
+    };
+    document.addEventListener('pointerdown', press, true);
+    document.addEventListener('focusin', focus);
+    document.addEventListener('keydown', key, true);
+    return () => {
+      document.removeEventListener('pointerdown', press, true);
+      document.removeEventListener('focusin', focus);
+      document.removeEventListener('keydown', key, true);
+    };
+  }, [askDelete]);
 
   const save = async (change: Partial<Record<string, unknown>>) => {
     setLocal((l) => ({ ...l, ...(change as Partial<Task>) }));
@@ -468,12 +515,15 @@ function TaskDetail({
           </span>
         )}
         <button
+          ref={askToggleRef}
           type="button"
-          className={`btn-ghost btn-sm btn-danger ${del.showsArmed('d') ? 'btn-on' : ''}`}
+          className={`btn-ghost btn-sm btn-danger ${del.showsArmed('d') || askDelete ? 'btn-on' : ''}`}
+          aria-expanded={t.subTotal > 0 ? askDelete : undefined}
+          onBlur={del.disarm}
           onClick={async () => {
-            if (!del.isArmed('d')) return del.arm('d');
             // with sub-tasks, which way is asked below
-            if (t.subTotal > 0) return;
+            if (t.subTotal > 0) return setAskDelete(!askDelete);
+            if (!del.isArmed('d')) return del.arm('d');
             try {
               await call('DELETE', `/tasks/${t.id}`);
               onDeleted();
@@ -482,11 +532,16 @@ function TaskDetail({
             }
           }}
         >
-          {del.showsArmed('d') ? (t.subTotal > 0 ? 'Delete…' : 'Click again to delete') : 'Delete'}
+          {t.subTotal > 0 ? 'Delete…' : del.showsArmed('d') ? confirmLabel('delete it') : 'Delete'}
         </button>
       </div>
-      {del.showsArmed('d') && t.subTotal > 0 && (
-        <div className="status warn task-ask" role="status">
+      {askDelete && t.subTotal > 0 && (
+        <div
+          ref={askRef}
+          className="status warn task-ask"
+          role="group"
+          aria-label="Delete it with its sub-tasks?"
+        >
           <span className="grow">
             It has {t.subTotal === 1 ? '1 sub-task' : `${t.subTotal} sub-tasks`}. Delete {t.subTotal === 1 ? 'it' : 'them'} too, or keep {t.subTotal === 1 ? 'it as a task' : 'them as tasks'} of {t.subTotal === 1 ? 'its' : 'their'} own?
           </span>
@@ -507,6 +562,9 @@ function TaskDetail({
               {how === 'delete' ? `Delete with ${t.subTotal === 1 ? 'it' : `all ${t.subTotal}`}` : `Keep ${t.subTotal === 1 ? 'it' : 'them'}`}
             </button>
           ))}
+          <button type="button" className="btn-ghost btn-sm" onClick={() => setAskDelete(false)}>
+            Cancel
+          </button>
         </div>
       )}
       <textarea className="task-title-input" aria-label="Title" rows={1} {...title} onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), (e.target as HTMLTextAreaElement).blur())} />
@@ -668,6 +726,7 @@ function TaskDetail({
         rows={5}
         placeholder={'What is done, the next step (Next: …), files, branch: written as the work goes, so any session can pick it up'}
       />
+      {t.handoffLines > 0 && <HandoffLog t={t} onError={setError} />}
       <label htmlFor="task-details">Details</label>
       <MarkdownField id="task-details" label="Details" value={t.details} save={(v) => save({ details: v })} rows={5} placeholder="Context, and what done looks like" />
 
@@ -815,17 +874,73 @@ function TaskDetail({
             <button
               type="button"
               className={`btn-ghost btn-sm btn-danger ${clearHistory.showsArmed('h') ? 'btn-on' : ''}`}
+              onBlur={clearHistory.disarm}
               onClick={async () => {
                 if (!clearHistory.isArmed('h')) return clearHistory.arm('h');
                 await call('DELETE', `/tasks/${t.id}/history`).catch((e) => setError((e as Error).message));
                 void loadHistory();
               }}
             >
-              {clearHistory.showsArmed('h') ? `Click again to delete ${history.length}` : 'Delete all history'}
+              {clearHistory.showsArmed('h') ? confirmLabel(`delete all ${history.length} entries`) : 'Delete all history'}
             </button>
           </>
         )}
       </details>
+    </div>
+  );
+}
+
+/** What a line Conduit noted says it is. */
+const HANDOFF_KINDS: Record<HandoffLine['kind'], { label: string; tone: string } | undefined> = {
+  note: undefined,
+  interrupted: { label: 'Cut off', tone: 'warn' },
+  compact: { label: 'Compacted', tone: '' },
+  cleared: { label: 'Cleared', tone: '' },
+  ended: { label: 'Ended', tone: '' },
+};
+
+/** A task's handoff log under its handoff: the lines writers added (each session its own, none
+ *  overwriting another's) and those Conduit noted when a session was cut off, compacted or
+ *  ended. The latest few, and all of them on asking. */
+function HandoffLog({ t, onError }: { t: Task; onError: (e: string) => void }) {
+  const [all, setAll] = useState<HandoffLine[] | null>(null);
+  // a new line (a session wrote one, or was cut off): the whole list is read again when shown
+  useEffect(() => setAll(null), [t.id, t.handoffLines, t.handoffLog[0]?.id]);
+  const lines = all ?? t.handoffLog;
+  const more = t.handoffLines - lines.length;
+  return (
+    <div className="handoff-log">
+      <ul className="handoff-log-list" aria-label="Handoff log">
+        {lines.map((l) => {
+          const kind = HANDOFF_KINDS[l.kind];
+          return (
+            <li key={l.id}>
+              <span className="faint mono" title={new Date(l.at).toLocaleString()}>
+                {when(l.at)}
+              </span>
+              <span>
+                {kind && <span className={`pill ${kind.tone} handoff-kind`}>{kind.label}</span>}
+                <b>{l.by === 'conduit' ? 'Conduit' : byWord(l.by)}</b>
+                {l.who && <span className="faint"> · {l.who}</span>}
+                <span className="handoff-text">{l.text}</span>
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+      {more > 0 && (
+        <button
+          type="button"
+          className="btn-ghost btn-sm"
+          onClick={() =>
+            void call<HandoffLine[]>('GET', `/tasks/${t.id}/handoffs`)
+              .then(setAll)
+              .catch((e) => onError((e as Error).message))
+          }
+        >
+          Show all {t.handoffLines} lines
+        </button>
+      )}
     </div>
   );
 }
@@ -942,10 +1057,3 @@ function LinksEditor({ links, onChange }: { links: Link[]; onChange: (links: Lin
 /** Tasks in the order they were added: T2 before T10. */
 const byRef = (a: Task, b: Task) => Number(a.ref.slice(1)) - Number(b.ref.slice(1));
 
-/** The next step a handoff names: its line saying Next (or 下一步), else its first line. */
-function nextStep(handoff: string): string {
-  const lines = handoff.split('\n').map((l) => l.trim()).filter(Boolean);
-  const bare = (l: string) => l.replace(/^[#>*\-\s]+/, '').replace(/\*\*/g, '');
-  const line = lines.find((l) => /^(next|下一步)/i.test(bare(l))) ?? lines[0] ?? '';
-  return bare(line).replace(/^(next|下一步)\s*[:：]\s*/i, '');
-}

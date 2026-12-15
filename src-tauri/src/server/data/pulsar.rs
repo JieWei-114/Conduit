@@ -14,7 +14,7 @@ use pulsar::{consumer::InitialPosition, producer, Authentication, Pulsar, SubTyp
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::broker_payload::{bytes_view, ProtoAsk, ProtoDecoder};
+use super::broker_payload::{broker_targets, bytes_view, unless_refused, ProtoAsk, ProtoDecoder};
 use crate::server::ai::mask::MASK;
 use crate::server::attempt::{chain, describe, failure, redact_url, Attempt, Reply};
 
@@ -345,7 +345,7 @@ async fn admin_call(
     let headers: HashMap<String, String> = resp
         .headers()
         .iter()
-        .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+        .map(|(k, v)| (k.as_str().to_string(), header_text(v.as_bytes())))
         .collect();
     let body = match resp.bytes().await {
         Ok(b) => b.to_vec(),
@@ -368,7 +368,7 @@ async fn admin_call(
         bytes: body.len(),
     });
     if !(200..300).contains(&status) {
-        let message = format!("HTTP {status}: {}", snip(&text, 300));
+        let message = format!("HTTP {status}: {}", admin_reason(&text));
         let error = plain_error(
             "http",
             "http",
@@ -725,10 +725,11 @@ fn split_batch(
 fn peek_entry(pos: i64, headers: &HashMap<String, String>, body: &[u8]) -> Vec<Value> {
     let h = |k: &str| headers.get(k).cloned();
     let mut props = serde_json::Map::new();
-    if let Some(Value::Object(m)) =
-        h("x-pulsar-properties").and_then(|s| serde_json::from_str(&s).ok())
-    {
-        props = m;
+    // the admin API sends them as one JSON object in `X-Pulsar-PROPERTY` (older brokers: plural)
+    for name in ["x-pulsar-property", "x-pulsar-properties"] {
+        if let Some(Value::Object(m)) = h(name).and_then(|s| serde_json::from_str(&s).ok()) {
+            props.extend(m);
+        }
     }
     for (k, v) in headers {
         if let Some(name) = k.strip_prefix("x-pulsar-property-") {
@@ -810,27 +811,129 @@ fn repeats(read: &[Value], m: &Value) -> bool {
         .is_some_and(|id| read.iter().any(|r| r["messageId"].as_str() == Some(id)))
 }
 
-/// Why a peek ended before `wanted` messages, once `got` were read.
+/// Why a peek ended before `wanted` messages, once `got` were read: a failure that is not the end
+/// of the topic.
 fn stopped_early(got: usize, wanted: i64, failed_pos: i64, error: &str) -> String {
-    format!("Stopped after {got} of {wanted}: message #{failed_pos} could not be read ({error}). Past the end of the retained messages this is expected.")
+    format!("Stopped after {got} of {wanted}: message #{failed_pos} could not be read ({error}).")
+}
+
+/// A header value as text: UTF-8 when it is, otherwise Latin-1, the charset the broker's HTTP
+/// server writes (so one byte outside ASCII does not lose the whole header).
+fn header_text(b: &[u8]) -> String {
+    match std::str::from_utf8(b) {
+        Ok(s) => s.to_string(),
+        Err(_) => b.iter().map(|&c| c as char).collect(),
+    }
+}
+
+/// Whether an examinemessage refusal at `position` (1 is the first message from the start asked
+/// for) means it is past the retained messages: 412 when the topic holds none, and BookKeeper's
+/// "Incorrect parameter input error code: -14" when it holds fewer than the position asked for,
+/// which can only be past a first message. Any other ledger failure (a fenced ledger, too few
+/// bookies) is a real error, not the end.
+fn past_the_end(status: Option<u64>, error: &str, position: i64) -> bool {
+    match status {
+        Some(412) => true,
+        Some(500) if position > 1 => {
+            let e = error.to_ascii_lowercase();
+            e.contains("error code: -14") || e.contains("incorrect parameter input")
+        }
+        _ => false,
+    }
+}
+
+/// The note a peek adds when a property value it shows may have lost characters: the admin API
+/// hands a message's properties over in an HTTP header, and the broker writes every character
+/// outside Latin-1 there as a space (a batch's properties come in its body, exactly). Only when a
+/// value has spaces text seldom has: at its start or end, or two in a row (a Chinese word is a
+/// space per character), so `hello world` adds no note. A single such character between two
+/// others reads as an ordinary space and is not told.
+fn header_properties_note(messages: &[Value]) -> Option<String> {
+    let odd = |s: &str| s.starts_with(' ') || s.ends_with(' ') || s.contains("  ");
+    let suspect = messages.iter().any(|m| {
+        m.get("batchIndex").is_none()
+            && m["properties"]
+                .as_object()
+                .is_some_and(|p| p.values().any(|v| v.as_str().is_some_and(odd)))
+    });
+    suspect.then(|| {
+        "A peek reads properties from the admin API's HTTP headers, where the broker turns characters outside Latin-1 (Chinese, emoji) into spaces: Consume shows them exactly.".to_string()
+    })
+}
+
+/// A peek's note: what it found when that was fewer than asked, then any caveat about its
+/// properties.
+fn peek_note(fewer: Option<String>, messages: &[Value]) -> Option<String> {
+    let parts: Vec<String> = fewer
+        .into_iter()
+        .chain(header_properties_note(messages))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// What a peek that found fewer messages than asked says: all there are, shown.
+fn fewer_than_asked(got: usize, wanted: i64, position: &str, partitions: u32) -> String {
+    let across = if partitions > 0 {
+        format!(" across its {partitions} partitions")
+    } else {
+        String::new()
+    };
+    let held = match got {
+        0 => "No messages are retained".to_string(),
+        1 => "Only 1 message is retained".to_string(),
+        n => format!("Only {n} messages are retained"),
+    };
+    format!("{held}{across}, fewer than the {wanted} asked: every one from the {position} end is shown.")
+}
+
+/// An admin API refusal as a person reads it: the `reason` of its JSON body, and of a Java
+/// exception only its message, not the stack trace the broker puts in.
+fn admin_reason(text: &str) -> String {
+    let reason = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v["reason"].as_str().map(str::to_string))
+        .unwrap_or_else(|| text.to_string());
+    if let Some(line) = reason
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Message:"))
+    {
+        return line.trim().to_string();
+    }
+    let first = reason
+        .split("Stacktrace:")
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches("--- An unexpected error occurred in the server ---")
+        .trim();
+    snip(first, 300)
 }
 
 /// The most partitions of a partitioned topic one peek reads.
 const PEEK_PARTITIONS_MAX: u32 = 32;
 
-/// Up to `n` entries of one (non-partitioned, or one part of a partitioned) topic from
-/// `position`, each split into its messages; a warning when it stopped early.
-async fn peek_one(
-    admin: &Admin,
-    topic: &str,
-    position: &str,
-    n: i64,
-) -> Result<(Vec<Value>, Option<String>, Value), Value> {
+/// What one topic (or one part of a partitioned one) gave a peek: its messages, a warning when a
+/// failure (not the end of the topic) stopped it early, and the record of its last call.
+struct Peeked {
+    messages: Vec<Value>,
+    warning: Option<String>,
+    log: Value,
+}
+
+/// Up to `n` messages of one (non-partitioned, or one part of a partitioned) topic from
+/// `position`: entries are read one by one and split into their messages (a batch entry holds
+/// several) until `n` are in hand. Reaching the end of what the topic retains is not an error: it
+/// holds fewer than `n`.
+async fn peek_one(admin: &Admin, topic: &str, position: &str, n: i64) -> Result<Peeked, Value> {
     let mut messages: Vec<Value> = Vec::new();
     let mut warning: Option<String> = None;
     let mut log = Value::Null;
-    let mut entries = 0;
+    let wanted = n.max(0) as usize;
+    // every entry holds at least one message, so `n` entries are always enough
     for i in 1..=n {
+        if messages.len() >= wanted {
+            break;
+        }
         let path = format!(
             "/admin/v2/{}/examinemessage?initialPosition={}&messagePosition={}",
             topic_path(topic),
@@ -844,25 +947,86 @@ async fn peek_one(
                     break;
                 }
                 messages.extend(ms);
-                entries += 1;
                 log = r.log;
             }
             Err(f) => {
-                if messages.is_empty() {
+                let error = f["error"].as_str().unwrap_or("");
+                let end = past_the_end(f["log"]["response"]["status"].as_u64(), error, i);
+                if messages.is_empty() && !end {
                     return Err(f);
                 }
-                warning = Some(stopped_early(
-                    entries,
-                    n,
-                    i,
-                    f["error"].as_str().unwrap_or(""),
-                ));
-                log = f["log"].clone();
+                // the end of the topic keeps the record of the last message read: the refusal
+                // that marks it (a broker stack trace) explains nothing
+                if !end {
+                    warning = Some(stopped_early(messages.len(), n, i, error));
+                    log = f["log"].clone();
+                }
                 break;
             }
         }
     }
-    Ok((messages, warning, log))
+    messages.truncate(wanted);
+    Ok(Peeked {
+        messages,
+        warning,
+        log,
+    })
+}
+
+/// A partitioned topic's peek put together from each part's: the newest (or, from `earliest`,
+/// oldest) `n` messages of them all, tagged with their partition. A part that does not exist yet
+/// (404: no producer has written to it) holds nothing; any other failure of a part, or one that
+/// stopped early, is a warning, and then no note claims every retained message is shown.
+fn merge_parts(
+    got: Vec<(u32, Result<Peeked, Value>)>,
+    n: i64,
+    position: &str,
+    parts: u32,
+    read: u32,
+) -> (Vec<Value>, Option<String>, Option<String>, Value) {
+    let mut all: Vec<Value> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut log = Value::Null;
+    for (i, got) in got {
+        match got {
+            Ok(p) => {
+                all.extend(p.messages.into_iter().map(|mut m| {
+                    m["partition"] = json!(i);
+                    m
+                }));
+                if let Some(w) = p.warning {
+                    warnings.push(format!("partition {i}: {w}"));
+                }
+                log = p.log;
+            }
+            Err(f) if f["log"]["response"]["status"].as_u64() == Some(404) => {}
+            Err(f) => warnings.push(format!(
+                "partition {i}: {}",
+                f["error"].as_str().unwrap_or("could not be read")
+            )),
+        }
+    }
+    let newest_first = position != "earliest";
+    all.sort_by(|a, b| {
+        let t = |m: &Value| m["publishTime"].as_str().unwrap_or("").to_string();
+        if newest_first {
+            t(b).cmp(&t(a))
+        } else {
+            t(a).cmp(&t(b))
+        }
+    });
+    let found = all.len();
+    all.truncate(n.max(0) as usize);
+    if parts > read {
+        warnings.push(format!(
+            "only the first {read} of its {parts} partitions were read"
+        ));
+    }
+    let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+    let fewer = (warning.is_none() && (found as i64) < n)
+        .then(|| fewer_than_asked(found, n, position, parts));
+    let note = peek_note(fewer, &all);
+    (all, warning, note, log)
 }
 
 async fn peek(Json(b): Json<PeekReq>) -> Json<Value> {
@@ -889,9 +1053,15 @@ async fn peek(Json(b): Json<PeekReq>) -> Json<Value> {
     };
     if parts == 0 {
         return match peek_one(&admin, &b.topic, &position, n).await {
-            Ok((messages, warning, log)) => Json(
-                json!({ "ok": true, "messages": messages, "warning": warning, "position": position, "log": log }),
-            ),
+            Ok(p) => {
+                // fewer than asked is what the topic holds, not a failure: a note, not a warning
+                let fewer = (p.warning.is_none() && (p.messages.len() as i64) < n)
+                    .then(|| fewer_than_asked(p.messages.len(), n, &position, 0));
+                let note = peek_note(fewer, &p.messages);
+                Json(
+                    json!({ "ok": true, "messages": p.messages, "warning": p.warning, "note": note, "position": position, "log": p.log }),
+                )
+            }
             Err(f) => Json(f),
         };
     }
@@ -903,49 +1073,10 @@ async fn peek(Json(b): Json<PeekReq>) -> Json<Value> {
         let (admin, position) = (&admin, position.as_str());
         async move { (i, peek_one(admin, &part, position, n).await) }
     });
-    let mut all: Vec<Value> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-    let mut log = Value::Null;
-    for (i, got) in futures_util::future::join_all(looks).await {
-        match got {
-            Ok((ms, w, l)) => {
-                all.extend(ms.into_iter().map(|mut m| {
-                    m["partition"] = json!(i);
-                    m
-                }));
-                if let Some(w) = w {
-                    warnings.push(format!("partition {i}: {w}"));
-                }
-                log = l;
-            }
-            // an empty part answers 404 or the like: nothing to show from it
-            Err(f) => warnings.push(format!(
-                "partition {i}: {}",
-                f["error"].as_str().unwrap_or("could not be read")
-            )),
-        }
-    }
-    let newest_first = position != "earliest";
-    all.sort_by(|a, b| {
-        let t = |m: &Value| m["publishTime"].as_str().unwrap_or("").to_string();
-        if newest_first {
-            t(b).cmp(&t(a))
-        } else {
-            t(a).cmp(&t(b))
-        }
-    });
-    all.truncate(n as usize);
-    if parts > read {
-        warnings.push(format!(
-            "only the first {read} of its {parts} partitions were read"
-        ));
-    }
-    // a part with nothing in it is no news when others had messages
-    let warning = (all.is_empty() || parts > read)
-        .then(|| warnings.join("; "))
-        .filter(|w| !w.is_empty());
+    let got = futures_util::future::join_all(looks).await;
+    let (all, warning, note, log) = merge_parts(got, n, &position, parts, read);
     Json(
-        json!({ "ok": true, "messages": all, "warning": warning, "position": position, "partitions": parts, "log": log }),
+        json!({ "ok": true, "messages": all, "warning": warning, "note": note, "position": position, "partitions": parts, "log": log }),
     )
 }
 
@@ -1012,10 +1143,51 @@ fn oauth_credentials_url(client_id: &str, client_secret: &str, issuer_url: &str)
 }
 
 /// A connected client, or where it stopped (`connect` or `timeout`) and the cause chain of why.
+/// Why a service URL cannot be a broker's, before anything is sent: the client would only say
+/// "error looking up URL".
+fn service_url_problem(url: &str) -> Option<String> {
+    let u = url.trim();
+    if u.is_empty() {
+        return Some("Enter the service URL first, e.g. pulsar://localhost:6650.".into());
+    }
+    let Some((scheme, rest)) = u.split_once("://") else {
+        return Some(format!("\"{u}\" is not a service URL: it starts with pulsar:// or pulsar+ssl://, e.g. pulsar://localhost:6650."));
+    };
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "pulsar" | "pulsar+ssl"
+    ) {
+        return Some(format!("A service URL starts with pulsar:// or pulsar+ssl://, not {scheme}://. The admin API's http:// address goes in Admin URL."));
+    }
+    if broker_targets(rest, 6650).is_empty() {
+        return Some(format!("\"{u}\" names no host it can read: use pulsar://host:6650 (several: pulsar://a:6650,b:6650)."));
+    }
+    None
+}
+
+/// Whether a failure stopped before anything went out (a bad URL, an unreadable CA file).
+fn not_sent_stage(stage: &str) -> bool {
+    stage == "config"
+}
+
 async fn build_client(
     conn: &ConnConfig,
 ) -> Result<Pulsar<TokioExecutor>, (&'static str, Vec<String>)> {
-    let mut builder = Pulsar::builder(conn.service_url.clone(), TokioExecutor);
+    if let Some(why) = service_url_problem(&conn.service_url) {
+        return Err(("config", vec![why]));
+    }
+    let default_port = if conn
+        .service_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("pulsar+ssl")
+    {
+        6651
+    } else {
+        6650
+    };
+    let targets = broker_targets(&conn.service_url, default_port);
+    let mut builder = Pulsar::builder(conn.service_url.trim().to_string(), TokioExecutor);
     match conn.auth_type.as_str() {
         "token" => {
             if let Some(t) = conn.token.clone().filter(|s| !s.is_empty()) {
@@ -1055,9 +1227,11 @@ async fn build_client(
             .with_allow_insecure_connection(true)
             .with_tls_hostname_verification_enabled(false);
     }
-    match tokio::time::timeout(CONNECT_TIMEOUT, builder.build()).await {
-        Ok(Ok(client)) => Ok(client),
-        Ok(Err(e)) => Err(("connect", chain(&e))),
+    // a refused port is said at once: the client would retry it until the timeout
+    match tokio::time::timeout(CONNECT_TIMEOUT, unless_refused(targets, builder.build())).await {
+        Ok(Ok(Ok(client))) => Ok(client),
+        Ok(Ok(Err(e))) => Err(("connect", chain(&e))),
+        Ok(Err(refused)) => Err(("connect", refused)),
         Err(_) => Err(("timeout", vec![connect_timed_out("the broker")])),
     }
 }
@@ -1188,6 +1362,10 @@ async fn produce(Json(b): Json<ProduceReq>) -> Json<Value> {
                 "durationMs": attempt.elapsed_ms(),
                 "log": log,
             }))
+        }
+        Ok(Err((stage, chain))) if not_sent_stage(stage) => {
+            let (error, log) = attempt.not_sent(stage, &chain.join(": "));
+            Json(failure(error, log, attempt.elapsed_ms()))
         }
         Ok(Err((stage, chain))) => {
             // the connect step has its own, shorter limit
@@ -1490,6 +1668,10 @@ async fn consume(
         };
         let client = match build_client(&conn).await {
             Ok(c) => c,
+            Err((stage, chain)) if not_sent_stage(stage) => {
+                yield Ok(Event::default().event("error").data(failure(attempt.not_sent(stage, &chain.join(": ")))));
+                return;
+            }
             Err((stage, chain)) => {
                 let timed_out = stage == "timeout";
                 yield Ok(Event::default().event("error").data(failure(attempt.failed_with(stage, chain, timed_out, connect_ms).await)));
@@ -1639,6 +1821,220 @@ mod tests {
             w.contains("2 of 5") && w.contains("#3") && w.contains("HTTP 404"),
             "{w}"
         );
+    }
+
+    /// What a Pulsar 3 broker answers (seen against the sandbox): the properties in one
+    /// `X-Pulsar-PROPERTY` JSON header, past the end a 500 with a Java stack trace, and 412 on an
+    /// empty topic.
+    #[test]
+    fn a_peeked_message_has_the_properties_consume_shows() {
+        let headers: HashMap<String, String> = [
+            ("x-pulsar-message-id", "271:0"),
+            ("x-pulsar-property", "{\"k\":\"v\",\"trace\":\"t1\"}"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let m = &peek_entry(1, &headers, b"a")[0];
+        assert_eq!(m["properties"]["k"], "v");
+        assert_eq!(m["properties"]["trace"], "t1");
+    }
+
+    #[test]
+    fn a_peek_past_the_last_message_is_the_end_not_a_stack_trace() {
+        let body = "{\"reason\":\"\\n --- An unexpected error occurred in the server ---\\n\\nMessage: Incorrect parameter input error code: -14\\n\\nStacktrace:\\n\\norg.apache.bookkeeper.mledger.ManagedLedgerException: Incorrect parameter input error code: -14\\n\"}";
+        let reason = admin_reason(body);
+        assert_eq!(reason, "Incorrect parameter input error code: -14");
+        assert!(past_the_end(Some(500), &format!("HTTP 500: {reason}"), 3));
+        assert!(past_the_end(
+            Some(412),
+            "HTTP 412: Could not examine messages due to the total message is zero",
+            1
+        ));
+        // a refusal that is not about the end is still an error
+        assert!(!past_the_end(Some(401), "HTTP 401: Unauthorized", 2));
+        assert!(!past_the_end(Some(500), "HTTP 500: Internal error", 2));
+        // a storage failure is a ManagedLedgerException too, and not the end
+        assert!(!past_the_end(
+            Some(500),
+            "HTTP 500: org.apache.bookkeeper.mledger.ManagedLedgerException$ManagedLedgerFencedException",
+            2
+        ));
+        assert!(!past_the_end(
+            Some(500),
+            "HTTP 500: ManagedLedgerException: Not enough non-faulty bookies available",
+            2
+        ));
+        // the first message cannot be past the end: -14 there is a failure to say
+        assert!(!past_the_end(Some(500), &format!("HTTP 500: {reason}"), 1));
+        let w = fewer_than_asked(2, 5, "latest", 0);
+        assert_eq!(
+            w,
+            "Only 2 messages are retained, fewer than the 5 asked: every one from the latest end is shown."
+        );
+        assert!(fewer_than_asked(1, 5, "earliest", 3)
+            .starts_with("Only 1 message is retained across its 3 partitions"));
+        assert!(!w.contains("Stacktrace"));
+        assert_eq!(
+            admin_reason("{\"reason\":\"Topic not found\"}"),
+            "Topic not found"
+        );
+    }
+
+    fn peeked(n: usize, at: &str) -> Peeked {
+        Peeked {
+            messages: (0..n)
+                .map(|i| json!({ "publishTime": format!("{at}{i}"), "properties": {} }))
+                .collect(),
+            warning: None,
+            log: Value::Null,
+        }
+    }
+
+    fn refused(status: u64, error: &str) -> Value {
+        json!({ "ok": false, "error": error, "log": { "response": { "status": status } } })
+    }
+
+    /// One partition failing is said, and then the peek does not claim it showed every retained
+    /// message; a partition no producer has made yet (404) holds nothing and is no warning.
+    #[test]
+    fn a_partition_that_failed_is_never_called_complete() {
+        let (all, warning, note, _) = merge_parts(
+            vec![
+                (0, Ok(peeked(1, "a"))),
+                (1, Err(refused(401, "HTTP 401: Unauthorized"))),
+            ],
+            5,
+            "latest",
+            2,
+            2,
+        );
+        assert_eq!(all.len(), 1);
+        assert_eq!(
+            warning.as_deref(),
+            Some("partition 1: HTTP 401: Unauthorized")
+        );
+        assert_eq!(note, None);
+        // a part that stopped early is a warning too
+        let mut early = peeked(1, "b");
+        early.warning = Some(stopped_early(1, 5, 2, "HTTP 500: bookies"));
+        let (_, warning, note, _) = merge_parts(
+            vec![(0, Ok(peeked(1, "a"))), (1, Ok(early))],
+            5,
+            "latest",
+            2,
+            2,
+        );
+        assert!(warning
+            .unwrap()
+            .starts_with("partition 1: Stopped after 1 of 5"));
+        assert_eq!(note, None);
+        // a missing part is empty: the rest is all there is
+        let (all, warning, note, _) = merge_parts(
+            vec![
+                (0, Ok(peeked(2, "a"))),
+                (1, Err(refused(404, "HTTP 404: Topic not found"))),
+            ],
+            5,
+            "latest",
+            2,
+            2,
+        );
+        assert_eq!((all.len(), warning), (2, None));
+        assert!(note
+            .unwrap()
+            .starts_with("Only 2 messages are retained across its 2 partitions"));
+        // the newest n of all parts are kept, newest first
+        let (all, _, note, _) = merge_parts(
+            vec![(0, Ok(peeked(3, "a"))), (1, Ok(peeked(3, "b")))],
+            4,
+            "latest",
+            2,
+            2,
+        );
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0]["publishTime"], "b2");
+        assert_eq!(note, None);
+    }
+
+    /// "Fewer than asked" counts messages: a batch entry holds several, so one entry of ten
+    /// is not "only 1 message".
+    #[test]
+    fn fewer_than_asked_counts_messages_not_entries() {
+        let headers: HashMap<String, String> = [("x-pulsar-num-batch-message", "3")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let mut body = Vec::new();
+        for p in [b"a", b"b", b"c"] {
+            use prost::Message as _;
+            let meta = pulsar::message::proto::SingleMessageMetadata {
+                payload_size: 1,
+                ..Default::default()
+            };
+            let m = meta.encode_to_vec();
+            body.extend((m.len() as u32).to_be_bytes());
+            body.extend(m);
+            body.extend(p);
+        }
+        let ms = peek_entry(1, &headers, &body);
+        assert_eq!(ms.len(), 3);
+        let p = Peeked {
+            messages: ms,
+            warning: None,
+            log: Value::Null,
+        };
+        let (all, _, note, _) = merge_parts(vec![(0, Ok(p))], 5, "latest", 1, 1);
+        assert_eq!(all.len(), 3);
+        assert!(note.unwrap().starts_with("Only 3 messages are retained"));
+    }
+
+    /// The broker writes a property value outside Latin-1 as spaces in the header a peek reads:
+    /// the peek says so, and a header byte outside ASCII does not lose the whole header.
+    #[test]
+    fn a_peek_warns_that_header_properties_may_have_lost_characters() {
+        let headers: HashMap<String, String> = [
+            ("x-pulsar-message-id", "348:0"),
+            ("x-pulsar-property", "{\"a\":\"b\",\"zh\":\"  \"}"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let ms = peek_entry(1, &headers, b"a");
+        let note = peek_note(None, &ms).unwrap();
+        assert!(note.contains("Consume shows them exactly"), "{note}");
+        // ordinary text with a space in it is no sign of lost characters
+        for props in ["{\"a\":\"b\"}", "{\"greeting\":\"hello world\"}"] {
+            let plain: HashMap<String, String> =
+                [("x-pulsar-property".to_string(), props.to_string())].into();
+            assert_eq!(
+                peek_note(None, &peek_entry(1, &plain, b"a")),
+                None,
+                "{props}"
+            );
+        }
+        let lost: HashMap<String, String> = [(
+            "x-pulsar-property".to_string(),
+            "{\"city\":\"  100\"}".to_string(),
+        )]
+        .into();
+        assert!(peek_note(None, &peek_entry(1, &lost, b"a")).is_some());
+        assert_eq!(header_text("caf\u{e9}".as_bytes()), "caf\u{e9}");
+        assert_eq!(header_text(&[b'c', b'a', b'f', 0xe9]), "caf\u{e9}");
+    }
+
+    #[test]
+    fn a_service_url_without_its_scheme_says_which_it_needs() {
+        let bad = service_url_problem("notaurl").unwrap();
+        assert!(
+            bad.contains("pulsar://") && bad.contains("pulsar+ssl://"),
+            "{bad}"
+        );
+        let http = service_url_problem("http://localhost:8080").unwrap();
+        assert!(http.contains("Admin URL"), "{http}");
+        assert!(service_url_problem("pulsar://").is_some());
+        assert!(service_url_problem("pulsar://localhost:6650").is_none());
+        assert!(service_url_problem(" pulsar+ssl://a:6651,b:6651 ").is_none());
     }
 
     #[test]
@@ -1953,6 +2349,24 @@ mod tests {
                 .unwrap();
             let (found, _) = waiting.await.unwrap().unwrap();
             assert_eq!(found.expect(name)["payload"], body, "{name}");
+            let _ = producer.close().await;
         }
+        // nothing left on the sandbox: the topic goes through the admin API (port 8080)
+        let admin = url
+            .replace("pulsar://", "http://")
+            .rsplit_once(':')
+            .map(|(h, _)| format!("{h}:8080"))
+            .unwrap();
+        let path = topic.replace("persistent://", "persistent/");
+        let gone = reqwest::Client::new()
+            .delete(format!("{admin}/admin/v2/{path}?force=true"))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            gone.status().is_success(),
+            "the topic was left behind: {}",
+            gone.status()
+        );
     }
 }

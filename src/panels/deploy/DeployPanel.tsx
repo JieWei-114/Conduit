@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { SaveAs } from '../../components/SaveAs';
 import { useFlash } from '../../hooks/useFlash';
-import { useArmedConfirm } from '../../hooks/useArmedConfirm';
+import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { SecretField } from '../../components/SecretField';
 import { AiReadToggle, Empty, PanelHead, Section } from '../../components/ui';
 import { BLANK_TARGET, ConfirmChange, KubeFields, StateText, looksProd, post, targetProd, type KubeTarget } from '../../components/KubeTarget';
 import { AI_RESOLVED, reportAiResult, useAiHeld, useAiPrepare, type AiTag } from '../../ai/assistant';
 import { openLog } from '../../lib/nav';
 import { MASK } from '../../lib/share';
+import { StreamSource } from '../../lib/streams';
+import { checkScale } from './scale';
+import { plural } from '../../lib/text';
 
 const LS_TARGETS = 'conduit.deploy.targets.v1';
 const LS_TARGET_FORM = 'conduit.deploy.target.form.v1';
@@ -273,7 +276,7 @@ const kube = createStore<KubeState>(() => ({
   done: [],
 }));
 
-let kubeStream: EventSource | null = null;
+let kubeStream: StreamSource | null = null;
 
 const sameTarget = (a: KubeTarget | null, b: KubeTarget | null) =>
   !!a && !!b && a.kubeconfig === b.kubeconfig && a.context === b.context && a.namespace.trim() === b.namespace.trim() && a.deployment.trim() === b.deployment.trim();
@@ -295,7 +298,7 @@ function follow(t: KubeTarget, notice?: string) {
   if (!sameTarget(kube.get().confirm?.target ?? null, t)) dropConfirm('another Deployment was opened before this change was confirmed');
   kube.set((s) => ({ ...s, following: t, snapshot: null, error: '', notices: notice ? [notice] : [] }));
   const q = new URLSearchParams({ kubeconfig: t.kubeconfig, context: t.context, namespace: t.namespace.trim(), deployment: t.deployment.trim() });
-  const es = new EventSource(`/api/deploy/k8s/watch?${q}`);
+  const es = new StreamSource(`/api/deploy/k8s/watch?${q}`);
   kubeStream = es;
   es.addEventListener('rollout', (e) => kube.set((s) => ({ ...s, snapshot: JSON.parse((e as MessageEvent).data), error: '' })));
   es.addEventListener('notice', (e) => kube.set((s) => ({ ...s, notices: withNotice(s.notices, JSON.parse((e as MessageEvent).data).notice) })));
@@ -445,7 +448,7 @@ const KubeSide = {
             onBlur={confirm.disarm}
             onMouseLeave={confirm.disarm}
           >
-            {confirm.showsArmed('delete') ? 'Click again to delete' : 'Delete'}
+            {confirm.showsArmed('delete') ? confirmLabel('delete') : 'Delete'}
           </button>
         </div>
         {current && (
@@ -554,6 +557,7 @@ const KubeSide = {
     // its new pods keep failing: it will not finish by waiting
     const stuck = !!d && !!d.failing?.length && d.state !== 'complete';
     const pct = (n: number) => (d && d.replicas ? `${Math.min(100, (n / d.replicas) * 100)}%` : '0%');
+    const scale = checkScale(scaleTo, d?.replicas ?? 0);
     return (
       <>
         {s.error && (
@@ -591,7 +595,7 @@ const KubeSide = {
               )}
               {stuck && (
                 <div className="text-bad" role="alert">
-                  {(d.failing ?? []).length === d.replicas ? 'All' : `${(d.failing ?? []).length} of the`} new pods keep failing ({[...new Set((d.failing ?? []).map((f) => f.state))].join(', ')}):
+                  {(d.failing ?? []).length === d.replicas ? 'All' : `${(d.failing ?? []).length} of the`} new {(d.failing ?? []).length === 1 && d.replicas !== 1 ? 'pods keeps' : 'pods keep'} failing ({[...new Set((d.failing ?? []).map((f) => f.state))].join(', ')}):
                   this rollout will not finish by waiting. Open a pod below for why, or roll back.
                 </div>
               )}
@@ -645,11 +649,19 @@ const KubeSide = {
                   <label htmlFor="dep-scale" className="m-0">
                     Pods
                   </label>
-                  <input id="dep-scale" inputMode="numeric" value={scaleTo} placeholder={String(d.replicas)} onChange={(e) => setScaleTo(e.target.value.replace(/[^0-9]/g, ''))} />
+                  <input
+                    id="dep-scale"
+                    inputMode="numeric"
+                    value={scaleTo}
+                    placeholder={String(d.replicas)}
+                    aria-invalid={!!scale.error}
+                    aria-describedby={scale.error || scale.warn ? 'dep-scale-note' : undefined}
+                    onChange={(e) => setScaleTo(e.target.value)}
+                  />
                   <button
                     className="btn-secondary btn-sm"
-                    disabled={scaleTo === '' || Number(scaleTo) === d.replicas || Number(scaleTo) > 10000}
-                    onClick={() => ask({ action: 'scale', replicas: Number(scaleTo) })}
+                    disabled={scale.replicas == null || scale.replicas === d.replicas}
+                    onClick={() => scale.replicas != null && ask({ action: 'scale', replicas: scale.replicas })}
                   >
                     Scale
                   </button>
@@ -658,6 +670,11 @@ const KubeSide = {
                   Logs of all pods
                 </button>
               </div>
+              {(scale.error || scale.warn) && (
+                <div id="dep-scale-note" className={`hint ${scale.error ? 'text-bad' : 'text-warn'}`} role="note">
+                  {scale.error ?? scale.warn}
+                </div>
+              )}
               {s.done.length > 0 && (
                 <ul className="rollout-done" aria-label="Changes made here">
                   {s.done.slice(0, 3).map((x) => (
@@ -824,7 +841,7 @@ const KubeSide = {
     const rs = c.action === 'rollback' ? shown?.replicaSets.find((r) => r.revision === c.revision) : undefined;
     return (
       <ConfirmChange
-        title={`${describe(c)}: ${t.deployment}?`}
+        title={`${describe(c)} on ${t.deployment}?`}
         where={`${t.context} / ${t.namespace} / ${t.deployment}`}
         prod={prod}
         note={c.note}
@@ -836,41 +853,50 @@ const KubeSide = {
         onCancel={cancelConfirm}
       >
         {!d && <p className="confirm-what">Reading the rollout…</p>}
-        <p className="confirm-what" hidden={!d}>
-          {c.action === 'restart' && (
-            <>
-              Every pod is replaced in turn, the way <code>kubectl rollout restart</code> does it: new pods start before old ones stop, as the Deployment's strategy allows.
-            </>
-          )}
-          {c.action === 'scale' && (
-            <>
-              From {d?.replicas ?? '?'} pods to <b>{c.replicas}</b>.{c.replicas === 0 && ' With none, it serves nothing until scaled up again.'}
-            </>
-          )}
-          {c.action === 'pause' && (
-            <>
-              Changes to its pods wait until it is resumed, as <code>kubectl rollout pause</code> does; the pods running now keep running.
-            </>
-          )}
-          {c.action === 'resume' && (
-            <>
-              What changed while it was paused rolls out now, as <code>kubectl rollout resume</code> does.
-            </>
-          )}
-          {c.action === 'rollback' && (
-            <>
-              Back to revision <b>{c.revision}</b>
-              {rs ? (
-                <>
-                  : <span className="mono">{rs.images.map((i) => i.image).join(', ')}</span>
-                </>
-              ) : (
-                ' (no longer listed: the cluster may have dropped it)'
-              )}
-              . It rolls out like any change, as <code>kubectl rollout undo</code> does.
-            </>
-          )}
-        </p>
+        {/* one paragraph for what the change does, whichever it is: an empty one for each other
+            action left gaps */}
+        {d && (
+          <p className="confirm-what">
+            {c.action === 'restart' && (
+              <>
+                Every pod is replaced in turn, the way <code>kubectl rollout restart</code> does it: new pods start before old ones stop, as the Deployment's strategy allows.
+              </>
+            )}
+            {c.action === 'scale' && (
+              <>
+                From {plural(d.replicas, 'pod')} to <b>{c.replicas}</b>.{c.replicas === 0 && ' With none, it serves nothing until scaled up again.'}
+              </>
+            )}
+            {c.action === 'pause' && (
+              <>
+                Changes to its pods wait until it is resumed, as <code>kubectl rollout pause</code> does; the pods running now keep running.
+              </>
+            )}
+            {c.action === 'resume' && (
+              <>
+                What changed while it was paused rolls out now, as <code>kubectl rollout resume</code> does.
+              </>
+            )}
+            {c.action === 'rollback' && (
+              <>
+                Back to revision <b>{c.revision}</b>
+                {rs ? (
+                  <>
+                    : <span className="mono">{rs.images.map((i) => i.image).join(', ')}</span>
+                  </>
+                ) : (
+                  ' (no longer listed: the cluster may have dropped it)'
+                )}
+                . It rolls out like any change, as <code>kubectl rollout undo</code> does.
+              </>
+            )}
+          </p>
+        )}
+        {c.action === 'scale' && d && checkScale(String(c.replicas), d.replicas).warn && (
+          <p className="confirm-what text-warn" role="note">
+            {checkScale(String(c.replicas), d.replicas).warn}
+          </p>
+        )}
         {c.action === 'scale' && d?.autoscaler && (
           <p className="confirm-what text-warn" role="note">
             The autoscaler <span className="mono">{d.autoscaler.name}</span> keeps it between {d.autoscaler.min} and {d.autoscaler.max} pods: it will change this
@@ -1392,7 +1418,7 @@ const CiSide = {
             onBlur={confirm.disarm}
             onMouseLeave={confirm.disarm}
           >
-            {confirm.showsArmed('delete') ? 'Click again to delete' : 'Delete'}
+            {confirm.showsArmed('delete') ? confirmLabel('delete') : 'Delete'}
           </button>
         </div>
         {current && (

@@ -1,5 +1,6 @@
 import { BigNumber, parseJson, stringifyJson } from './json';
 import { maskSecrets } from './vars';
+import CREDENTIAL_NAMES from './credential-names.json';
 
 export const MASK = '•••';
 
@@ -31,6 +32,23 @@ export function fmtBytes(n: number): string {
   return `${(n / 1048576).toFixed(1)} MB`;
 }
 
+/** The bytes `s` takes in Conduit's data file when it is part of a value a panel saves: escaped
+ *  once as the panel stores it as JSON, and again as the store keeps that JSON as a string (a `"`
+ *  is 4 bytes there, a CJK character 3, a line break 3). What a size budget for saved data counts. */
+export function storedBytes(s: string): number {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 0x22 || c === 0x5c) n += 4;
+    else if (c < 0x20) n += c === 0x08 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d ? 3 : 7;
+    else if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdfff) n += 2; // half of a 4-byte character
+    else n += 3;
+  }
+  return n;
+}
+
 function fileStamp(): string {
   return new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
 }
@@ -48,12 +66,37 @@ export function downloadJson(panel: string, what: string, data: unknown) {
   downloadText(panel, what, 'json', JSON.stringify(data, null, 2), 'application/json');
 }
 
-const SENSITIVE =
-  /auth|token|key|secret|cookie|session|signature|passw|pwd|credential|(^|[^a-z])sig($|[^a-z])/i;
-
-/** Whether a header, query or field name holds a credential by its name alone. */
+/** Whether a header, query or field name holds a credential by its name alone, by the list the
+ *  store shares (credential-names.json, which says the rule): whole words, so `author`, `keyword`
+ *  or `sessionCount` are ordinary names. A header line or query key masked here is one the store
+ *  keeps in the Keychain. */
 export function isSensitiveHeader(name: string): boolean {
-  return SENSITIVE.test(name);
+  const words = name
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z]+/)
+    .filter(Boolean);
+  const last = words[words.length - 1];
+  if (last === undefined) return false;
+  const joined = words.join('');
+  return (
+    CREDENTIAL_NAMES.endings.some((e) => joined.endsWith(e)) ||
+    (!CREDENTIAL_NAMES.labels.includes(last) && words.some((w) => CREDENTIAL_NAMES.words.includes(w)))
+  );
+}
+
+/** The values of the credential headers among `h` (`x-api-key`, `authorization`…), to mask
+ *  wherever a server echoes them back; very short ones are left out, as maskSecrets does. */
+export function credentialValues(h: Record<string, string>): string[] {
+  const out: string[] = [];
+  for (const [k, v] of Object.entries(h)) {
+    if (!isSensitiveHeader(k) || !v.trim()) continue;
+    out.push(v.trim());
+    // `Bearer abc…`: the token alone too, as it may come back without its scheme
+    const bare = v.trim().replace(/^\S+\s+/, '');
+    if (bare !== v.trim()) out.push(bare);
+  }
+  return out.filter((v) => v.length >= 4);
 }
 
 /** A raw query string with the values of credential-looking keys blanked. */

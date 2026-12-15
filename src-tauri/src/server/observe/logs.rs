@@ -170,10 +170,10 @@ fn pod_open(source: &str) -> bool {
         .contains_key(source)
 }
 
-/// What following a Deployment's pods gives: a line (marked with its pod), a notice, that the
-/// pods were listed (how many), or that they could not be listed at all.
+/// What following a Deployment's pods gives: a line (its pod, then the line as the pod wrote it),
+/// a notice, that the pods were listed (how many), or that they could not be listed at all.
 enum Followed {
-    Line(String),
+    Line(String, String),
     Notice(String),
     Ready(usize),
     Failed(String),
@@ -269,7 +269,7 @@ fn follow_pods(
                     futures_util::pin_mut!(lines);
                     while let Some(line) = futures_util::StreamExt::next(&mut lines).await {
                         let sent = match line {
-                            Ok(l) => tx.send(Followed::Line(format!("{name} | {l}"))).await,
+                            Ok(l) => tx.send(Followed::Line(name.clone(), l)).await,
                             Err(e) => {
                                 tx.send(Followed::Notice(format!("{name}: the log stopped ({e})")))
                                     .await
@@ -592,7 +592,28 @@ struct FileQuery {
 fn line_event(text: &str) -> Event {
     Event::default()
         .event("line")
-        .data(json!({ "text": text, "at": now_ms() }).to_string())
+        .data(line_data(text, None).to_string())
+}
+
+/// A `line` event's data: the line as its source wrote it and when it came; a line of one of a
+/// Deployment's pods names that pod apart, so the page reads the line's own JSON, level and time
+/// rather than the pod's name in front of them.
+fn line_data(text: &str, pod: Option<&str>) -> Value {
+    let mut d = json!({ "text": text, "at": now_ms() });
+    if let Some(p) = pod {
+        d["pod"] = json!(p);
+    }
+    d
+}
+
+/// One line followed from pod `pod`; what the assistant reads keeps it marked `pod | line`.
+fn pod_line_event(source: &str, pod: &str, text: &str) -> Event {
+    if !source.is_empty() {
+        keep(source, &format!("{pod} | {text}"));
+    }
+    Event::default()
+        .event("line")
+        .data(line_data(text, Some(pod)).to_string())
 }
 
 /// Follow a file: its last lines, then each new one as it is written, until the page goes away.
@@ -724,7 +745,7 @@ async fn pod(Query(q): Query<PodQuery>) -> Sse<impl Stream<Item = Result<Event, 
         let mut pods = follow_pods(t, container, back, back, since);
         while let Some(got) = pods.rx.recv().await {
             match got {
-                Followed::Line(text) => yield Ok(emit(text)),
+                Followed::Line(pod, text) => yield Ok(pod_line_event(&q.source, &pod, &text)),
                 Followed::Notice(n) => yield Ok(notice_event(&n)),
                 Followed::Ready(n) => yield Ok(Event::default().event("ready").data(format!("{}/{} ({n} pods)", q.namespace, q.deployment))),
                 Followed::Failed(e) => { yield Ok(Event::default().event("error").data(json!({ "error": e }).to_string())); return; }
@@ -982,10 +1003,13 @@ pub async fn wait_line(
         let mut pods = follow_pods(t.clone(), container, 0, 50_000, since);
         loop {
             match tokio::time::timeout_at(deadline.into(), pods.rx.recv()).await {
-                Ok(Some(Followed::Line(l))) if matches(&l) => {
-                    return Ok((Some(shown(&l, None)), others))
+                Ok(Some(Followed::Line(pod, l))) => {
+                    let l = format!("{pod} | {l}");
+                    if matches(&l) {
+                        return Ok((Some(shown(&l, None)), others));
+                    }
+                    others += 1;
                 }
-                Ok(Some(Followed::Line(_))) => others += 1,
                 Ok(Some(Followed::Notice(n))) => problems.push(n),
                 Ok(Some(Followed::Ready(_))) => {}
                 Ok(Some(Followed::Failed(e))) => return Err(hide(e)),
@@ -1042,6 +1066,16 @@ pub mod fuzz {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pods_line_names_its_pod_apart_so_its_own_json_is_read() {
+        // the page reads `text` for the line's JSON, level and time; a `pod | ` in front of it
+        // hid all three
+        let d = line_data(r#"{"level":"error","msg":"boom"}"#, Some("web-7d9f-abc"));
+        assert_eq!(d["text"], r#"{"level":"error","msg":"boom"}"#);
+        assert_eq!(d["pod"], "web-7d9f-abc");
+        assert!(line_data("plain", None).get("pod").is_none());
+    }
 
     fn temp_file(text: &[u8]) -> crate::server::scratch::Scratch {
         let p = crate::server::scratch::Scratch::new("conduit-logs", "");

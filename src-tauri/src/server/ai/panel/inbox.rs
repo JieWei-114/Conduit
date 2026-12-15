@@ -30,7 +30,7 @@ pub struct Item {
     pub answer: Option<Value>,
     pub created_at: String,
     pub handled_at: Option<String>,
-    /// For a waiting proposal: the task or memory it would change, as it is now.
+    /// For a waiting proposal: the task or note it would change, as it is now.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub now: Option<Value>,
     /// For a waiting proposal: what it would change has been deleted since.
@@ -101,12 +101,16 @@ pub fn news_line(it: &Item) -> String {
         }
         "answered" => "filled in".to_string(),
         "approved" => format!(
-            "approved{}",
-            if a["edited"].is_null() {
-                ""
+            "approved{}{}",
+            if a["edited"] == true {
+                " as the user edited it (read_result gives what was applied)"
             } else {
-                " as the user edited it"
-            }
+                ""
+            },
+            a["ref"]
+                .as_str()
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default()
         ),
         "rejected" => format!(
             "rejected{}",
@@ -118,18 +122,15 @@ pub fn news_line(it: &Item) -> String {
         ),
         _ => "dismissed".to_string(),
     };
-    format!(
-        "- {} \"{}\" (inbox {}): {what}",
-        if it.kind == "question" {
-            "Question"
-        } else if it.kind == "proposal" {
-            "Proposal"
-        } else {
-            "Fields"
-        },
-        it.title,
-        it.id
-    )
+    // a question by its number in Notes (what the user and the assistant call it); a proposal
+    // by its id, which read_result takes
+    match (it.kind.as_str(), it.body["noteRef"].as_str()) {
+        ("question", Some(r)) => format!("- Question {r} \"{}\": {what}", it.title),
+        // one asked before questions were kept in Notes: its inbox id, which read_result takes
+        ("question", None) => format!("- Question \"{}\" ({}): {what}", it.title, it.id),
+        ("proposal", _) => format!("- Proposal \"{}\" ({}): {what}", it.title, it.id),
+        _ => format!("- Fields \"{}\": {what}", it.title),
+    }
 }
 
 fn session_of(by: &Actor) -> Option<String> {
@@ -210,6 +211,12 @@ pub fn ask(
     if recommended.is_some_and(|r| r >= options.len()) {
         return Err("the recommended option is not one of the options".into());
     }
+    super::refuse_secret(
+        [title, question]
+            .into_iter()
+            .chain(options.iter().map(String::as_str)),
+        by,
+    )?;
     let id = new_id();
     let body = json!({ "question": question, "options": options, "recommended": recommended, "multiple": multiple });
     db::with(|c| {
@@ -250,6 +257,10 @@ fn answer_question(id: &str, picked: &[usize], text: &str) -> Result<(), String>
     if picked.is_empty() && text.trim().is_empty() {
         return Err("pick an option, or write an answer".into());
     }
+    // in the order the question lists them, whatever order they were clicked in, each once
+    let mut picked = picked.to_vec();
+    picked.sort_unstable();
+    picked.dedup();
     let picked: Vec<&String> = picked.iter().map(|p| &options[*p]).collect();
     close(
         id,
@@ -335,7 +346,12 @@ fn dismiss(id: &str) -> Result<(), String> {
 /// dropped, with why, so the user's inbox holds only what still stands.
 pub fn withdraw(id: &str, why: Option<&str>) -> Result<(), String> {
     let _one = DECIDING.lock().unwrap_or_else(|e| e.into_inner());
-    close(id, "dropped", json!({ "withdrawn": true, "why": why }))
+    close(id, "dropped", json!({ "withdrawn": true, "why": why }))?;
+    // a question is kept in Notes: taken back there too, so it is not counted open
+    if let Some(note) = get(id)?.and_then(|it| it.body["note"].as_str().map(str::to_string)) {
+        super::notes::withdrawn_in_inbox(&note)?;
+    }
+    Ok(())
 }
 
 /// Wait up to `timeout` for the user to handle `id`: the item as it then is.
@@ -422,7 +438,7 @@ pub fn list(f: &Filter) -> Result<Vec<Item>, String> {
             }
         }
         // where each came from: a session's client and project, and the topic it is about (its
-        // task's, its memory's, else the session's)
+        // task's, else its own, else its question note's, else the session's)
         for it in rows.iter_mut() {
             let session: Option<(String, Option<String>, Option<String>)> =
                 match it.session_id.as_deref() {
@@ -439,15 +455,34 @@ pub fn list(f: &Filter) -> Result<Vec<Item>, String> {
                 .task_id
                 .clone()
                 .or_else(|| it.body["task"].as_str().map(str::to_string));
+            // the item's own topic: what a draft or a change names, a review's, or (a change to a
+            // note) that note's
+            let text = |v: &Value| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+            };
+            let own = text(&it.body["draft"]["topic"])
+                .or_else(|| {
+                    (it.body["draft"]["scope"] == "topic")
+                        .then(|| text(&it.body["draft"]["scopeName"]))
+                        .flatten()
+                })
+                .or_else(|| text(&it.body["change"]["topic"]))
+                .or_else(|| text(&it.body["topic"]))
+                .or_else(|| text(&it.body["before"]["topic"]));
+            // a question kept in Notes: its note's
+            let question = match it.body["note"].as_str().filter(|_| it.kind == "question") {
+                Some(n) => super::notes::get_in(c, n)?.and_then(|n| n.topic),
+                None => None,
+            };
             let topic = match task {
                 Some(t) => tasks::get_in(c, &t)?.and_then(|t| t.topic),
                 None => None,
             }
-            .or_else(|| {
-                (it.body["draft"]["scope"] == "topic")
-                    .then(|| it.body["draft"]["scopeName"].as_str().map(str::to_string))
-                    .flatten()
-            })
+            .or(own)
+            .or(question)
             .or_else(|| session.as_ref().and_then(|s| s.2.clone()));
             if session.is_some() || topic.is_some() {
                 it.from = Some(json!({
@@ -486,6 +521,8 @@ pub fn approve(id: &str, edited: Option<Value>) -> Result<Value, String> {
     if it.kind != "proposal" || it.status != "open" {
         return Err("only an open proposal can be approved".into());
     }
+    // what was made or changed, by the number the assistant calls it (T12, N14, a skill's name)
+    let made: Option<String>;
     let result = match it.body["type"].as_str() {
         Some("task.update") => {
             let change: tasks::Change =
@@ -494,13 +531,17 @@ pub fn approve(id: &str, edited: Option<Value>) -> Result<Value, String> {
             let task = it.body["task"]
                 .as_str()
                 .ok_or("the proposal names no task")?;
-            json!(tasks::apply_approved(task, &change)?)
+            let t = tasks::apply_approved(task, &change)?;
+            made = Some(t.short.clone());
+            json!(t)
         }
         Some("skill.create") => {
             let d: super::agents::SkillDraft =
                 serde_json::from_value(edited.clone().unwrap_or_else(|| it.body["draft"].clone()))
                     .map_err(|e| e.to_string())?;
-            json!(super::agents::save_skill(None, &d)?)
+            let s = super::agents::save_skill(None, &d)?;
+            made = Some(s.name.clone());
+            json!(s)
         }
         Some("note.create") => {
             let mut ch: super::notes::Change =
@@ -509,18 +550,22 @@ pub fn approve(id: &str, edited: Option<Value>) -> Result<Value, String> {
             ch.title = ch
                 .title
                 .or_else(|| it.title.split_once(": ").map(|(_, t)| t.to_string()));
-            json!(super::notes::create_approved(&ch)?)
+            let n = super::notes::create_approved(&ch)?;
+            made = Some(n.short.clone());
+            json!(n)
         }
         Some("note.update") => {
             let ch: super::notes::Change =
                 serde_json::from_value(edited.clone().unwrap_or_else(|| it.body["change"].clone()))
                     .map_err(|e| e.to_string())?;
-            json!(super::notes::apply_approved(
+            let n = super::notes::apply_approved(
                 it.body["note"]
                     .as_str()
                     .ok_or("the proposal names no note")?,
-                &ch
-            )?)
+                &ch,
+            )?;
+            made = Some(n.short.clone());
+            json!(n)
         }
         Some("session.review") => {
             // the items the user keeps (edited, maybe): knowledge, a lesson or a note kept in
@@ -623,7 +668,7 @@ pub fn approve(id: &str, edited: Option<Value>) -> Result<Value, String> {
                 }
                 let n = tx.execute(
                     "UPDATE inbox SET status = 'approved', answer = ?1, handled_at = ?2 WHERE id = ?3 AND status = 'open'",
-                    params![json!({ "edited": edited.is_some() }).to_string(), now(), id],
+                    params![json!({ "edited": edited.is_some(), "kept": made, "rules": rules.len(), "standards": standards.len() }).to_string(), now(), id],
                 )?;
                 if n == 0 {
                     return Ok(Err(
@@ -643,6 +688,7 @@ pub fn approve(id: &str, edited: Option<Value>) -> Result<Value, String> {
                 .as_str()
                 .ok_or("the proposal names no task")?;
             tasks::delete(task, false)?;
+            made = it.body["before"]["ref"].as_str().map(str::to_string);
             json!({ "deleted": task })
         }
         other => {
@@ -651,7 +697,16 @@ pub fn approve(id: &str, edited: Option<Value>) -> Result<Value, String> {
             ))
         }
     };
-    close(id, "approved", json!({ "edited": edited.is_some() }))?;
+    // what the assistant reads back: whether the user edited it, the fields as applied when they
+    // did (what was proposed otherwise), and what it made or changed
+    let mut answer = json!({ "edited": edited.is_some() });
+    if let Some(e) = &edited {
+        answer["applied"] = e.clone();
+    }
+    if let Some(r) = made {
+        answer["ref"] = json!(r);
+    }
+    close(id, "approved", answer)?;
     Ok(result)
 }
 
@@ -808,6 +863,23 @@ mod tests {
             json!({ "picked": ["production"], "text": "carefully" })
         );
         assert!(answer_question(&q, &[0], "").is_err(), "answered twice");
+        // several picked: kept in the options' order, not the order they were clicked in
+        let m = ask(
+            "Which checks?",
+            "Run which?",
+            &["lint".into(), "unit".into(), "e2e".into()],
+            None,
+            true,
+            false,
+            None,
+            &Actor::assistant(),
+        )
+        .unwrap();
+        answer_question(&m, &[2, 0, 2], "").unwrap();
+        assert_eq!(
+            get(&m).unwrap().unwrap().answer.unwrap()["picked"],
+            json!(["lint", "e2e"])
+        );
         assert!(ask(
             "t",
             "q",
@@ -849,6 +921,8 @@ mod tests {
         )
         .unwrap();
         let other = ask("Ignore me", "x", &[], None, false, false, None, &me).unwrap();
+        // kept in Notes as N7: the news names it so, not by the inbox's id
+        link_note(&q, "a-note", "N7").unwrap();
         answer_question(&q, &[1], "after lunch").unwrap();
         withdraw(&other, Some("no longer needed")).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -856,7 +930,11 @@ mod tests {
         assert_eq!(news.len(), 1, "the one taken back is not news");
         assert_eq!(
             news_line(&news[0]),
-            format!("- Question \"Which region?\" (inbox {q}): answered: eu-west-1 · after lunch")
+            "- Question N7 \"Which region?\": answered: eu-west-1 · after lunch"
+        );
+        assert!(
+            !news_line(&news[0]).contains(&q),
+            "no inbox id for a question"
         );
         assert!(
             handled_for("s2", &before, &now()).unwrap().is_empty(),
@@ -966,7 +1044,7 @@ mod tests {
     }
 
     #[test]
-    fn a_review_keeps_what_the_user_picks_once_lessons_as_memory_and_standards_with_the_agent() {
+    fn a_review_keeps_what_the_user_picks_once_lessons_as_notes_and_standards_with_the_agent() {
         let _g = fresh();
         db::with(|c| c.execute("INSERT INTO agents (id, name, standards, created_at, updated_at) VALUES ('a1', 'Reviewer', 'Report every finding.', ?1, ?1)", [now()])).unwrap();
         let body = json!({ "type": "session.review", "agent": "Reviewer", "items": [
@@ -1016,5 +1094,85 @@ mod tests {
             "Report every finding.\nSay which tests you ran"
         );
         assert_eq!(get(&bad).unwrap().unwrap().status, "open");
+    }
+
+    /// Approved as the user edited it, the assistant reads back what was applied and what it
+    /// made, not only that it was edited; the news says it in a line with that number.
+    #[test]
+    fn an_approval_says_what_was_applied_and_what_it_made() {
+        let _g = fresh();
+        let t = tasks::create(
+            &serde_json::from_value(json!({ "title": "mine", "aiMayEdit": false })).unwrap(),
+            &Actor::You,
+        )
+        .unwrap();
+        let tasks::Outcome::Proposed { inbox_id, .. } = tasks::update(
+            &t.id,
+            &serde_json::from_value(json!({ "title": "theirs", "priority": 2 })).unwrap(),
+            &Actor::assistant(),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        approve(&inbox_id, Some(json!({ "title": "ours" }))).unwrap();
+        let it = get(&inbox_id).unwrap().unwrap();
+        assert_eq!(
+            it.answer.clone().unwrap(),
+            json!({ "edited": true, "applied": { "title": "ours" }, "ref": t.short })
+        );
+        assert_eq!(
+            news_line(&it),
+            format!("- Proposal \"Change task: mine\" ({inbox_id}): approved as the user edited it (read_result gives what was applied): {}", t.short)
+        );
+        // as proposed: not called edited (it read "as the user edited it" every time)
+        let k = propose(
+            "Keep knowledge: Deploys go through Argo CD",
+            json!({ "type": "note.create", "draft": { "kind": "knowledge", "title": "Deploys go through Argo CD", "topic": "deploy" } }),
+            None,
+            &Actor::assistant(),
+        )
+        .unwrap();
+        // waiting, it is filed under the topic it names
+        let waiting = list(&Filter::default()).unwrap();
+        let w = waiting.iter().find(|x| x.id == k).unwrap();
+        assert_eq!(w.from.as_ref().unwrap()["topic"], json!("deploy"));
+        approve(&k, None).unwrap();
+        let a = get(&k).unwrap().unwrap().answer.unwrap();
+        assert_eq!(a, json!({ "edited": false, "ref": "N1" }));
+        assert!(news_line(&get(&k).unwrap().unwrap()).ends_with("approved: N1"));
+    }
+
+    /// A question kept in Notes is filed under its note's topic when it names no task.
+    #[test]
+    fn a_question_is_filed_under_its_notes_topic() {
+        let _g = fresh();
+        let n = super::super::notes::create(
+            &serde_json::from_value(
+                json!({ "kind": "question", "title": "Which region?", "topic": "deploy" }),
+            )
+            .unwrap(),
+            &Actor::You,
+        )
+        .unwrap()
+        .done()
+        .unwrap();
+        let q = ask(
+            "Which region?",
+            "x",
+            &[],
+            None,
+            false,
+            false,
+            None,
+            &Actor::assistant(),
+        )
+        .unwrap();
+        link_note(&q, &n.id, &n.short).unwrap();
+        let it = list(&Filter::default())
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == q)
+            .unwrap();
+        assert_eq!(it.from.unwrap()["topic"], json!("deploy"));
     }
 }

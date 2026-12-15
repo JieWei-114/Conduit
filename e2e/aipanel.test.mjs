@@ -159,7 +159,12 @@ async function waitFor(ok, timeout = 5000) {
   }
 }
 
-const nav = (name) => panel().getByRole('navigation', { name: 'AI panel' }).getByRole('button', { name: new RegExp(`^${name}`) }).click();
+// on a phone the pages are one menu (the list would scroll sideways out of sight)
+const nav = async (name) => {
+  const menu = panel().getByRole('combobox', { name: 'AI page' });
+  if (await menu.isVisible()) return menu.selectOption(name.toLowerCase());
+  return panel().getByRole('navigation', { name: 'AI panel' }).getByRole('button', { name: new RegExp(`^${name}`) }).click();
+};
 const inboxItem = (text) => panel().locator('.inbox-item', { hasText: text });
 
 describe('Inbox', () => {
@@ -202,7 +207,8 @@ describe('Inbox', () => {
       await it.waitFor({ state: 'detached' });
       // the assistant went on with other work: the answer comes with its next call, once
       const next = await s.call('task_list', {});
-      assert.match(next.all, /Meanwhile the user handled in Conduit's inbox:\n- Question "Which region first\?" \(inbox [^)]+\): answered: eu-west-1/, next.all);
+      // named by its number in Notes (what ask gave), never by the inbox's id
+      assert.match(next.all, new RegExp(`Meanwhile the user handled in Conduit's inbox:\\n- Question ${ask.json.ref} "Which region first\\?": answered: eu-west-1`), next.all);
       assert.doesNotMatch((await s.call('task_list', {})).all, /Meanwhile/);
     } finally {
       await s.close();
@@ -482,14 +488,15 @@ describe('Notes', () => {
       const again = await s.call('note_add', { title: 'uat resets every monday.', topic: 'Notes check' });
       assert.ok(again.error && again.text.includes(note.ref), again.text);
       const b = (await s.call('briefing', { topic: 'Notes check' })).json;
-      assert.equal(b.notes.thisTopic.openQuestions, 1);
+      // questions counted once: how many open, how many closed
+      assert.deepEqual(b.notes.thisTopic.question, { open: 1 });
       assert.equal(b.notes.thisTopic.note, 1);
       assert.match(b.notes.how, /note_list/);
       const open = (await s.call('note_list', { kind: 'question', status: 'open', topic: 'Notes check' })).json.notes;
       assert.deepEqual(open.map((n) => n.ref), [q.ref]);
       const u = (await s.call('note_update', { id: q.ref, change: { answer: 'The backup cron: it takes the memory' } })).json;
       assert.equal(u.note.status, 'answered');
-      assert.equal((await s.call('briefing', { topic: 'Notes check' })).json.notes.thisTopic.openQuestions, 0);
+      assert.deepEqual((await s.call('briefing', { topic: 'Notes check' })).json.notes.thisTopic.question, { closed: 1 });
       assert.equal((await s.call('get', { id: q.ref.toLowerCase() })).json.answeredBy, 'assistant');
     } finally {
       await s.close();
@@ -593,10 +600,18 @@ describe('Picking up where a session left off', () => {
     try {
       const b = (await two.call('briefing', {})).json;
       const line = b.tasks.inProgress.find((t) => t.ref === ref);
-      assert.equal(line.next, 'Next: run it on UAT lane 2');
-      const t = (await two.call('get', { id: ref })).json;
+      // the step itself, without its "Next:" label
+      assert.equal(line.next, 'run it on UAT lane 2');
+      const t = (await two.call('get', { id: ref, with: ['lastWork'] })).json;
       assert.match(t.handoff, /run it on UAT lane 2/);
       assert.ok(t.lastWork.length >= 2 && t.lastWork.every((w) => w.by === 'Claude Code 1'), JSON.stringify(t.lastWork));
+      // the first session closed without wrapping up: Conduit noted where it stopped
+      assert.equal(t.handoffLog[0].kind, 'interrupted', JSON.stringify(t.handoffLog));
+      assert.match(t.handoffLog[0].text, /^Interrupted at .* \(the connection closed\) while task_update/);
+      // what is no longer sent unless asked for
+      const lean = (await two.call('get', { id: ref })).json;
+      assert.equal(lean.lastWork, undefined);
+      assert.equal(lean.related, undefined);
       const p = await two.rpc('prompts/get', { name: 'continue', arguments: { task: ref } });
       assert.match(p.msg.result.messages[0].content.text, new RegExp(`Pick up ${ref}`));
       const any = await two.rpc('prompts/get', { name: 'continue' });
@@ -652,7 +667,7 @@ describe('Picking up where a session left off', () => {
     const s = await c.mcpSession({ client: 'Claude Code' });
     try {
       const t = (await s.rpc('prompts/get', { name: 'tidy' })).msg.result.messages[0].content.text;
-      assert.match(t, /Zeta queue retries thrice" and N\d+ "zeta queue retries thrice\./);
+      assert.match(t, /N\d+ "Zeta queue retries thrice", N\d+ "zeta queue retries thrice\." \(knowledge\)/);
       assert.match(t, /no handoff/);
     } finally {
       await s.close();
@@ -661,11 +676,160 @@ describe('Picking up where a session left off', () => {
     await panel().getByRole('tablist', { name: 'Kind' }).getByRole('tab', { name: /^Knowledge/ }).click();
     await panel().getByText(/may say the same thing/).waitFor();
     await panel().getByRole('button', { name: 'Review' }).click();
-    await panel().locator('.notes-dup-list li', { hasText: 'Zeta queue retries thrice' }).getByRole('button', { name: /^Merge into/ }).click();
-    await panel().locator('.notes-dup-list li', { hasText: 'Zeta queue' }).waitFor({ state: 'detached' });
+    const group = panel().locator('.notes-dups .notes-dup-list li', { hasText: 'Zeta queue retries thrice' });
+    // nothing merges until the user ticks what goes into the note kept
+    const go = group.getByRole('button', { name: /^(Merge|Tick)/ });
+    assert.ok(await go.isDisabled(), 'nothing ticked, nothing to merge');
+    const first = (await c.api('/api/ai-panel/notes?q=zeta')).json.value.find((n) => n.title === 'Zeta queue retries thrice');
+    await group.getByRole('checkbox', { name: `Merge ${first.ref}` }).check();
+    await group.getByRole('button', { name: /^Merge 1 into N\d+/ }).click();
+    await group.waitFor({ state: 'detached' });
     const left = (await c.api('/api/ai-panel/notes?q=zeta')).json.value;
     assert.equal(left.length, 1);
     assert.match(left[0].body, /Zeta queue retries thrice/);
+    // and taken back: the merged note returns with its number
+    await panel().getByRole('button', { name: /^Merged recently/ }).click();
+    await panel().locator('.notes-merged li', { hasText: first.ref }).getByRole('button', { name: 'Undo' }).click();
+    await panel().getByRole('status').filter({ hasText: `${first.ref} is back` }).waitFor();
+    const back = (await c.api('/api/ai-panel/notes?q=zeta')).json.value;
+    assert.equal(back.length, 2);
+    assert.ok(back.some((n) => n.ref === first.ref && n.body === 'Zeta queue retries thrice'));
+    assert.ok(back.every((n) => !/\*\*/.test(n.body)), 'the merged text came out of the kept note');
+  });
+});
+
+describe('Carrying on across sessions, reading and writing a part at a time', () => {
+  it('lets sessions add to one handoff at once, notes where one was cut off, and shows the log', async () => {
+    const t = (await c.api('/api/ai-panel/tasks', { method: 'POST', body: { title: 'Wire the claim consumer', topic: 'Carry on' } })).json.value;
+    await c.api(`/api/ai-panel/tasks/${t.id}`, { method: 'PATCH', body: { status: 'in_progress', handoff: 'Done: schema\nNext: wire the consumer' } });
+    const a = await c.mcpSession({ client: 'Claude Code' });
+    const b = await c.mcpSession({ client: 'Claude Code' });
+    try {
+      // both pick it up, then each adds its lines at the same time
+      for (const s of [a, b]) assert.equal((await s.call('briefing', { task: t.ref })).json.task.ref, t.ref);
+      const adds = [];
+      for (let i = 0; i < 6; i++) {
+        adds.push(a.call('task_update', { change: { handoffAdd: `A step ${i}` } }));
+        adds.push(b.call('task_update', { change: { handoffAdd: `B step ${i}` } }));
+      }
+      const done = await Promise.all(adds);
+      assert.ok(done.every((r) => !r.error), done.map((r) => r.text).join('\n'));
+      const whole = (await a.call('get', { section: 'handoff' })).json;
+      assert.equal(whole.handoff, 'Done: schema\nNext: wire the consumer', 'the whole text is left as it was');
+      for (const w of ['A', 'B']) for (let i = 0; i < 6; i++) assert.ok(whole.handoffLog.some((l) => l.text === `${w} step ${i}`), `${w} step ${i} lost`);
+      // a line naming the next step makes it the task's
+      const r = await a.call('task_update', { change: { handoffAdd: 'Done: consumer wired. Next: run it on lane 2' } });
+      assert.equal(r.json.task.next, 'run it on lane 2');
+      // one wraps up; the other is cut off
+      await b.call('summary_write', { scope: 'topic', name: 'Carry on', body: 'Consumer wired.' });
+      await b.call('session_review', { learned: ['The claim consumer reads lane 2 first'] });
+    } finally {
+      await a.close();
+      await b.close();
+    }
+    const log = (await c.api(`/api/ai-panel/tasks/${t.id}/handoffs`)).json.value;
+    assert.equal(log.filter((l) => l.kind === 'interrupted').length, 1, JSON.stringify(log.slice(0, 3)));
+    assert.match(log[0].text, /\(the connection closed\) while task_update/);
+    // the person sees the log under the handoff, the latest first, the rest on asking
+    await nav('Tasks');
+    await row('Wire the claim consumer').getByText('next: run it on lane 2').waitFor();
+    await row('Wire the claim consumer').locator('.task-row-main').click();
+    const list = detail().getByRole('list', { name: 'Handoff log' });
+    await list.locator('li').first().getByText('Cut off').waitFor();
+    assert.equal(await list.locator('li').count(), 5);
+    await detail().getByRole('button', { name: `Show all ${log.length} lines` }).click();
+    await page.waitForFunction((n) => document.querySelectorAll('[aria-label="Handoff log"] li').length === n, log.length);
+    await page.getByRole('button', { name: 'Dark', exact: true }).click();
+    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-handoff-log-dark.png') });
+    await page.getByRole('button', { name: 'Auto', exact: true }).click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await list.waitFor();
+    const wide = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+    assert.equal(wide, false, 'the log scrolls sideways on a phone');
+    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-handoff-log-phone.png'), fullPage: true });
+    await detail().getByRole('button', { name: '← Tasks' }).click();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    // Sessions says the task each was on, and its detail opens it in Tasks
+    await nav('Sessions');
+    const on = panel().locator('.session-on', { hasText: `On ${t.ref} Wire the claim consumer` });
+    await on.first().waitFor();
+    assert.equal(await on.count(), 2, 'both sessions were on it');
+    await on.first().click();
+    await detail().getByRole('button', { name: `${t.ref} Wire the claim consumer` }).click();
+    await detail().getByRole('list', { name: 'Handoff log' }).waitFor();
+    assert.deepEqual(page.errors, []);
+  });
+
+  it('keeps the task a session is on: later calls default to it and to its topic', async () => {
+    const t = (await c.api('/api/ai-panel/tasks', { method: 'POST', body: { title: 'Measure the briefing', topic: 'Token diet' } })).json.value;
+    const s = await c.mcpSession({ client: 'Claude Code' });
+    try {
+      const none = await s.call('task_update', { change: { handoffAdd: 'x' } });
+      assert.ok(none.error && /this session is on none yet/.test(none.text), none.text);
+      await s.call('task_update', { id: t.ref, change: { status: 'in_progress' } });
+      const g = (await s.call('get', {})).json;
+      assert.equal(g.ref, t.ref, 'get without an id: the task started');
+      const u = await s.call('task_update', { change: { handoffAdd: 'Measured. Next: compare' } });
+      assert.equal(u.json.task.ref, t.ref);
+      const added = (await s.call('task_add', { title: 'Trim the rules' })).json.task;
+      assert.equal(added.topic, 'Token diet', 'a task added goes in the topic it is on');
+      // a briefing on another topic lets the task go
+      await s.call('briefing', { topic: 'Elsewhere' });
+      const gone = await s.call('get', {});
+      assert.ok(gone.error, gone.text);
+      const sessions = (await c.api('/api/ai-panel/sessions')).json.value;
+      assert.ok(sessions.some((x) => !x.endedAt && x.topic === 'Elsewhere'));
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('reads a task or a note in outline or by section, and changes one section of a note', async () => {
+    const body = '## 背景\n支付回调会重试三次。\n\n## Decisions\nRetries: 5.\n\n## Run\nfirst\n\n## Run\nsecond';
+    const n = (await c.api('/api/ai-panel/notes', { method: 'POST', body: { kind: 'note', title: 'Claim callback runbook', body } })).json.value;
+    const t = (await c.api('/api/ai-panel/tasks', { method: 'POST', body: { title: 'Claim callback', details: '## Goal\nRetry less.\n\n## Plan\nBack off.' } })).json.value;
+    const s = await c.mcpSession({ client: 'Claude Code' });
+    try {
+      const o = (await s.call('get', { id: n.ref, part: 'outline' })).json;
+      assert.deepEqual(o.body.headings, ['## 背景', '## Decisions', '## Run', '## Run']);
+      assert.equal(o.body.summary, '支付回调会重试三次。');
+      assert.ok(!JSON.stringify(o).includes('first'), 'no text in an outline');
+      const sec = (await s.call('get', { id: n.ref, section: '背景' })).json;
+      assert.equal(sec.text, '支付回调会重试三次。');
+      const dup = await s.call('get', { id: n.ref, section: 'Run' });
+      assert.ok(dup.error && /2 sections are headed "Run"/.test(dup.text), dup.text);
+      assert.equal((await s.call('get', { id: n.ref, section: 'Run', nth: 2 })).json.text, 'second');
+      const missing = await s.call('note_update', { id: n.ref, section: 'Rollout', text: 'x' });
+      assert.ok(missing.error && /no section headed "Rollout"; its headings: ## 背景, ## Decisions/.test(missing.text), missing.text);
+      const ch = await s.call('note_update', { id: n.ref, section: 'Decisions', text: 'Retries: 3.' });
+      assert.equal(ch.error, false, ch.text);
+      assert.deepEqual(ch.json.saved, ['section Decisions']);
+      await s.call('note_update', { id: n.ref, section: '背景', append: '日志在 SLS。' });
+      await s.call('note_update', { id: n.ref, append: '## Later\nMore.' });
+      const after = (await c.api(`/api/ai-panel/notes/${n.id}`)).json.value.body;
+      assert.equal(after, '## 背景\n支付回调会重试三次。\n\n日志在 SLS。\n\n## Decisions\nRetries: 3.\n\n## Run\nfirst\n\n## Run\nsecond\n\n## Later\nMore.');
+      const to = (await s.call('get', { id: t.ref, part: 'outline' })).json;
+      assert.deepEqual(to.details.headings, ['## Goal', '## Plan']);
+      assert.equal((await s.call('get', { id: t.ref, section: 'Plan' })).json.text, 'Back off.');
+      const bad = await s.call('get', { id: t.ref, with: ['everything'] });
+      assert.ok(bad.error && /with takes related, lastWork/.test(bad.text), bad.text);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('says what needs a look once a session, even when the briefing is read again', async () => {
+    await c.api('/api/ai-panel/tasks', { method: 'POST', body: { title: 'Renew the lane certificate', due: '2020-02-02' } });
+    const s = await c.mcpSession({ client: 'Claude Code' });
+    try {
+      const first = (await s.call('briefing', {})).json;
+      assert.ok(first.needsALook?.tasks.some((x) => x.title === 'Renew the lane certificate'), JSON.stringify(first.needsALook));
+      const again = (await s.call('briefing', { again: true })).json;
+      assert.equal(again.needsALook, undefined, 'told once a session');
+      assert.ok(!(await s.call('task_list', {})).all.includes('Tasks that need a look'));
+    } finally {
+      await s.close();
+    }
   });
 });
 
@@ -678,7 +842,10 @@ describe('Lean answers', () => {
       assert.match(first.rules, /deploy_prepare/);
       assert.ok(first.notes.knowledge >= 1, JSON.stringify(first.notes));
       assert.doesNotMatch(JSON.stringify(first), /Lean check knowledge/, 'counted, not given');
-      assert.equal((await s.call('briefing', {})).json.rules, null, 'once a session');
+      // once a session; a later briefing leaves out what says nothing, and each `how` it gave
+      const later = (await s.call('briefing', {})).json;
+      assert.equal(later.rules, undefined, 'once a session');
+      assert.doesNotMatch(JSON.stringify(later), /null|\[\]|"how"/, JSON.stringify(later));
       const t = (await s.call('task_add', { title: 'Lean check task', details: 'a long text '.repeat(40) })).json.task;
       assert.deepEqual(t.saved, ['details']);
       assert.equal(t.details, undefined, 'the text written is not sent back');
@@ -738,8 +905,30 @@ describe('Sub-tasks', () => {
     await detail().getByText('Part of').first().waitFor();
     assert.match(await detail().locator('#task-topic').textContent(), /Release/);
     await detail().locator('.task-parent').getByRole('button', { name: /Ship the release/ }).click();
-    // deleted: asked which way; kept, the sub-task is a task of its own
-    await detail().getByRole('button', { name: 'Delete', exact: true }).click();
+    // deleted: asked which way, the first answer focused; the question stays until it is
+    // answered or left (it used to vanish with the armed button after 4 s), Esc leaves it
+    await detail().getByRole('button', { name: 'Delete…' }).click();
+    const ask = detail().getByRole('group', { name: 'Delete it with its sub-tasks?' });
+    await ask.waitFor();
+    await page.waitForFunction(() => document.activeElement?.textContent === 'Keep it');
+    await page.waitForTimeout(10_500);
+    assert.equal(await ask.count(), 1, 'the question went away by itself');
+    await page.keyboard.press('Escape');
+    await ask.waitFor({ state: 'detached' });
+    // as WebKit (the macOS app) presses a button: the focus goes to the page, not the button. The
+    // question stays for the click to land; a press elsewhere leaves it
+    await detail().getByRole('button', { name: 'Delete…' }).click();
+    await ask.waitFor();
+    await page.evaluate(() => document.activeElement?.blur());
+    await page.waitForTimeout(100);
+    assert.equal(await ask.count(), 1, 'the focus leaving for the page closed the question');
+    // with the focus on the page, Esc still leaves it
+    await page.keyboard.press('Escape');
+    await ask.waitFor({ state: 'detached' });
+    await detail().getByRole('button', { name: 'Delete…' }).click();
+    await ask.waitFor();
+    await detail().getByLabel('Title').click();
+    await ask.waitFor({ state: 'detached' });
     await detail().getByRole('button', { name: 'Delete…' }).click();
     await detail().getByRole('button', { name: 'Keep it' }).click();
     await row('Ship the release').waitFor({ state: 'detached' });
@@ -918,8 +1107,24 @@ describe('Agents and rules', () => {
     const t2 = (await c.api('/api/ai-panel/rules/tokens', { method: 'POST', body: { name: 'reader two', agent: 'Reader' } })).json.value;
     await nav('Rules');
     const row = panel().locator('.grant-list li', { hasText: 'reader two' });
+    await row.waitFor();
+    const rows = await panel().locator('.grant-list li').count();
+    // a session made with it ends when it is replaced: it is refused from then on
+    const using = await c.mcpSession({ token: t2.token, client: 'Laptop' });
+    assert.equal((await using.call('task_list', {})).error, false);
+    // one click only arms it: the token in use is not replaced by a stray click
     await row.getByRole('button', { name: 'Replace' }).click();
+    await row.getByRole('button', { name: 'Click again to replace it' }).waitFor();
+    assert.equal(await panel().locator('.token-once').count(), 0, 'replaced on one click');
+    await page.waitForTimeout(700);
+    await row.getByRole('button', { name: 'Click again to replace it' }).click();
+    await panel().locator('.token-once code').waitFor();
     const shown = await panel().locator('.token-once code').innerText();
+    // the same row with a new secret: no revoked row piles up
+    assert.equal(await panel().locator('.grant-list li').count(), rows, 'replacing added a row');
+    const ended = (await c.api('/api/ai-panel/sessions')).json.value.filter((x) => x.client.startsWith('Laptop'));
+    assert.ok(ended.length && ended.every((x) => x.endedAt), 'the session of the replaced token still runs');
+    await using.close().catch(() => {});
     assert.match(shown, /^cdt_/);
     assert.ok((await c.mcp('task_list', {}, { token: t2.token })).error, 'the replaced token still works');
     const s2 = await c.mcpSession({ token: shown, client: 'CI' });
@@ -947,14 +1152,17 @@ describe('Agents and rules', () => {
       assert.equal(q.error, false, q.text);
       const qid = (await c.api('/api/ai-panel/inbox')).json.value.find((i) => i.title === 'Still needed?').id;
       const listed = (await again.call('inbox_list', {})).json;
-      const item = listed.waiting.find((w) => w.id === qid);
-      assert.equal(item?.thisSession, false, JSON.stringify(listed));
+      // a question is listed by its number in Notes; another session's is not marked this one's
+      const item = listed.waiting.find((w) => w.ref === q.json.ref);
+      assert.ok(item && item.thisSession === undefined && item.id === undefined, JSON.stringify(listed));
       assert.equal(listed.inbox.most, 200);
       assert.equal(listed.inbox.room, 200 - listed.inbox.open);
       const read = await agent.call('read_result', { id: qid });
       assert.ok(read.error, read.text);
-      const back = await again.call('inbox_withdraw', { ids: [qid], why: 'asked before the reconnect' });
+      // taken back by the number ask gave; Notes then reads it withdrawn, not open
+      const back = await again.call('inbox_withdraw', { ids: [q.json.ref], why: 'asked before the reconnect' });
       assert.equal(back.json.withdrawn, 1, back.text);
+      assert.equal((await again.call('read_result', { id: q.json.ref })).json.status, 'withdrawn');
     } finally {
       await one.close();
       await again.close();
@@ -1095,12 +1303,37 @@ describe('Sessions, activity and connecting', () => {
     const old = await c.token();
     await panel().getByRole('button', { name: 'Make a new token' }).click();
     await page.waitForTimeout(700); // a confirming click right after the first is ignored
-    await panel().getByRole('button', { name: /Click again: the old token/ }).click();
+    await panel().getByRole('button', { name: /Click again to make a new one: the old token/ }).click();
     await panel().getByText('A new token is in place').waitFor();
     const fresh = await c.token();
     assert.notEqual(fresh, old);
     assert.ok((await c.mcp('briefing', {}, { token: old })).error, 'the old token still works');
     assert.equal((await c.mcp('briefing', {}, { token: fresh })).error, false);
+  });
+
+  it('opens Tasks on what a card counts, and a task the person is still on leaves Overdue', async () => {
+    const late = (await c.api('/api/ai-panel/tasks', { method: 'POST', body: { title: 'Renew the certificate', due: '2020-01-02' } })).json.value;
+    await nav('Overview');
+    const card = panel().locator('.ov-card', { hasText: 'Overdue' });
+    await card.waitFor();
+    const n = Number(await card.locator('.ov-n').innerText());
+    assert.ok(n >= 1, `overdue: ${n}`);
+    await card.click();
+    const showing = (v) => waitFor(async () => (await panel().getByLabel('Show', { exact: true }).inputValue()) === v);
+    await showing('overdue');
+    await panel().locator('.task-row', { hasText: 'Renew the certificate' }).waitFor();
+    // a card again after another filter: the filter is set again
+    await panel().getByLabel('Show', { exact: true }).selectOption('all');
+    await nav('Overview');
+    await panel().locator('.ov-card', { hasText: 'Done this week' }).click();
+    await showing('done_week');
+    // still on it: out of the red card and list until that day
+    await nav('Overview');
+    const look = panel().getByRole('region', { name: 'Needs a look' }).locator('li', { hasText: 'Renew the certificate' });
+    await look.getByRole('button', { name: 'Still on it' }).click();
+    await page.waitForFunction((was) => [...document.querySelectorAll('.ov-card')].find((x) => x.textContent.includes('Overdue'))?.querySelector('.ov-n')?.textContent === String(was - 1), n);
+    assert.equal(await panel().getByRole('region', { name: 'Overdue' }).locator('li', { hasText: 'Renew the certificate' }).count(), 0);
+    await c.api(`/api/ai-panel/tasks/${late.id}`, { method: 'DELETE' });
   });
 
   it('sums it up on the overview, on a phone too', async () => {
@@ -1109,7 +1342,12 @@ describe('Sessions, activity and connecting', () => {
     const w = await c.mcp('summary_write', { scope: 'global', body: 'Done: found the crash loop cause.' });
     assert.equal(w.error, false, w.text);
     await panel().getByText('Done: found the crash loop cause.').waitFor();
-    await page.setViewportSize({ width: 390, height: 844 });
+    await page.setViewportSize({ width: 375, height: 844 });
+    // the pages as one menu, grouped and counted like the panels above; the list is not there
+    const menu = panel().getByRole('combobox', { name: 'AI page' });
+    await menu.waitFor();
+    assert.equal(await panel().getByRole('navigation', { name: 'AI panel' }).isVisible(), false);
+    assert.deepEqual(await menu.locator('optgroup').evaluateAll((gs) => gs.map((g) => g.label)), ['Work', 'How it works', 'What it did']);
     for (const p of ['Overview', 'Inbox', 'Tasks', 'Notes', 'Skills', 'Agents', 'Rules', 'Sessions', 'Activity', 'Connect']) {
       await nav(p);
       const wide = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);

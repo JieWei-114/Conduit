@@ -292,7 +292,7 @@ export default function App() {
       )}
       <main className="panel">
         {welcome && <Welcome onStart={start} onOpen={select} onClose={closeWelcome} />}
-        {settings && !welcome && <SettingsPanel />}
+        {settings && !welcome && <SettingsPanel onClose={() => setSettings(false)} backTo={TABS.find((t) => t.id === tab)?.label ?? 'the panels'} />}
         {TABS.map((t) => (
           <div
             key={t.id}
@@ -390,11 +390,11 @@ function Welcome({
               </li>
               <li>Open a new session of your assistant: it finds Conduit when a session starts.</li>
               <li>
-                Start with <code>/mcp__conduit__start</code> (in Claude Code): it reads your instructions, its memory and your tasks, and works through Conduit. End with{' '}
+                Start with <code>/mcp__conduit__start</code> (in Claude Code): it reads your instructions, what Notes holds and your tasks, and works through Conduit. End with{' '}
                 <code>/mcp__conduit__wrap-up</code>.
               </li>
             </ol>
-            <div className="welcome-tip">It reads only what you let it, every change waits for you, and the AI panel shows everything it did: tasks, memory, questions, rules.</div>
+            <div className="welcome-tip">It reads only what you let it, every change waits for you, and the AI panel shows everything it did: tasks, notes, questions, rules.</div>
           </div>
           <button
             type="button"

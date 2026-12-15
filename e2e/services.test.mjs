@@ -12,6 +12,7 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { launchBrowser, reveal, service, startConduit } from './lib/conduit.mjs';
+import { cleanUp, deleteKafkaTopics, deletePulsarTopics } from './lib/brokers.mjs';
 const PG = service('POSTGRES');
 const MY = service('MYSQL');
 const MONGO = service('MONGO');
@@ -39,7 +40,15 @@ before(async () => {
     // the admin API beside the broker (the sandbox's)
   });
 });
-after(async () => c?.stop());
+after(async () => {
+  // the broker topics this file creates (a watch's and the assistant's), so nothing is left
+  // behind; each step runs even when one before it fails
+  await cleanUp([
+    ['Conduit', async () => c?.stop()],
+    KAFKA && ['Kafka topics', () => deleteKafkaTopics(KAFKA, [`${T}-topic`, `${T}-ai`])],
+    PULSAR && ['Pulsar topics', () => deletePulsarTopics(PULSAR.replace(/^pulsar(\+ssl)?:\/\//, 'http://').replace(/:\d+$/, ':8080'), [`persistent://public/default/${T}`])],
+  ]);
+});
 
 /** A query as the window runs it: no read-only limits. */
 const sql = (driver, url, query) => c.api('/api/db/query', { method: 'POST', body: { driver, url, query } });

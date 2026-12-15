@@ -899,6 +899,8 @@ pub fn hints(
             "tls" if tcp_ok == Some(true) => out.push("The port accepts TCP connections, so the service is up: the failure is in the TLS layer above it. The cause below says why.".into()),
             "protocol" if tcp_ok == Some(true) => out.push("A TCP connection opened, then closed with no reply. Something in between (a proxy, VPN, firewall or load balancer) dropped it, or the server does not speak this protocol here. If the name goes through a VPN, the VPN may not route this network.".into()),
             "protocol" => out.push("The connection closed before a full reply arrived.".into()),
+            // the probe's own verdict, so the hint never contradicts the probe row under it
+            "timeout" if tcp_ok == Some(false) && refused => out.push(format!("No answer within {timeout_ms} ms, and the probe's connection was refused: nothing accepts connections on that port (a wrong port, or the service is down).")),
             "timeout" if tcp_ok == Some(false) => out.push(format!("No answer within {timeout_ms} ms, and the probe could not open a TCP connection either: the host is unreachable from here.")),
             "timeout" => out.push(format!("No complete answer within {timeout_ms} ms although the port accepts connections: the server is slow, or something in between holds the request. Raise the timeout to tell them apart.")),
             _ => {}
@@ -1505,6 +1507,10 @@ mod tests {
         let h = hints(&t, "connect", &chain, &refused, 1000);
         assert!(h.iter().any(|s| s.contains("refused")), "{h:?}");
         assert!(!h.iter().any(|s| s.contains("No route")), "{h:?}");
+        // a client that only timed out against a refused port: the hint agrees with the probe
+        let h = hints(&t, "timeout", &strings(&["no answer"]), &refused, 1000);
+        assert!(h.iter().any(|s| s.contains("refused")), "{h:?}");
+        assert!(!h.iter().any(|s| s.contains("unreachable")), "{h:?}");
     }
 
     #[test]

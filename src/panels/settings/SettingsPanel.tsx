@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { RESET_FLAG } from '../../lib/storeStatus';
 import { discardPending, LongField, PanelHead, Section } from '../../components/ui';
+import { formProblems } from './settingsForm';
 
 interface Values {
   port: number | null;
@@ -55,7 +56,7 @@ async function call(path: string, init?: RequestInit): Promise<View> {
 const RESTART_WAIT_MS = 15_000;
 
 /** Where Conduit listens and keeps its files. Saved now, applied when Conduit restarts. */
-export default function SettingsPanel() {
+export default function SettingsPanel({ onClose, backTo }: { onClose: () => void; backTo: string }) {
   const [view, setView] = useState<View | null>(null);
   const [form, setForm] = useState<Form>({ port: '', webhookPort: '', dataDir: '' });
   const [error, setError] = useState('');
@@ -112,15 +113,40 @@ export default function SettingsPanel() {
   };
 
   const set = (k: keyof Form) => (e: React.ChangeEvent<HTMLInputElement>) => setForm((f) => ({ ...f, [k]: e.target.value }));
-  const onEnter = (e: React.KeyboardEvent) => e.key === 'Enter' && dirty && !busy && save();
-  const portShown = Number(form.port) || view?.defaults.port || 7788;
+  // checked as typed, the way the server checks them: Save waits until every field is right
+  const problems = formProblems(form, view?.defaults.port ?? 7788);
+  const invalid = !!(problems.port || problems.webhookPort || problems.dataDir);
+  const canSave = dirty && !busy && !invalid;
+  const onEnter = (e: React.KeyboardEvent) => e.key === 'Enter' && canSave && save();
+  // Esc goes back to the panel Settings was opened over, unless a field is being typed in
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      // a dialog open on top (⌘K, a confirmation) takes its own Esc
+      if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector('[role="dialog"]')) return;
+      const el = document.activeElement;
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) return el.blur();
+      onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+  // the receiver port shown as the default follows a valid port only (never 69999 for 69998)
+  const portShown = (!problems.port && Number(form.port)) || view?.defaults.port || 7788;
   // as the server picks it: the next port, or the one before at the very top
   const webhookShown = portShown >= 65535 ? portShown - 1 : portShown + 1;
 
   return (
     <div className="settings">
       <div className="settings-inner">
-        <PanelHead title="Settings" tagline="Where Conduit listens and keeps its files. Changes apply when Conduit restarts." />
+        <PanelHead
+          title="Settings"
+          tagline="Where Conduit listens and keeps its files. Changes apply when Conduit restarts."
+          actions={
+            <button type="button" className="btn-secondary btn-sm" title={`Back to ${backTo} (Esc)`} onClick={onClose}>
+              ← Back to {backTo}
+            </button>
+          }
+        />
         {!view && !error && <div className="hint">Loading…</div>}
         {view?.notice && <div className="status warn">{view.notice}</div>}
         {(view?.overridden?.port || view?.overridden?.dataDir) && (
@@ -142,6 +168,7 @@ export default function SettingsPanel() {
                   <input
                     id="set-port"
                     inputMode="numeric"
+                    aria-invalid={!!problems.port}
                     value={form.port}
                     placeholder={String(view.defaults.port)}
                     onChange={set('port')}
@@ -155,6 +182,7 @@ export default function SettingsPanel() {
                   <input
                     id="set-webhook-port"
                     inputMode="numeric"
+                    aria-invalid={!!problems.webhookPort}
                     value={form.webhookPort}
                     placeholder={String(webhookShown)}
                     onChange={set('webhookPort')}
@@ -162,6 +190,11 @@ export default function SettingsPanel() {
                   />
                 </div>
               </div>
+              {(problems.port || problems.webhookPort) && (
+                <div className="hint text-bad" role="alert">
+                  {[problems.port, problems.webhookPort].filter(Boolean).join(' ')}
+                </div>
+              )}
               <div className="hint">
                 The window and its API use the port. Webhook callers, or a tunnel, use the receiver port; empty means the
                 port after the first. Running now on {view.running.port} and {view.running.webhookPort}.
@@ -173,9 +206,15 @@ export default function SettingsPanel() {
                 value={form.dataDir}
                 spellCheck={false}
                 placeholder={view.defaults.dataDir}
+                aria-invalid={!!problems.dataDir}
                 onChange={(v) => setForm((f) => ({ ...f, dataDir: v }))}
-                onEnter={() => dirty && !busy && save()}
+                onEnter={() => canSave && save()}
               />
+              {problems.dataDir && (
+                <div className="hint text-bad" role="alert">
+                  {problems.dataDir}
+                </div>
+              )}
               <div className="hint">
                 A full path, or one starting with ~; empty means the default. On restart the files move to the new
                 folder. If it already has Conduit's files, nothing is overwritten: you can use the files there instead.
@@ -185,7 +224,13 @@ export default function SettingsPanel() {
             </Section>
             <OpenAtLogin />
             <div className="inline mt-2">
-              <button type="button" className="btn-primary" disabled={!dirty || !!busy} onClick={() => save()}>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={!canSave}
+                title={invalid ? 'Correct the fields marked in red first' : undefined}
+                onClick={() => save()}
+              >
                 {busy === 'save' ? 'Saving…' : 'Save'}
               </button>
               {dirty && (

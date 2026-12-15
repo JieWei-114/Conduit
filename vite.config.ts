@@ -7,8 +7,10 @@ export default defineConfig({
   server: {
     port: 5188,
     proxy: {
-      // ws:true so the WebSocket-proxy endpoint upgrades through vite in dev
+      // ws:true so the WebSocket endpoints (the WebSocket proxy, the socket every stream rides)
+      // upgrade through vite in dev
       '/api/ws': { target: 'ws://localhost:7788', ws: true },
+      '/api/streams': { target: 'ws://localhost:7788', ws: true },
       '/api': 'http://localhost:7788',
     },
   },

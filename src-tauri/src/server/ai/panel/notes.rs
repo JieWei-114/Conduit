@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::db::{self, new_id, now};
-use super::tasks::{fts_query, topic_id};
+use super::tasks::{cjk_filter, fts_query, topic_id};
 use super::{changed, Actor};
 
 const KINDS: [&str; 4] = ["knowledge", "lesson", "question", "note"];
@@ -87,7 +87,7 @@ pub struct Filter {
     /// One kind; empty: every kind.
     #[serde(default)]
     pub kind: String,
-    /// `open` or `answered` (questions); empty: any.
+    /// `open`, `answered` or `withdrawn` (questions); empty: any.
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -130,6 +130,12 @@ fn note_row(c: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Note> {
         id: r.get("id")?,
         short: format!("N{}", r.get::<_, i64>("ref")?),
         status: match (kind.as_str(), &answered_at) {
+            // taken back by the assistant: closed, with no answer needed
+            ("question", Some(_))
+                if r.get::<_, Option<String>>("answered_by")?.as_deref() == Some(WITHDRAWN) =>
+            {
+                "withdrawn".into()
+            }
             ("question", Some(_)) => "answered".into(),
             ("question", None) => "open".into(),
             _ => String::new(),
@@ -179,13 +185,19 @@ pub fn list(f: &Filter) -> Result<Vec<Note>, String> {
             wh.push("notes_fts MATCH ?".into());
             args.push(q.into());
         }
+        if let Some((cond, words)) = cjk_filter(&f.q, &["n.title", "n.body", "n.answer"]) {
+            wh.push(cond);
+            args.extend(words.into_iter().map(Into::into));
+        }
         if KINDS.contains(&f.kind.as_str()) {
             wh.push("n.kind = ?".into());
             args.push(f.kind.clone().into());
         }
         match f.status.as_str() {
             "open" => wh.push("n.kind = 'question' AND n.answered_at IS NULL".into()),
-            "answered" => wh.push("n.kind = 'question' AND n.answered_at IS NOT NULL".into()),
+            // taken back is no answer
+            "answered" => wh.push("n.kind = 'question' AND n.answered_at IS NOT NULL AND coalesce(n.answered_by, '') != 'withdrawn'".into()),
+            "withdrawn" => wh.push("n.kind = 'question' AND n.answered_by = 'withdrawn'".into()),
             _ => {}
         }
         if f.for_assistant {
@@ -284,7 +296,7 @@ fn terms(text: &str) -> std::collections::BTreeSet<String> {
         "its", "how", "what", "when", "which", "who", "why", "all", "any", "one", "new", "fix",
         "add", "use", "can", "has", "have",
     ];
-    let is_cjk = |ch: char| matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF);
+    let is_cjk = super::alike::is_cjk;
     let mut out = std::collections::BTreeSet::new();
     let mut word = String::new();
     let mut prev_cjk: Option<char> = None;
@@ -314,8 +326,10 @@ fn terms(text: &str) -> std::collections::BTreeSet<String> {
 
 /// The knowledge and lessons that bear on `text` (a task's title and details, a topic), most
 /// first, at most `n`: named to the assistant as it starts the work, so it reads what it needs
-/// without every note in its context. Those of `topic` count for more; a match in the title more
-/// than one in the text.
+/// without every note in its context. A match in the title counts more than one in the text.
+/// Those of `topic` come first, and need less in common (two words in the text, or one in the
+/// title); one of another topic or none needs more (a title word and another, or four in the
+/// text): a word or two shared by chance is no reason to read a note.
 pub fn related(text: &str, topic: Option<&str>, n: usize) -> Result<Vec<Value>, String> {
     let want = terms(text);
     if want.is_empty() && topic.is_none() {
@@ -328,13 +342,14 @@ pub fn related(text: &str, topic: Option<&str>, n: usize) -> Result<Vec<Value>, 
         for_assistant: true,
         ..Default::default()
     })?;
-    let mut scored: Vec<(i64, &Note)> = all
+    // (of the topic, words in common): the topic's first, then the most in common
+    let mut scored: Vec<((bool, i64), &Note)> = all
         .iter()
         .filter(|x| matches!(x.kind.as_str(), "knowledge" | "lesson"))
         .filter_map(|x| {
             let title = terms(&x.title);
             let body = terms(&x.body);
-            let mut score: i64 = want
+            let words: i64 = want
                 .iter()
                 .map(|w| {
                     if title.contains(w) {
@@ -347,10 +362,8 @@ pub fn related(text: &str, topic: Option<&str>, n: usize) -> Result<Vec<Value>, 
                 })
                 .sum();
             let same_topic = topic.is_some() && x.topic.as_deref().map(str::to_lowercase) == topic;
-            if same_topic {
-                score += 2;
-            }
-            (score >= 3).then_some((score, x))
+            let enough = if same_topic { 2 } else { 4 };
+            (words >= enough).then_some(((same_topic, words), x))
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.short.cmp(&a.1.short)));
@@ -398,12 +411,13 @@ fn refuse_secret(ch: &Change, by: &Actor) -> Result<(), String> {
     if ch.hidden.is_some() {
         return Err("whether a note is kept from you is the user's to set".into());
     }
-    for text in [&ch.title, &ch.body, &ch.answer].into_iter().flatten() {
-        if let Some(part) = crate::server::ai::mask::secret_in_note(text) {
-            return Err(format!("this part looks like it holds a secret (a password, a token, a key): {part:?}. Notes never keep those: leave the value out, and write where the user keeps it instead"));
-        }
-    }
-    Ok(())
+    super::refuse_secret(
+        [&ch.title, &ch.body, &ch.answer]
+            .into_iter()
+            .flatten()
+            .map(String::as_str),
+        by,
+    )
 }
 
 /// Apply `ch` to note `id` as `by` (in the caller's transaction).
@@ -666,15 +680,91 @@ pub fn create_approved(ch: &Change) -> Result<Note, String> {
 /// Change a note. The assistant's change to knowledge or a lesson waits in the inbox, unless the
 /// user lets it write directly; a question's answer, a note's text, it writes itself.
 pub fn update(id: &str, ch: &Change, by: &Actor) -> Result<Outcome, String> {
+    update_with(id, ch, None, by)
+}
+
+/// [`update`], with the text changed a part at a time (`edit`: one section replaced or added
+/// to, or a part added at the end) rather than sent whole. The part is made on the text as it is
+/// when written, under the store's write lock: two writers changing two sections at once both
+/// land, neither puts back the other's old text.
+pub fn update_with(
+    id: &str,
+    ch: &Change,
+    edit: Option<&super::sections::Edit>,
+    by: &Actor,
+) -> Result<Outcome, String> {
+    let given = id;
     let id = &db::canon("notes", 'N', id)?;
+    if let Some(e) = edit {
+        if let Some(p) = e.problem() {
+            return Err(p.into());
+        }
+        if ch.body.is_some() {
+            return Err(
+                "give the whole text (`body`) or a part of it (`section`, `append`), not both"
+                    .into(),
+            );
+        }
+    }
     check(ch)?;
     refuse_secret(ch, by)?;
+    // what is written is checked, not the rest of the text the user wrote
+    if let Some(e) = edit {
+        if !by.is_you() {
+            super::refuse_secret(
+                [&e.replace, &e.append]
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+                by,
+            )?;
+        }
+    }
     let before = get(id)?
         .filter(|n| by.is_you() || !n.hidden)
-        .ok_or_else(|| format!("there is no note {id}"))?;
-    if proposed_kind(&before.kind, by) {
+        .ok_or_else(|| no_such_note(given))?;
+    // the assistant's "" opens a question again with the user's answer kept as a draft, as the
+    // user's "Open again" does: emptying it would wipe what the user wrote. Its own answer (a
+    // wrong one it takes back) is emptied as asked; a note that is no question has no answer
+    let reopened;
+    let theirs = before.answered_by.as_deref() != Some(by.word());
+    let ch = if !by.is_you()
+        && before.kind == "question"
+        && theirs
+        && ch.answer.as_deref().is_some_and(|a| a.trim().is_empty())
+    {
+        reopened = Change {
+            answer: None,
+            status: Some("open".into()),
+            ..ch.clone()
+        };
+        &reopened
+    } else {
+        ch
+    };
+    // knowledge and lessons wait for the user's yes, so a note does not become one by a change
+    // of kind either
+    let becomes = ch.kind.as_deref().filter(|k| *k != before.kind);
+    if proposed_kind(&before.kind, by) || becomes.is_some_and(|k| proposed_kind(k, by)) {
+        // what waits for the user's yes is the whole text the part makes
+        let edited;
+        let ch = match edit {
+            Some(e) => {
+                edited = Change {
+                    body: Some(e.apply(&before.body)?),
+                    ..ch.clone()
+                };
+                check(&edited)?;
+                &edited
+            }
+            None => ch,
+        };
+        let title = match becomes {
+            Some(k) => format!("Make {} {k}: {}", before.kind, before.title),
+            None => format!("Change {}: {}", before.kind, before.title),
+        };
         let inbox_id = super::inbox::propose(
-            &format!("Change {}: {}", before.kind, before.title),
+            &title,
             json!({ "type": "note.update", "note": id, "change": ch, "before": before }),
             None,
             by,
@@ -682,7 +772,28 @@ pub fn update(id: &str, ch: &Change, by: &Actor) -> Result<Outcome, String> {
         return Ok(Outcome::Proposed { inbox_id });
     }
     let n = db::with(|c| {
-        let tx = c.unchecked_transaction()?;
+        // immediate: another Conduit on the same store cannot write between the read of the
+        // text a part is made on and the write
+        let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+        let edited;
+        let ch = match edit {
+            Some(e) => {
+                let now = get_in(&tx, id)?.map(|n| n.body).unwrap_or_default();
+                let made = match e.apply(&now) {
+                    Ok(b) => Change {
+                        body: Some(b),
+                        ..ch.clone()
+                    },
+                    Err(why) => return Ok(Err(why)),
+                };
+                if let Err(why) = check(&made) {
+                    return Ok(Err(why));
+                }
+                edited = made;
+                &edited
+            }
+            None => ch,
+        };
         if let Err(e) = apply_in(&tx, id, ch, by.word())? {
             return Ok(Err(e));
         }
@@ -697,6 +808,16 @@ pub fn update(id: &str, ch: &Change, by: &Actor) -> Result<Outcome, String> {
     Ok(Outcome::Done(
         get(&n.id)?.ok_or_else(|| format!("there is no note {id}"))?,
     ))
+}
+
+/// What the assistant is told of a note it cannot have, missing or kept from it alike, in the
+/// words [`db::canon`] uses for a number that is not there: never the note's id.
+fn no_such_note(given: &str) -> String {
+    let g = given.trim().trim_start_matches('#');
+    match g.strip_prefix(['N', 'n']).unwrap_or(g).parse::<i64>() {
+        Ok(n) => format!("there is no N{n}"),
+        Err(_) => format!("there is no note {g}"),
+    }
 }
 
 /// Make a change the user approved in the inbox.
@@ -755,10 +876,10 @@ fn paths_in(text: &str) -> Vec<String> {
 /// names are still there; one that is gone marks it "may be stale" for the user, and the
 /// assistant is told.
 pub fn read_for_assistant(id: &str) -> Result<Note, String> {
-    // one the user keeps from it is, to it, not there
+    // one the user keeps from it is, to it, not there: told as one that never was
     let n = get(id)?
         .filter(|n| !n.hidden)
-        .ok_or_else(|| format!("there is no note {id}"))?;
+        .ok_or_else(|| no_such_note(id))?;
     // only what the user wrote: a path the assistant wrote would tell it whether any file exists
     if n.kind != "knowledge" || n.created_by != "you" {
         return Ok(n);
@@ -800,6 +921,23 @@ pub fn link_inbox(note: &str, inbox: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Who "answered" a question the assistant took back: its status reads `withdrawn`, and it is no
+/// longer counted open. Opening it again (or writing an answer in) makes it a question as before.
+pub const WITHDRAWN: &str = "withdrawn";
+
+/// The assistant took back the question it asked in the inbox: closed here too, unless it was
+/// answered meanwhile.
+pub fn withdrawn_in_inbox(note: &str) -> Result<(), String> {
+    db::with(|c| {
+        c.execute(
+            "UPDATE notes SET answered_at = ?1, answered_by = ?2, updated_at = ?1 WHERE id = ?3 AND answered_at IS NULL",
+            params![now(), WITHDRAWN, note],
+        )
+    })?;
+    changed("notes");
+    Ok(())
+}
+
 /// The user answered it in the inbox: written in here, theirs.
 pub fn answered_in_inbox(note: &str, answer: &str) -> Result<(), String> {
     db::with(|c| {
@@ -812,64 +950,285 @@ pub fn answered_in_inbox(note: &str, answer: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Notes of a kind that say the same thing in other words (their titles alike): what the user
-/// may merge, so Notes stays as long as what is known, not as long as the sessions. Questions
-/// are left out (each is its own).
-pub fn duplicates() -> Result<Vec<(Note, Note)>, String> {
+/// Notes of a kind that may say the same thing in other words (their titles, or their texts,
+/// [`similar`](super::alike::similar)): what the user may merge, so Notes stays as long as what is
+/// known, not as long as the sessions. Questions are left out (each is its own); for the
+/// assistant (the tidy prompt), so are those the user keeps from it.
+pub fn duplicates(for_assistant: bool) -> Result<Vec<Vec<Note>>, String> {
     let all = list(&Filter {
         sort: "oldest".into(),
+        for_assistant,
         ..Default::default()
     })?;
-    let mut pairs = vec![];
-    for (i, a) in all.iter().enumerate() {
-        if a.kind == "question" {
-            continue;
-        }
-        for b in all.iter().skip(i + 1) {
-            if b.kind == a.kind && super::alike::alike(&a.title, &b.title) {
-                pairs.push((a.clone(), b.clone()));
-            }
-        }
-    }
-    Ok(pairs)
+    // grouped, not paired: ten notes alike are one group of ten to look at, not 45 pairs
+    let notes: Vec<&Note> = all.iter().filter(|n| n.kind != "question").collect();
+    Ok(
+        super::alike::groups(&notes, |a, b| a.kind == b.kind && same_note(a, b))
+            .into_iter()
+            .map(|g| g.into_iter().map(|n| (*n).clone()).collect())
+            .collect(),
+    )
 }
 
-/// Merge note `from` into `into` (the user's to do): its text is added below, under its title
-/// when that says something else; a lesson's count is added; the topic and whether it is
-/// hidden carry over when `into` has none; then `from` goes.
-pub fn merge(from: &str, into: &str) -> Result<Note, String> {
-    let (from, into) = (
-        db::canon("notes", 'N', from)?,
-        db::canon("notes", 'N', into)?,
-    );
-    if from == into {
-        return Err("a note is not merged into itself".into());
+/// Whether two notes of a kind may say the same: their titles similar, or texts of some length
+/// alike (two notes titled apart that hold the same text).
+pub fn same_note(a: &Note, b: &Note) -> bool {
+    let long = |t: &str| t.split_whitespace().count() >= 4;
+    super::alike::similar(&a.title, &b.title)
+        || (long(&a.body) && long(&b.body) && super::alike::alike(&a.body, &b.body))
+}
+
+/// A note's row as JSON, every column, kept by a merge so taking it back restores the note as it
+/// was (its number, its dates, who wrote it).
+const NOTE_ROW_JSON: &str = "json_object('id', id, 'ref', ref, 'kind', kind, 'title', title, 'body', body, 'answer', answer, 'answered_at', answered_at, 'answered_by', answered_by, 'topic_id', topic_id, 'inbox_id', inbox_id, 'recurrences', recurrences, 'stale', stale, 'hidden', hidden, 'created_by', created_by, 'created_at', created_at, 'updated_at', updated_at)";
+/// What a merge changes in the note kept, before and after, to take it back.
+const KEPT_JSON: &str = "json_object('ref', ref, 'title', title, 'body', body, 'recurrences', recurrences, 'topic_id', topic_id, 'hidden', hidden)";
+/// How many merges are kept to be taken back.
+const MERGES_KEPT: i64 = 300;
+
+/// Merge the notes `from` into `into` (the user's to do, with the notes they chose): each one's
+/// text is added below, under its title when that says something else; a lesson's count is
+/// added; the topic and whether it is hidden carry over when `into` has none. The notes merged
+/// leave the lists but are kept, with what `into` held before, so the merge can be taken back
+/// ([`unmerge`]). Gives the note kept and the merge's id.
+pub fn merge(from: &[String], into: &str) -> Result<(Note, String), String> {
+    let into = db::canon("notes", 'N', into)?;
+    let mut ids: Vec<String> = vec![];
+    for f in from {
+        let f = db::canon("notes", 'N', f)?;
+        if f == into {
+            return Err("a note is not merged into itself".into());
+        }
+        if !ids.contains(&f) {
+            ids.push(f);
+        }
     }
+    if ids.is_empty() {
+        return Err("choose the notes to merge".into());
+    }
+    let merge_id = new_id();
+    let kept_json = |c: &Connection, id: &str| -> rusqlite::Result<String> {
+        c.query_row(
+            &format!("SELECT {KEPT_JSON} FROM notes WHERE id = ?1"),
+            [id],
+            |r| r.get(0),
+        )
+    };
     let n = db::with(|c| {
         let tx = c.unchecked_transaction()?;
-        let (Some(a), Some(b)) = (get_in(&tx, &from)?, get_in(&tx, &into)?) else {
-            return Ok(Err("there is no such note".to_string()));
+        let Some(b) = get_in(&tx, &into)? else {
+            return Ok(Err(format!("there is no note {into}")));
         };
-        let mut added = String::new();
-        if a.title.trim() != b.title.trim() {
-            added.push_str(&format!("**{}**\n", a.title.trim()));
+        let before = kept_json(&tx, &into)?;
+        let (mut body, mut count, mut rows) = (b.body.clone(), 0, vec![]);
+        for id in &ids {
+            let Some(a) = get_in(&tx, id)? else {
+                return Ok(Err(format!("there is no note {id}")));
+            };
+            rows.push(tx.query_row(
+                &format!("SELECT {NOTE_ROW_JSON} FROM notes WHERE id = ?1"),
+                [id],
+                |r| r.get::<_, String>(0),
+            )?);
+            let mut added = String::new();
+            if a.title.trim() != b.title.trim() {
+                added.push_str(&format!("**{}**\n", a.title.trim()));
+            }
+            added.push_str(a.body.trim());
+            body = match (body.trim().is_empty(), added.trim().is_empty()) {
+                (_, true) => body,
+                (true, false) => added,
+                (false, false) => format!("{}\n\n{added}", body.trim_end()),
+            };
+            if a.kind == "lesson" {
+                count += a.recurrences;
+            }
+            tx.execute(
+                "UPDATE notes SET topic_id = coalesce(topic_id, (SELECT topic_id FROM notes WHERE id = ?1)), hidden = max(hidden, (SELECT hidden FROM notes WHERE id = ?1)) WHERE id = ?2",
+                params![id, into],
+            )?;
+            tx.execute("DELETE FROM notes WHERE id = ?1", [id])?;
         }
-        added.push_str(a.body.trim());
-        let body = match (b.body.trim().is_empty(), added.trim().is_empty()) {
-            (_, true) => b.body.clone(),
-            (true, false) => added,
-            (false, false) => format!("{}\n\n{added}", b.body.trim_end()),
-        };
         tx.execute(
-            "UPDATE notes SET body = ?1, recurrences = recurrences + ?2, topic_id = coalesce(topic_id, (SELECT topic_id FROM notes WHERE id = ?3)), hidden = max(hidden, ?4), updated_at = ?5 WHERE id = ?6",
-            params![body, if a.kind == "lesson" { a.recurrences } else { 0 }, from, a.hidden as i64, now(), into],
+            "UPDATE notes SET body = ?1, recurrences = recurrences + ?2, updated_at = ?3 WHERE id = ?4",
+            params![body, count, now(), into],
         )?;
-        tx.execute("DELETE FROM notes WHERE id = ?1", [&from])?;
+        let after = kept_json(&tx, &into)?;
+        tx.execute(
+            "INSERT INTO note_merges (id, into_id, notes, before, after, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![merge_id, into, format!("[{}]", rows.join(",")), before, after, now()],
+        )?;
+        tx.execute(
+            "DELETE FROM note_merges WHERE rowid <= (SELECT max(rowid) FROM note_merges) - ?1",
+            [MERGES_KEPT],
+        )?;
         tx.commit()?;
         Ok(get_in(c, &into)?.ok_or_else(|| "it was not kept".to_string()))
     })??;
     changed("notes");
-    Ok(n)
+    Ok((n, merge_id))
+}
+
+/// A note as a merge names it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MergedNote {
+    pub short: String,
+    pub title: String,
+    pub kind: String,
+}
+
+/// A merge the user can take back: the notes merged and the note they went into (as it was
+/// named then; it may have been changed or deleted since).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Merge {
+    pub id: String,
+    pub at: String,
+    pub into: MergedNote,
+    pub notes: Vec<MergedNote>,
+}
+
+/// The latest merges, newest first.
+pub fn merges(limit: usize) -> Result<Vec<Merge>, String> {
+    let rows: Vec<(String, String, String, String)> = db::with(|c| {
+        let mut st =
+            c.prepare("SELECT id, at, notes, after FROM note_merges ORDER BY rowid DESC LIMIT ?1")?;
+        let rows = st.query_map([limit as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        rows.collect()
+    })?;
+    let named = |v: &Value, kind: &str| MergedNote {
+        short: format!("N{}", v["ref"].as_i64().unwrap_or_default()),
+        title: v["title"].as_str().unwrap_or_default().to_string(),
+        kind: v["kind"].as_str().unwrap_or(kind).to_string(),
+    };
+    Ok(rows
+        .into_iter()
+        .map(|(id, at, notes, after)| {
+            let notes: Vec<Value> = serde_json::from_str(&notes).unwrap_or_default();
+            let after: Value = serde_json::from_str(&after).unwrap_or_default();
+            let kind = notes.first().and_then(|n| n["kind"].as_str()).unwrap_or("");
+            Merge {
+                id,
+                at,
+                into: named(&after, kind),
+                notes: notes.iter().map(|n| named(n, "")).collect(),
+            }
+        })
+        .collect())
+}
+
+/// A merge taken back: the notes it merged, back as they were, and the note they went into.
+/// `whole` is false when that note was changed since in a way that left the merged text no
+/// longer findable in it (or it is gone): the notes are back, but their text stays there too.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Unmerged {
+    pub restored: Vec<Note>,
+    pub into: Option<Note>,
+    pub whole: bool,
+}
+
+/// Take merge `id` back: the notes merged come back with their numbers, and what the merge added
+/// to the note kept is taken out of it again (its text, a lesson's count, the topic and whether
+/// it is hidden when they came with the merge), keeping whatever was changed in it since.
+pub fn unmerge(id: &str) -> Result<Unmerged, String> {
+    let out = db::with(|c| {
+        let tx = c.unchecked_transaction()?;
+        let Some((into_id, notes, before, after)) = tx
+            .query_row(
+                "SELECT into_id, notes, before, after FROM note_merges WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(Err("that merge is no longer kept".to_string()));
+        };
+        let notes: Vec<Value> = serde_json::from_str(&notes).unwrap_or_default();
+        let before: Value = serde_json::from_str(&before).unwrap_or_default();
+        let after: Value = serde_json::from_str(&after).unwrap_or_default();
+        let mut whole = true;
+        let now_kept: Option<(String, i64, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT body, recurrences, topic_id, hidden FROM notes WHERE id = ?1",
+                [&into_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((body, count, topic, hidden)) = now_kept {
+            let (was, then) = (
+                before["body"].as_str().unwrap_or_default(),
+                after["body"].as_str().unwrap_or_default(),
+            );
+            // as the merge left it: as it was before; changed since: only the merged text out
+            let body = if body == then {
+                was.to_string()
+            } else {
+                let added = then.strip_prefix(was.trim_end()).unwrap_or_default();
+                if !added.trim().is_empty() && body.contains(added) {
+                    body.replacen(added, "", 1)
+                } else {
+                    whole = added.trim().is_empty();
+                    body
+                }
+            };
+            let added_count = after["recurrences"].as_i64().unwrap_or_default()
+                - before["recurrences"].as_i64().unwrap_or_default();
+            let carried = |k: &str| before[k].is_null() || before[k] == json!(0);
+            let topic = if carried("topic_id")
+                && topic.as_deref() == after["topic_id"].as_str()
+                && topic.is_some()
+            {
+                None
+            } else {
+                topic
+            };
+            let hidden = if carried("hidden") && after["hidden"] == json!(1) {
+                0
+            } else {
+                hidden
+            };
+            tx.execute(
+                "UPDATE notes SET body = ?1, recurrences = max(1, ?2), topic_id = ?3, hidden = ?4, updated_at = ?5 WHERE id = ?6",
+                params![body, count - added_count, topic, hidden, now(), into_id],
+            )?;
+        } else {
+            whole = false;
+        }
+        let mut restored = vec![];
+        for n in &notes {
+            let row = n.to_string();
+            tx.execute(
+                "INSERT INTO notes (id, ref, kind, title, body, answer, answered_at, answered_by, topic_id, inbox_id, recurrences, stale, hidden, created_by, created_at, updated_at)
+                 SELECT json_extract(?1, '$.id'), json_extract(?1, '$.ref'), json_extract(?1, '$.kind'), json_extract(?1, '$.title'), json_extract(?1, '$.body'), json_extract(?1, '$.answer'), json_extract(?1, '$.answered_at'), json_extract(?1, '$.answered_by'),
+                        (SELECT id FROM topics WHERE id = json_extract(?1, '$.topic_id')),
+                        json_extract(?1, '$.inbox_id'), json_extract(?1, '$.recurrences'), json_extract(?1, '$.stale'), json_extract(?1, '$.hidden'), json_extract(?1, '$.created_by'), json_extract(?1, '$.created_at'), json_extract(?1, '$.updated_at')",
+                [&row],
+            )?;
+            if let Some(back) = get_in(&tx, n["id"].as_str().unwrap_or_default())? {
+                restored.push(back);
+            }
+        }
+        tx.execute("DELETE FROM note_merges WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(Ok(Unmerged {
+            restored,
+            into: get_in(c, &into_id)?,
+            whole,
+        }))
+    })??;
+    changed("notes");
+    Ok(out)
 }
 
 /// Delete a note: the user's to do, in the panel.
@@ -890,6 +1249,8 @@ pub fn routes() -> Router {
         .route("/", routing::get(list_route).post(create_route))
         .route("/duplicates", routing::get(duplicates_route))
         .route("/merge", routing::post(merge_route))
+        .route("/merges", routing::get(merges_route))
+        .route("/merges/:id/undo", routing::post(unmerge_route))
         .route(
             "/:id",
             routing::get(get_route)
@@ -918,19 +1279,22 @@ async fn update_route(Path(id): Path<String>, Json(ch): Json<Change>) -> Json<Va
     answer(update(&id, &ch, &Actor::You).and_then(Outcome::done))
 }
 async fn duplicates_route() -> Json<Value> {
-    answer(duplicates().map(|ps| {
-        ps.into_iter()
-            .map(|(a, b)| json!({ "a": a, "b": b }))
-            .collect::<Vec<_>>()
-    }))
+    answer(duplicates(false))
 }
 #[derive(Deserialize)]
 struct MergeArgs {
-    from: String,
+    /// the notes the user chose to merge
+    from: Vec<String>,
     into: String,
 }
 async fn merge_route(Json(m): Json<MergeArgs>) -> Json<Value> {
-    answer(merge(&m.from, &m.into))
+    answer(merge(&m.from, &m.into).map(|(note, merge)| json!({ "note": note, "merge": merge })))
+}
+async fn merges_route() -> Json<Value> {
+    answer(merges(20))
+}
+async fn unmerge_route(Path(id): Path<String>) -> Json<Value> {
+    answer(unmerge(&id))
 }
 async fn delete_route(Path(id): Path<String>) -> Json<Value> {
     answer(delete(&id).map(|_| json!({ "deleted": id })))
@@ -947,6 +1311,133 @@ mod tests {
 
     fn made(v: Value, by: &Actor) -> Note {
         create(&ch(v), by).unwrap().done().unwrap()
+    }
+
+    fn edit(
+        section: Option<&str>,
+        text: Option<&str>,
+        append: Option<&str>,
+    ) -> super::super::sections::Edit {
+        super::super::sections::Edit {
+            section: section.map(str::to_string),
+            nth: None,
+            replace: text.map(str::to_string),
+            append: append.map(str::to_string),
+        }
+    }
+
+    // two sessions each changing their own section at once: had each sent the whole text back,
+    // the later one would put back the other's old section
+    #[test]
+    fn writers_changing_two_sections_at_once_both_land() {
+        let _g = fresh();
+        let heads: Vec<String> = (0..6).map(|i| format!("Part {i}")).collect();
+        let body = heads
+            .iter()
+            .map(|h| format!("## {h}\nold"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let n = made(json!({ "title": "Runbook", "body": body }), &Actor::You);
+        let writers: Vec<_> = heads
+            .iter()
+            .cloned()
+            .map(|h| {
+                let id = n.id.clone();
+                std::thread::spawn(move || {
+                    for i in 0..5 {
+                        let e = edit(Some(&h), None, Some(&format!("{h} line {i}")));
+                        update_with(&id, &Change::default(), Some(&e), &Actor::assistant())
+                            .unwrap();
+                    }
+                    let e = edit(Some(&h), Some(&format!("{h} rewritten")), None);
+                    update_with(&id, &Change::default(), Some(&e), &Actor::assistant()).unwrap();
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let after = get(&n.id).unwrap().unwrap().body;
+        for h in &heads {
+            let s = super::super::sections::find(&after, h, None).unwrap();
+            assert_eq!(
+                super::super::sections::body(&after, &s),
+                format!("{h} rewritten"),
+                "{after}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_note_is_changed_as_a_whole_change_would_be() {
+        let _g = fresh();
+        let n = made(
+            json!({ "title": "支付回调", "body": "## 背景\n重试三次。\n\n## 决定\n五次。" }),
+            &Actor::You,
+        );
+        // the assistant's change to a note: written directly
+        let e = edit(Some("决定"), Some("三次。"), None);
+        let Outcome::Done(d) = update_with(
+            &n.short,
+            &ch(json!({ "title": "支付回调重试" })),
+            Some(&e),
+            &Actor::assistant(),
+        )
+        .unwrap() else {
+            panic!("a note is the assistant's to change")
+        };
+        assert_eq!(d.body, "## 背景\n重试三次。\n\n## 决定\n三次。");
+        assert_eq!(d.title, "支付回调重试");
+        // a missing heading changes nothing
+        let gone = edit(Some("没有"), Some("x"), None);
+        let why = update_with(
+            &n.short,
+            &Change::default(),
+            Some(&gone),
+            &Actor::assistant(),
+        )
+        .unwrap_err();
+        assert!(
+            why.contains("no section headed \"没有\"") && why.contains("## 背景"),
+            "{why}"
+        );
+        assert_eq!(get(&n.id).unwrap().unwrap().body, d.body);
+        // the whole text and a part of it at once: which one is meant?
+        assert!(update_with(
+            &n.short,
+            &ch(json!({ "body": "x" })),
+            Some(&e),
+            &Actor::assistant()
+        )
+        .is_err());
+        // a secret in the part is refused; one already in the user's text does not block a change
+        let secret = edit(None, None, Some("password: Xk9$mPq2wZ!vB7"));
+        assert!(update_with(
+            &n.short,
+            &Change::default(),
+            Some(&secret),
+            &Actor::assistant()
+        )
+        .is_err());
+        // knowledge: the whole text the part makes waits for the user's yes, the note unchanged
+        let k = made(
+            json!({ "kind": "knowledge", "title": "Retries", "body": "## A\n1\n\n## B\n2" }),
+            &Actor::You,
+        );
+        let e = edit(Some("B"), None, Some("3"));
+        match update_with(&k.short, &Change::default(), Some(&e), &Actor::assistant()).unwrap() {
+            Outcome::Proposed { inbox_id } => {
+                let item = super::super::inbox::get(&inbox_id).unwrap().unwrap();
+                assert_eq!(
+                    item.body["change"]["body"],
+                    json!("## A\n1\n\n## B\n2\n\n3"),
+                    "{:?}",
+                    item.body
+                );
+            }
+            o => panic!("knowledge waits for a yes: {o:?}"),
+        }
+        assert_eq!(get(&k.id).unwrap().unwrap().body, "## A\n1\n\n## B\n2");
     }
 
     #[test]
@@ -1086,6 +1577,76 @@ mod tests {
     }
 
     #[test]
+    fn the_assistant_reopening_a_question_keeps_the_answer_and_a_note_becomes_knowledge_only_on_a_yes(
+    ) {
+        let _g = fresh();
+        let ai = Actor::assistant();
+        let q = made(
+            json!({ "kind": "question", "title": "Which region?" }),
+            &Actor::You,
+        );
+        update(
+            &q.short,
+            &ch(json!({ "answer": "ap-southeast-1" })),
+            &Actor::You,
+        )
+        .unwrap();
+        // "" opens it again; the user's answer stays, as a draft (it used to be wiped)
+        let r = update(&q.short, &ch(json!({ "answer": "" })), &ai)
+            .unwrap()
+            .done()
+            .unwrap();
+        assert_eq!(
+            (r.status.as_str(), r.answer.as_str()),
+            ("open", "ap-southeast-1")
+        );
+        // its own wrong answer, taken back with "": emptied, not kept as a draft
+        update(&q.short, &ch(json!({ "answer": "eu-west-1" })), &ai).unwrap();
+        let r = update(&q.short, &ch(json!({ "answer": "" })), &ai)
+            .unwrap()
+            .done()
+            .unwrap();
+        assert_eq!((r.status.as_str(), r.answer.as_str()), ("open", ""));
+        // a question taken back is no answered one, and is found as withdrawn
+        let w = made(
+            json!({ "kind": "question", "title": "Which zone?" }),
+            &Actor::You,
+        );
+        withdrawn_in_inbox(&w.id).unwrap();
+        let by = |status: &str| -> Vec<String> {
+            list(&Filter {
+                status: status.into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .map(|n| n.short)
+            .collect()
+        };
+        assert!(!by("answered").contains(&w.short));
+        assert_eq!(by("withdrawn"), std::slice::from_ref(&w.short));
+        // a note made knowledge (or a lesson) by a change of kind waits like knowledge added
+        let n = made(json!({ "title": "UAT resets every Monday" }), &Actor::You);
+        for kind in ["knowledge", "lesson"] {
+            let o = update(&n.short, &ch(json!({ "kind": kind })), &ai).unwrap();
+            assert!(matches!(o, Outcome::Proposed { .. }), "{kind}: {o:?}");
+            assert_eq!(
+                get(&n.id).unwrap().unwrap().kind,
+                "note",
+                "unchanged until approved"
+            );
+        }
+        // its title and text, and a note kept a note, it still writes itself
+        let o = update(
+            &n.short,
+            &ch(json!({ "kind": "note", "body": "at 02:00" })),
+            &ai,
+        )
+        .unwrap();
+        assert!(matches!(o, Outcome::Done(_)));
+    }
+
+    #[test]
     fn a_note_kept_from_the_assistant_is_not_there_for_it_at_all() {
         let _g = fresh();
         let secret = made(
@@ -1102,16 +1663,26 @@ mod tests {
         })
         .unwrap();
         assert_eq!(mine.len(), 1);
-        assert!(read_for_assistant(&secret.short).is_err());
+        // told exactly as of a number that is not there: neither that it is, nor its id
+        let missing = "there is no N99";
+        assert_eq!(read_for_assistant("N99").unwrap_err(), missing);
+        let hid = format!("there is no {}", secret.short);
+        assert_eq!(read_for_assistant(&secret.short).unwrap_err(), hid);
         assert_eq!(counts(None).unwrap()["knowledge"], 1);
         let r = related("payment team callbacks", None, 5).unwrap();
         assert_eq!(r.len(), 1);
-        assert!(update(
+        let e = update(
             &secret.short,
             &ch(json!({ "title": "x" })),
-            &Actor::assistant()
+            &Actor::assistant(),
         )
-        .is_err());
+        .unwrap_err();
+        assert_eq!(e, hid);
+        assert!(!e.contains(&secret.id));
+        assert_eq!(
+            update("N99", &ch(json!({ "title": "x" })), &Actor::assistant()).unwrap_err(),
+            missing
+        );
         assert!(create(
             &ch(json!({ "kind": "note", "title": "x", "hidden": false })),
             &Actor::assistant()
@@ -1132,6 +1703,25 @@ mod tests {
         );
     }
 
+    // twenty notes named alike were 190 pairs to set aside one by one
+    #[test]
+    fn notes_alike_come_as_one_group_not_every_pair() {
+        let _g = fresh();
+        for i in 1..=20 {
+            made(
+                json!({ "kind": "knowledge", "title": format!("Retry policy of service {i}") }),
+                &Actor::You,
+            );
+        }
+        let groups = duplicates(false).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 20);
+        assert_eq!(
+            groups[0][0].title, "Retry policy of service 1",
+            "oldest first"
+        );
+    }
+
     #[test]
     fn notes_saying_the_same_are_found_and_merged_into_one() {
         let _g = fresh();
@@ -1147,9 +1737,10 @@ mod tests {
             json!({ "kind": "note", "title": "Back up the DB before a migration" }),
             &Actor::You,
         );
-        let pairs = duplicates().unwrap();
-        assert_eq!(pairs.len(), 1, "of one kind only");
-        let kept = merge(&a.short, &b.short).unwrap();
+        let groups = duplicates(false).unwrap();
+        assert_eq!(groups.len(), 1, "of one kind only");
+        assert_eq!(groups[0].len(), 2);
+        let (kept, _) = merge(std::slice::from_ref(&a.short), &b.short).unwrap();
         assert_eq!(kept.id, b.id);
         assert_eq!(
             kept.body,
@@ -1157,15 +1748,116 @@ mod tests {
         );
         assert_eq!(kept.topic.as_deref(), Some("UAT"), "the topic carried over");
         assert!(get(&a.id).unwrap().is_none());
-        assert!(duplicates().unwrap().is_empty());
-        assert!(merge(&b.short, &b.short).is_err());
+        assert!(duplicates(false).unwrap().is_empty());
+        assert!(merge(std::slice::from_ref(&b.short), &b.short).is_err());
+        assert!(merge(&[], &b.short).is_err());
         // two lessons: their counts add up
         let l = made(
             json!({ "kind": "lesson", "title": "Read the events first" }),
             &Actor::You,
         );
         db::with(|c| c.execute("INSERT INTO notes (id, ref, kind, title, recurrences, created_by, created_at, updated_at) VALUES ('l2', 99, 'lesson', 'Read the events before restarting', 2, 'you', ?1, ?1)", [now()])).unwrap();
-        assert_eq!(merge("N99", &l.short).unwrap().recurrences, 3);
+        let (kept, m) = merge(&["N99".to_string()], &l.short).unwrap();
+        assert_eq!(kept.recurrences, 3);
+        // taken back: the count it brought goes with it
+        unmerge(&m).unwrap();
+        assert_eq!(get(&l.id).unwrap().unwrap().recurrences, 1);
+        assert_eq!(get("l2").unwrap().unwrap().recurrences, 2);
+    }
+
+    // one click merged and deleted a whole group with no way back
+    #[test]
+    fn only_the_notes_chosen_are_merged_and_a_merge_can_be_taken_back() {
+        let _g = fresh();
+        let a = made(
+            json!({ "kind": "knowledge", "title": "Read the pod events first", "body": "OOMKilled shows there", "topic": "UAT", "hidden": true }),
+            &Actor::You,
+        );
+        let b = made(
+            json!({ "kind": "knowledge", "title": "Read the pod events first!", "body": "" }),
+            &Actor::You,
+        );
+        let c = made(
+            json!({ "kind": "knowledge", "title": "Read the pod events first, always", "body": "before a restart" }),
+            &Actor::You,
+        );
+        assert_eq!(duplicates(false).unwrap()[0].len(), 3);
+        // the user picks two of the three
+        let (kept, merge_id) = merge(std::slice::from_ref(&a.short), &c.short).unwrap();
+        assert_eq!(
+            kept.body,
+            "before a restart\n\n**Read the pod events first**\nOOMKilled shows there"
+        );
+        assert_eq!(kept.topic.as_deref(), Some("UAT"));
+        assert!(kept.hidden);
+        assert!(get(&b.id).unwrap().is_some(), "not chosen: kept as it is");
+        assert!(get(&a.id).unwrap().is_none());
+        let listed = merges(10).unwrap();
+        assert_eq!(listed[0].id, merge_id);
+        assert_eq!(listed[0].into.short, c.short);
+        assert_eq!(listed[0].notes[0].short, a.short);
+        // taken back: the note as it was, the kept one as it was
+        let back = unmerge(&merge_id).unwrap();
+        assert!(back.whole);
+        assert_eq!(back.restored, vec![get(&a.id).unwrap().unwrap()]);
+        let a2 = get(&a.id).unwrap().unwrap();
+        assert_eq!(
+            (
+                a2.short.as_str(),
+                a2.body.as_str(),
+                a2.created_at.as_str(),
+                a2.hidden
+            ),
+            (
+                a.short.as_str(),
+                a.body.as_str(),
+                a.created_at.as_str(),
+                true
+            )
+        );
+        assert_eq!(a2.topic.as_deref(), Some("UAT"));
+        let c2 = get(&c.id).unwrap().unwrap();
+        assert_eq!(
+            (
+                c2.body.as_str(),
+                c2.recurrences,
+                c2.topic.clone(),
+                c2.hidden
+            ),
+            ("before a restart", 1, None, false)
+        );
+        assert!(merges(10).unwrap().is_empty());
+        assert!(unmerge(&merge_id).is_err(), "taken back once");
+        // the kept note changed after the merge: only the merged text comes out of it
+        let (_, m2) = merge(&[b.short.clone(), a.short.clone()], &c.short).unwrap();
+        update(
+            &c.id,
+            &ch(json!({ "title": "Read the pod events before restarting" })),
+            &Actor::You,
+        )
+        .unwrap();
+        let mut now_body = get(&c.id).unwrap().unwrap().body;
+        now_body.push_str("\n\nadded later");
+        update(&c.id, &ch(json!({ "body": now_body })), &Actor::You).unwrap();
+        let back = unmerge(&m2).unwrap();
+        assert!(back.whole);
+        assert_eq!(back.restored.len(), 2);
+        assert_eq!(
+            get(&c.id).unwrap().unwrap().body,
+            "before a restart\n\nadded later"
+        );
+        // the merged text edited away: the notes come back, and it is said that the text stays
+        let (_, m3) = merge(std::slice::from_ref(&b.short), &a.short).unwrap();
+        let (_, m4) = merge(std::slice::from_ref(&a.short), &c.short).unwrap();
+        let back = unmerge(&m3).unwrap();
+        assert!(!back.whole, "its note went on into another");
+        assert!(back.into.is_none());
+        assert!(get(&b.id).unwrap().is_some());
+        update(&c.id, &ch(json!({ "body": "rewritten" })), &Actor::You).unwrap();
+        let back = unmerge(&m4).unwrap();
+        assert!(!back.whole);
+        assert_eq!(get(&c.id).unwrap().unwrap().body, "rewritten");
+        assert!(get(&a.id).unwrap().is_some());
     }
 
     #[test]

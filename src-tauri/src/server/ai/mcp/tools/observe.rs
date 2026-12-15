@@ -17,6 +17,7 @@ use crate::server::text::counted;
 struct ConfigReadArgs {
     /// A Config source's name, from `connections` (under `config`); it must allow you to read.
     #[serde(alias = "source")]
+    #[schemars(extend("aliases" = ["source"]))]
     connection: String,
     /// Only keys containing this text.
     contains: Option<String>,
@@ -44,6 +45,7 @@ struct ConfigDiffArgs {
 struct LogsReadArgs {
     /// A Logs source's name, from `connections` (under `logs`); it must allow you to read.
     #[serde(alias = "source")]
+    #[schemars(extend("aliases" = ["source"]))]
     connection: String,
     /// How many of the latest lines. Default 200, at most 2000.
     lines: Option<usize>,
@@ -61,6 +63,7 @@ struct LogsReadArgs {
 struct MetricsReadArgs {
     /// A Metrics source's name, from `connections` (under `metrics`); it must allow you to read.
     #[serde(alias = "source")]
+    #[schemars(extend("aliases" = ["source"]))]
     connection: String,
     /// Endpoint or command source: metrics whose name contains this.
     name: Option<String>,
@@ -125,10 +128,9 @@ impl Conduit {
         &self,
         Parameters(a): Parameters<ConfigReadArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let detail = json!({ "source": a.connection, "contains": a.contains });
         let saved = match assistant::readable(assistant::CONFIG_SOURCES, "Config", &a.connection) {
             Ok(s) => s,
-            Err(e) => return refused("config_read", e, detail),
+            Err(e) => return refused("config_read", e),
         };
         match crate::server::observe::config::read_saved(&saved).await {
             Ok(read) => {
@@ -143,12 +145,11 @@ impl Conduit {
                 );
                 let shown: Vec<Value> = matching.iter().skip(from).take(limit).cloned().collect();
                 let next = from + shown.len();
-                assistant::record(
-                    "config_read",
-                    &format!("Read {} of {}", counted(shown.len(), "key"), a.connection),
-                    true,
-                    detail,
-                );
+                assistant::record(&format!(
+                    "Read {} of {}",
+                    counted(shown.len(), "key"),
+                    a.connection
+                ));
                 let mut out = json!({ "source": a.connection, "format": read.format, "entries": shown, "total": matching.len() });
                 if next < matching.len() {
                     out["next"] = json!(next);
@@ -160,12 +161,7 @@ impl Conduit {
                 result(Ok(for_ai(out)))
             }
             Err(e) => {
-                assistant::record(
-                    "config_read",
-                    &format!("Could not read {}: {e}", a.connection),
-                    false,
-                    detail,
-                );
+                assistant::record(&format!("Could not read {}: {e}", a.connection));
                 result(Err(source_error(&e, &saved, &a.connection)))
             }
         }
@@ -179,13 +175,8 @@ impl Conduit {
         Parameters(a): Parameters<ConfigDiffArgs>,
     ) -> Result<CallToolResult, McpError> {
         use std::collections::HashMap;
-        let detail = json!({ "sources": a.sources, "contains": a.contains });
         if a.sources.len() < 2 {
-            return refused(
-                "config_diff",
-                "name two or more sources to compare".into(),
-                detail,
-            );
+            return refused("config_diff", "name two or more sources to compare".into());
         }
         // each read once: compared on the real values, shown masked
         // each source: its name, and by key its (real, shown) value
@@ -196,7 +187,7 @@ impl Conduit {
         for name in &a.sources {
             let saved = match assistant::readable(assistant::CONFIG_SOURCES, "Config", name) {
                 Ok(s) => s,
-                Err(e) => return refused("config_diff", e, detail),
+                Err(e) => return refused("config_diff", e),
             };
             let r = match crate::server::observe::config::read_saved(&saved).await {
                 Ok(r) => r,
@@ -234,16 +225,11 @@ impl Conduit {
                 .collect();
             rows.push(json!({ "key": key, "same": same, "values": values }));
         }
-        assistant::record(
-            "config_diff",
-            &format!(
-                "Compared {} ({} differ)",
-                a.sources.join(", "),
-                counted(rows.iter().filter(|r| r["same"] == false).count(), "key")
-            ),
-            true,
-            detail,
-        );
+        assistant::record(&format!(
+            "Compared {} ({} differ)",
+            a.sources.join(", "),
+            counted(rows.iter().filter(|r| r["same"] == false).count(), "key")
+        ));
         result(Ok(for_ai(json!({
             "sources": a.sources,
             "keys": rows,
@@ -258,11 +244,10 @@ impl Conduit {
         &self,
         Parameters(a): Parameters<MetricsReadArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let detail = json!({ "source": a.connection, "name": a.name, "labels": a.labels, "query": a.query, "minutes": a.minutes });
         let saved = match assistant::readable(assistant::METRICS_SOURCES, "Metrics", &a.connection)
         {
             Ok(s) => s,
-            Err(e) => return refused("metrics_read", e, detail),
+            Err(e) => return refused("metrics_read", e),
         };
         let labels = crate::server::observe::metrics::label_filter(a.labels.as_deref());
         match crate::server::observe::metrics::for_assistant(
@@ -275,21 +260,11 @@ impl Conduit {
         .await
         {
             Ok(out) => {
-                assistant::record(
-                    "metrics_read",
-                    &format!("Read metrics of {}", a.connection),
-                    true,
-                    detail,
-                );
+                assistant::record(&format!("Read metrics of {}", a.connection));
                 result(Ok(for_ai(out)))
             }
             Err(e) => {
-                assistant::record(
-                    "metrics_read",
-                    &format!("Could not read {}: {e}", a.connection),
-                    false,
-                    detail,
-                );
+                assistant::record(&format!("Could not read {}: {e}", a.connection));
                 result(Err(source_error(&e, &saved, &a.connection)))
             }
         }
@@ -303,10 +278,9 @@ impl Conduit {
         Parameters(a): Parameters<LogsReadArgs>,
     ) -> Result<CallToolResult, McpError> {
         // the query and the window are kept with the call: the user sees in Activity what was asked
-        let detail = json!({ "source": a.connection, "lines": a.lines, "contains": a.contains, "query": a.query, "from": a.from, "to": a.to });
         let source = match assistant::readable(assistant::LOG_SOURCES, "Logs", &a.connection) {
             Ok(s) => s,
-            Err(e) => return refused("logs_read", e, detail),
+            Err(e) => return refused("logs_read", e),
         };
         let n = a.lines.unwrap_or(200).clamp(1, 2000);
         let contains = a.contains.clone().filter(|c| !c.is_empty());
@@ -317,21 +291,15 @@ impl Conduit {
         };
         match crate::server::observe::logs::read_any(&source, n, contains.as_deref(), &sls).await {
             Ok(lines) => {
-                assistant::record(
-                    "logs_read",
-                    &format!("Read {} of {}", counted(lines.len(), "line"), a.connection),
-                    true,
-                    detail,
-                );
+                assistant::record(&format!(
+                    "Read {} of {}",
+                    counted(lines.len(), "line"),
+                    a.connection
+                ));
                 result(Ok(newest_that_fit(&a.connection, lines)))
             }
             Err(e) => {
-                assistant::record(
-                    "logs_read",
-                    &format!("Could not read {}: {e}", a.connection),
-                    false,
-                    detail,
-                );
+                assistant::record(&format!("Could not read {}: {e}", a.connection));
                 result(Err(e))
             }
         }

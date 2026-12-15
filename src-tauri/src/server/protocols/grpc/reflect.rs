@@ -328,7 +328,9 @@ fn build_template(md: &MessageDescriptor, depth: usize) -> Value {
         } else {
             sample(&f.kind(), depth)
         };
-        obj.insert(f.name().to_string(), v);
+        // the proto3 JSON name (`fString` for `f_string`), as the response is shown, so a request
+        // and its answer name a field one way (the server takes either)
+        obj.insert(f.json_name().to_string(), v);
     }
     Value::Object(obj)
 }
@@ -607,8 +609,8 @@ pub(super) struct StreamOk {
 }
 
 /// More messages, or more bytes, than any interactive look needs; the rest is dropped.
-const STREAM_MAX: usize = 500;
-const STREAM_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const STREAM_MAX: usize = 500;
+pub(super) const STREAM_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 fn md_to_map(md: &tonic::metadata::MetadataMap) -> HashMap<String, String> {
     super::md_to_obj(md)
@@ -684,13 +686,15 @@ async fn unary(
 }
 
 /// A server-streaming call: every message until the stream ends, up to `STREAM_MAX`. The
-/// deadline covers the whole stream.
+/// deadline covers the whole stream. With `live`, each message is also passed on as it arrives,
+/// and reading stops once the window no longer reads.
 pub(super) async fn server_stream(
     channel: tonic::transport::Channel,
     path: &str,
     payload: Vec<u8>,
     headers: &HashMap<String, String>,
     timeout_ms: u64,
+    live: Option<&super::Live>,
 ) -> Result<StreamOk, UnaryErr> {
     let (mut grpc, path) = client(channel, path).await?;
     let request = build_request(payload, headers, timeout_ms)?;
@@ -737,7 +741,16 @@ pub(super) async fn server_stream(
         match next {
             Ok(Some(m)) => {
                 bytes += m.len();
+                let read_on = live.is_none_or(|l| l.push(messages.len() + 1, &m));
                 messages.push(m);
+                if !read_on {
+                    return Ok(StreamOk {
+                        messages,
+                        headers,
+                        trailers: HashMap::new(),
+                        note: Some(super::LIVE_CLOSED.into()),
+                    });
+                }
             }
             Ok(None) => break,
             // a stream that stays open (watch / subscribe) ends at the deadline: keep what came
@@ -812,9 +825,20 @@ struct CallReq {
     headers: Option<HashMap<String, String>>,
     #[serde(rename = "timeoutMs")]
     timeout_ms: Option<u64>,
+    /// Answer as NDJSON, each server-stream message as it arrives (see [`super::streamed`]).
+    #[serde(default)]
+    stream: bool,
 }
 
-async fn reflect_call(Json(req): Json<CallReq>) -> Json<Value> {
+async fn reflect_call(Json(req): Json<CallReq>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if req.stream {
+        return super::streamed(move |tx| async move { reflect_call_in(req, Some(tx)).await.0 });
+    }
+    reflect_call_in(req, None).await.into_response()
+}
+
+async fn reflect_call_in(req: CallReq, live_tx: Option<super::LiveTx>) -> Json<Value> {
     let target = req.target.unwrap_or_default();
     let service = req.service.unwrap_or_default();
     let method = req.method.unwrap_or_default();
@@ -900,7 +924,14 @@ async fn reflect_call(Json(req): Json<CallReq>) -> Json<Value> {
 
     let attempt = record(payload.len());
     if md.is_server_streaming() {
-        let result = server_stream(channel, &path, payload, &headers, timeout_ms).await;
+        let live = live_tx.map(|tx| {
+            let output = output.clone();
+            super::Live::new(tx, move |m: &[u8]| {
+                decode_response(&output, m).unwrap_or_else(|e| format!("<decode failed: {e}>"))
+            })
+        });
+        let result =
+            server_stream(channel, &path, payload, &headers, timeout_ms, live.as_ref()).await;
         let duration_ms = attempt.elapsed_ms() as u64;
         return Json(match result {
             Err(e) => failed(e, &pool, &attempt, timeout_ms, &req.headers).await,
@@ -1245,6 +1276,40 @@ mod tests {
         let t = build_template(&pool.get_message_by_name("t.Req").unwrap(), 0);
         // Assert
         assert_eq!(t, json!({ "name": "", "note": "" }));
+    }
+
+    #[test]
+    fn a_template_and_its_answer_name_a_field_the_same_way() {
+        use prost_types::{field_descriptor_proto::Type, DescriptorProto, FieldDescriptorProto};
+        let file = FileDescriptorProto {
+            name: Some("n.proto".into()),
+            package: Some("n".into()),
+            syntax: Some("proto3".into()),
+            message_type: vec![DescriptorProto {
+                name: Some("M".into()),
+                field: vec![FieldDescriptorProto {
+                    name: Some("f_string".into()),
+                    json_name: Some("fString".into()),
+                    number: Some(1),
+                    r#type: Some(Type::String as i32),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut pool = DescriptorPool::new();
+        pool.add_file_descriptor_protos([file]).unwrap();
+        let md = pool.get_message_by_name("n.M").unwrap();
+        assert_eq!(build_template(&md, 0), json!({ "fString": "" }));
+        let answer: Value =
+            serde_json::from_str(&decode_response(&md, b"\x0a\x01x").unwrap()).unwrap();
+        assert_eq!(answer, json!({ "fString": "x" }));
+        // what the template says is what the server is sent
+        assert_eq!(
+            encode_request(&md, r#"{"fString":"x"}"#).unwrap(),
+            b"\x0a\x01x"
+        );
     }
 
     #[test]
