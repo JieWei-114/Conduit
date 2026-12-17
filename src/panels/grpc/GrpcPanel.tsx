@@ -20,6 +20,7 @@ import { addFlags, tabScope, useFlagGuard, useFlagTabs } from '../../ai/AiFlags'
 import {
   activeEnv,
   extractInto,
+  type Extracted,
   maskSecrets,
   NO_REQUEST_VARS,
   resolve,
@@ -818,17 +819,23 @@ export default function GrpcPanel() {
    * Read the request's extract rules out of a successful call into `envName`, the environment
    * the call was sent with. `jsonBody` is false for protobuf text (the .proto pipeline).
    */
-  const extractAfter = (f: FormState, res: CallResult, envName: string, jsonBody: boolean) => {
+  const extractAfter = async (f: FormState, res: CallResult, envName: string, jsonBody: boolean): Promise<Extracted | undefined> => {
     if (!res.ok || !f.vars.extract.some((x) => x.name.trim() && x.path.trim())) return;
     // only a successful answer is read: an error must not overwrite a good value
     if (res.grpcStatus !== '0') {
-      flash(`Nothing extracted: the call ended with grpc-status ${statusLabel(res.grpcStatus)}`);
-      return;
+      const error = `Nothing extracted: the call ended with grpc-status ${statusLabel(res.grpcStatus)}`;
+      flash(error);
+      return { error };
     }
-    extractInto(f.vars.extract, { body: res.decoded, headers: res.headers ?? {}, jsonBody }, envName).then(
-      ({ env, names }) => names.length && flash(`Saved ${names.join(', ')} to environment "${env}"`),
-      (e) => flash(String(e?.message ?? e)),
-    );
+    try {
+      const saved = await extractInto(f.vars.extract, { body: res.decoded, headers: res.headers ?? {}, jsonBody }, envName);
+      if (saved.names.length) flash(`Saved ${saved.names.join(', ')} to environment "${saved.env}"`);
+      return saved;
+    } catch (e: any) {
+      const error = String(e?.message ?? e);
+      flash(error);
+      return { error };
+    }
   };
 
   /** A shell script that makes this gateway call with protoc and curl; `{{variables}}` are left as written. */
@@ -1260,9 +1267,10 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
     }
     if (cancelled(tid, ctl)) return;
     setResultFor(tid, keepReceived(tid, res));
-    reportAi(tid, res, filled.secrets);
-    // JSON comes back from Connect and from a gateway asked for JSON; protobuf text otherwise
-    extractAfter(sentForm, res, sentEnv, (direct && sentForm.rpcProtocol === 'connect') || (!direct && sentForm.webEncoding === 'json'));
+    // JSON comes back from Connect and from a gateway asked for JSON; protobuf text otherwise.
+    // Extracted before the assistant is told, so the values are saved once it reads the result.
+    const extracted = await extractAfter(sentForm, res, sentEnv, (direct && sentForm.rpcProtocol === 'connect') || (!direct && sentForm.webEncoding === 'json'));
+    reportAi(tid, res, filled.secrets, extracted);
     pushHistory(historyEntry(sentForm, sentForm.rpc, url, res, hiddenFor(sentForm, filled.form, filled.secrets)));
     setBusyMap((m) => ({ ...m, [tid]: false }));
   };
@@ -1410,8 +1418,8 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
     }
     if (cancelled(tid, ctl)) return;
     setResultFor(tid, keepReceived(tid, res));
-    reportAi(tid, res, filled.secrets);
-    extractAfter(sentForm, res, sentEnv, true);
+    const extracted = await extractAfter(sentForm, res, sentEnv, true);
+    reportAi(tid, res, filled.secrets, extracted);
     pushHistory(historyEntry(sentForm, `${service}/${method}`, url, res, hiddenFor(sentForm, filled.form, filled.secrets)));
     setBusyMap((mm) => ({ ...mm, [tid]: false }));
   };
@@ -1481,7 +1489,7 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
 
   // the result of a call the AI assistant prepared, for it to read: secret values masked,
   // credential headers blanked
-  const reportAi = (tid: number, res: CallResult, filled: string[]) => {
+  const reportAi = (tid: number, res: CallResult, filled: string[], extracted?: Extracted) => {
     const tab = reqTabs.find((t) => t.id === tid);
     if (!tab?.ai) return;
     const tag = tab.ai;
@@ -1504,6 +1512,7 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
       body: body.text,
       bodyCut: body.cut,
       durationMs: res.durationMs,
+      ...(extracted ? { extracted: 'error' in extracted ? { error: maskSecrets(extracted.error, hidden) } : extracted } : {}),
     });
   };
 

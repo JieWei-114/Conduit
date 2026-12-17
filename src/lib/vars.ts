@@ -312,6 +312,9 @@ export function maskSecrets(text: string, secrets: string[]): string {
   return out;
 }
 
+/** What a send's extract rules did, as the assistant is told: the names saved, or why none were. */
+export type Extracted = { env: string; names: string[] } | { error: string };
+
 /**
  * Read `rules` out of a response into the environment `envName` (the one the request was sent
  * with). `jsonBody` is false when the body is not JSON (protobuf text), so a JSON rule can say

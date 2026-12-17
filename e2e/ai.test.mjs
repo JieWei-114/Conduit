@@ -84,7 +84,9 @@ describe('AI: prepare, send, read', () => {
     const hit = captured.find((h) => h.path.endsWith('/full'));
     assert.match(hit.rawQuery, /page=2/);
     assert.match(hit.body ?? '', /user=alice/);
-    // the extract rule saved the response's value into the active environment
+    // the extract rule saved the response's value into the active environment before the
+    // assistant was told the result, and the result says so
+    assert.deepEqual(res.json.extracted, { env: 'dev', names: ['session'] });
     const envs = await page.evaluate(() => JSON.parse(localStorage.getItem('conduit.envs.v1') ?? '{}'));
     assert.equal(envs.envs.find((e) => e.name === 'dev').vars.find((v) => v.name === 'session')?.value, 'sess-42');
   });

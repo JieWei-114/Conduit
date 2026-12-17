@@ -103,7 +103,11 @@ describe('Streams', () => {
     await db.locator('textarea[aria-label="Query"]:visible').fill('select 42 as answer');
     await db.locator('button:visible', { hasText: /^Run$/ }).click();
     if (PG) await db.locator('table.data-table td', { hasText: '42' }).first().waitFor({ timeout: 5000 });
-    else await db.locator('.error, [role="alert"]').filter({ hasText: /refused|could not|connect/i }).first().waitFor({ timeout: 5000 });
+    else {
+      // no server there: the failure is announced as an alert, and the status line names its kind
+      await db.getByRole('alert').filter({ hasText: /refused the connection/ }).first().waitFor({ timeout: 5000 });
+      await db.getByRole('status').filter({ hasText: /^Could not connect/ }).first().waitFor({ timeout: 1000 });
+    }
     assert.equal(await db.getByText('Running query…').count(), 0, 'the query is still waiting for a connection');
 
     // "AI can read" is saved at once, and the store keeps taking saves

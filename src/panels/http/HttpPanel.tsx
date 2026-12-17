@@ -18,6 +18,7 @@ import { addFlags, tabScope, useFlagGuard, useFlagTabs } from '../../ai/AiFlags'
 import {
   activeEnv,
   extractInto,
+  type Extracted,
   maskSecrets,
   NO_REQUEST_VARS,
   previewVars,
@@ -860,6 +861,23 @@ export default function HttpPanel() {
     // every secret the request carried or could echo: the environment's and the request's secret
     // variables, the filled values and the Auth box's credentials
     const hidden = aiSecrets({ env: activeEnv(envs), vars: sentForm.vars.vars, auth: sentForm.auth, filled: secrets });
+    // the extract rules run before the assistant is told the result: once it reads the result,
+    // the values are in the environment (it once read the result while they were still being saved)
+    let extracted: Extracted | undefined;
+    if (res.ok && sentForm.vars.extract.some((x) => x.name.trim() && x.path.trim())) {
+      // only a successful answer is read: an error body must not overwrite a good value
+      if ((res.status ?? 0) < 200 || (res.status ?? 0) >= 300) {
+        extracted = { error: `Nothing extracted: the response was HTTP ${res.status}` };
+        flash(extracted.error);
+      } else
+        try {
+          extracted = await extractInto(sentForm.vars.extract, { body: res.bodyText ?? '', headers: res.headers ?? {}, jsonBody: true }, sentEnv);
+          if (extracted.names.length) flash(`Saved ${extracted.names.join(', ')} to environment "${extracted.env}"`);
+        } catch (e: any) {
+          extracted = { error: maskSecrets(String(e?.message ?? e), hidden) };
+          flash(extracted.error);
+        }
+    }
     if (aiTag) {
       // what the assistant reads: every secret masked, credential headers and fields blanked
       const body = aiBody(res.bodyText ?? '', hidden);
@@ -874,19 +892,10 @@ export default function HttpPanel() {
         durationMs: res.durationMs,
         ...(res.finalUrl ? { finalUrl: maskUrl(maskSecrets(res.finalUrl, hidden)), redirects: res.redirects?.length } : {}),
         error: res.ok ? undefined : maskSecrets(res.error ?? '', hidden),
+        ...(extracted ? { extracted } : {}),
       });
       // the assistant reads the first send only: the tab is the user's from here
       setTabs((ts) => ts.map((t) => (t.id === tid ? { ...t, ai: undefined } : t)));
-    }
-    if (res.ok && sentForm.vars.extract.some((x) => x.name.trim() && x.path.trim())) {
-      // only a successful answer is read: an error body must not overwrite a good value
-      if ((res.status ?? 0) < 200 || (res.status ?? 0) >= 300)
-        flash(`Nothing extracted: the response was HTTP ${res.status}`);
-      else
-        extractInto(sentForm.vars.extract, { body: res.bodyText ?? '', headers: res.headers ?? {}, jsonBody: true }, sentEnv).then(
-          ({ env, names }) => names.length && flash(`Saved ${names.join(', ')} to environment "${env}"`),
-          (e) => flash(String(e?.message ?? e)),
-        );
     }
     // a server may echo what it was sent (httpbin's /get echoes the Authorization header): the
     // kept snapshot never carries a secret value nor the Auth box's credentials

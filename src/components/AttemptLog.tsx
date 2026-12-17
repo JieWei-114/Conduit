@@ -62,7 +62,8 @@ const FailureDetail = memo(function FailureDetail({ detail }: { detail: AttemptE
   const dnsError = dns?.error && !detail.message.includes(dns.error) ? dns.error : 'did not resolve';
   return (
     <div className="failure">
-      <div className="failure-head">
+      {/* the failure itself is announced; the hints, cause and probe below are there to read */}
+      <div className="failure-head" role="alert">
         <span className="break">{readableTimes(detail.message)}</span>
       </div>
       {detail.hints.length > 0 && (
@@ -199,7 +200,7 @@ export const OutcomeView = memo(function OutcomeView({ o, secrets }: { o?: Outco
         )}
       </div>
       {/* still running is not a failure: its text is the status line alone, never again as an error */}
-      {!o.ok && !o.busy && (o.detail ? <FailureDetail detail={o.detail} /> : o.text ? <div className="error break">{o.text}</div> : null)}
+      {!o.ok && !o.busy && (o.detail ? <FailureDetail detail={o.detail} /> : o.text ? <div className="error break" role="alert">{o.text}</div> : null)}
       {o.log && (
         <div className="result-bar">
           <AttemptLogBar log={o.log} secrets={secrets} />
