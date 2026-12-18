@@ -239,9 +239,14 @@ locking or writing SELECT) asks for a second click that names the server; so doe
 tell only reads (an unknown first word such as a typo, `pg_sleep()`), and it says so instead of
 calling it a change. Integers
 beyond what a JavaScript number holds exactly (64-bit ids) and MySQL DECIMALs are
-shown as exact text, so no digit is lost; in MongoDB such an Int64 shows as
-`{"$numberLong":"…"}`, which a filter accepts as it is. The JSON export carries
-the same: these values are strings there, not numbers. Binary SQL columns (BYTEA,
+shown as exact text, so no digit is lost. The JSON export carries
+the same: these values are strings there, not numbers. MongoDB reads and writes
+[Extended JSON](https://www.mongodb.com/docs/manual/reference/mongodb-extended-json/): every
+Int64 shows as `{"$numberLong":"…"}` and every whole double as `{"$numberDouble":"5.0"}`, so a
+document read, edited and written back keeps each field's type; in a query a plain whole number
+is an Int32 when it fits, else an Int64 (never a double, unlike mongosh, where every number is
+one), and `$oid`, `$date`, `$numberLong`, `$numberInt`, `$numberDouble`, `$numberDecimal` give
+their types (`{"_id":{"$oid":"…"}}` finds by ObjectId). Binary SQL columns (BYTEA,
 BLOB, BINARY) show as `\x` and hex. SQL
 runs as-is; ClickHouse goes over its HTTP interface (`:8123`, no driver dep);
 MongoDB takes JSON — `{"collection":"users","filter":{},"projection":{},"sort":{},"skip":0,"limit":20}`,

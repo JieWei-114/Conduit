@@ -312,6 +312,35 @@ describe('DB on MongoDB', { skip: !MONGO && 'set CONDUIT_E2E_MONGO to run it' },
     const cols = await c.api('/api/db/columns', { method: 'POST', body: { driver: 'mongodb', url: MONGO, table: T } });
     assert.deepEqual(cols.json.columns.map((x) => x.name), ['_id', 'a', 'b'], cols.text);
   });
+
+  it('stores a whole number as an int when it fits, else a long, honours extended JSON, and an edited document keeps its types', async () => {
+    const C = `${T}_types`;
+    const oid = '65a1b2c3d4e5f60718293a4b';
+    const typeOf = async (field) => {
+      const r = await q({ collection: C, pipeline: [{ $match: { _id: { $oid: oid } } }, { $project: { _id: 0, t: { $type: `$${field}` } } }] });
+      assert.equal(r.json.ok, true, r.text);
+      return r.json.rows[0].t;
+    };
+    try {
+      const ins = await q({ command: { insert: C, documents: [{ _id: { $oid: oid }, small: 5, over: 2147483648, under: -2147483649, long: { $numberLong: '5' }, at: { $date: '2024-01-02T03:04:05Z' }, d: { $numberDouble: '5' }, name: 'a' }] } });
+      assert.equal(ins.json.ok, true, ins.text);
+      const types = {};
+      for (const f of ['_id', 'small', 'over', 'under', 'long', 'at', 'd']) types[f] = await typeOf(f);
+      assert.deepEqual(types, { _id: 'objectId', small: 'int', over: 'long', under: 'long', long: 'long', at: 'date', d: 'double' });
+      // read back by its ObjectId: each number shown so its type survives an edit
+      const read = await q({ collection: C, filter: { _id: { $oid: oid } } });
+      assert.equal(read.json.rows.length, 1, read.text);
+      const doc = read.json.rows[0];
+      assert.deepEqual([doc._id, doc.small, doc.long, doc.d, doc.at], [{ $oid: oid }, 5, { $numberLong: '5' }, { $numberDouble: '5.0' }, { $date: '2024-01-02T03:04:05Z' }]);
+      // edited as shown (a field changed) and written back whole: the long stays a long, the double a double
+      const upd = await q({ command: { update: C, updates: [{ q: { _id: doc._id }, u: { ...doc, name: 'b' } }] } });
+      assert.equal(upd.json.ok, true, upd.text);
+      assert.deepEqual([await typeOf('long'), await typeOf('d'), await typeOf('small'), await typeOf('at')], ['long', 'double', 'int', 'date']);
+      assert.equal((await q({ collection: C, filter: { _id: { $oid: oid } } })).json.rows[0].name, 'b');
+    } finally {
+      await q({ command: { drop: C } });
+    }
+  });
 });
 
 describe('DB without a server', () => {

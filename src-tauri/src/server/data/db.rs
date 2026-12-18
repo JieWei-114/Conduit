@@ -3100,13 +3100,50 @@ async fn mongo_schema(url: &str) -> Result<Vec<String>, DbErr> {
     Ok(names)
 }
 
-/// A document as relaxed extended JSON, with each Int64 beyond a JavaScript number's range as
-/// `{"$numberLong": "…"}`: every digit kept, plainly not a string, and accepted as is in a filter.
+/// A document as relaxed extended JSON, except where relaxed JSON would lose a number's type:
+/// every Int64 as `{"$numberLong": "…"}` and every whole Double as `{"$numberDouble": "5.0"}`.
+/// Read here, edited and run back (an `update`, `insert` or filter), each field keeps the type it
+/// had: a plain whole number is read back as an Int32 ([`json_to_doc`]), so a long `5` or a
+/// double `5.0` shown as `5` would come back an Int32. Int32, fractional doubles, decimals,
+/// ObjectIds and dates stay in their relaxed form; no number left plain is beyond what a
+/// JavaScript number holds, so the window shows every digit.
 fn bson_to_json(doc: mongodb::bson::Document) -> Value {
-    safe_with(
-        mongodb::bson::Bson::Document(doc).into_relaxed_extjson(),
-        &|text| serde_json::json!({ "$numberLong": text }),
-    )
+    typed_json(mongodb::bson::Bson::Document(doc))
+}
+
+fn typed_json(v: mongodb::bson::Bson) -> Value {
+    use mongodb::bson::Bson;
+    match v {
+        Bson::Int64(i) => serde_json::json!({ "$numberLong": i.to_string() }),
+        Bson::Double(d) if d.is_finite() && d.fract() == 0.0 => {
+            serde_json::json!({ "$numberDouble": format!("{d:?}") })
+        }
+        Bson::Document(d) => {
+            Value::Object(d.into_iter().map(|(k, v)| (k, typed_json(v))).collect())
+        }
+        Bson::Array(a) => Value::Array(a.into_iter().map(typed_json).collect()),
+        other => other.into_relaxed_extjson(),
+    }
+}
+
+/// A query's JSON as a BSON document, read as MongoDB Extended JSON: `{"$oid": …}`, `{"$date": …}`,
+/// `{"$numberLong": "…"}`, `{"$numberInt": "…"}`, `{"$numberDouble": "…"}`,
+/// `{"$numberDecimal": "…"}` and the rest become the types they name. A plain whole number is an
+/// Int32 when it fits, else an Int64; a number with a fraction or an exponent is a Double. This
+/// differs from mongosh on purpose: mongosh is JavaScript, where every number is a double, so
+/// `{n: 5}` there stores a Double 5. Here 5 stays the integer it was typed as (what the drivers
+/// for typed languages do), `{"$numberDouble": "5"}` says a double, and an integer is never
+/// rounded through a double.
+fn json_to_doc(v: &Value) -> Result<mongodb::bson::Document, DbErr> {
+    use mongodb::bson::Bson;
+    match Bson::try_from(v.clone()) {
+        Ok(Bson::Document(d)) => Ok(d),
+        Ok(other) => Err(DbErr::input(format!(
+            "expected a JSON object (a document), not {}",
+            bson_type(&other)
+        ))),
+        Err(e) => Err(DbErr::input(attempt::describe(&e))),
+    }
 }
 
 /// `(cap, fetch)` for a requested limit: show at most `cap` documents, and fetch one more when
@@ -3146,9 +3183,7 @@ async fn mongo_run(url: &str, query: &str, read_only: bool, limit: Duration) -> 
             attempt::describe(&e)
         ))
     })?;
-    let to_doc = |v: &Value| -> Result<Document, DbErr> {
-        mongodb::bson::to_document(v).map_err(|e| DbErr::input(attempt::describe(&e)))
-    };
+    let to_doc = json_to_doc;
     let coll_name = q.get("collection").and_then(|c| c.as_str()).unwrap_or("");
     if q.get("command").is_none() && coll_name.is_empty() {
         return Err(DbErr::input("missing \"collection\""));
@@ -3673,11 +3708,85 @@ mod tests {
         let shown = bson_to_json(doc! { "_id": 1234567890123456789_i64, "n": 5_i64, "s": "x" });
         assert_eq!(
             shown,
-            json!({ "_id": { "$numberLong": "1234567890123456789" }, "n": 5, "s": "x" })
+            json!({ "_id": { "$numberLong": "1234567890123456789" }, "n": { "$numberLong": "5" }, "s": "x" })
         );
         // pasted back into a filter it matches the same Int64, not a string
-        let filter = mongodb::bson::to_document(&json!({ "_id": shown["_id"] })).unwrap();
+        let filter = json_to_doc(&json!({ "_id": shown["_id"] })).ok().unwrap();
         assert_eq!(filter, doc! { "_id": 1234567890123456789_i64 });
+    }
+
+    #[test]
+    fn mongo_whole_numbers_are_int32_when_they_fit_else_int64_and_extended_json_names_its_type() {
+        use mongodb::bson::{doc, oid::ObjectId, Bson, DateTime};
+        // Arrange
+        let typed = json!({
+            "small": 5, "max": 2147483647, "over": 2147483648_i64, "under": -2147483649_i64,
+            "frac": 1.5, "whole": 5.0, "exp": 1e3,
+            "long": { "$numberLong": "5" }, "int": { "$numberInt": "7" },
+            "dbl": { "$numberDouble": "5" }, "dec": { "$numberDecimal": "1.10" },
+            "id": { "$oid": "65a1b2c3d4e5f60718293a4b" },
+            "at": { "$date": "2024-01-02T03:04:05Z" },
+            "nested": [{ "k": 1 }, { "$numberLong": "9" }],
+            "op": { "$gt": 3 }
+        });
+        // Act
+        let d = json_to_doc(&typed).ok().unwrap();
+        // Assert
+        assert_eq!(d.get("small"), Some(&Bson::Int32(5)));
+        assert_eq!(d.get("max"), Some(&Bson::Int32(i32::MAX)));
+        assert_eq!(d.get("over"), Some(&Bson::Int64(2_147_483_648)));
+        assert_eq!(d.get("under"), Some(&Bson::Int64(-2_147_483_649)));
+        assert_eq!(d.get("frac"), Some(&Bson::Double(1.5)));
+        assert_eq!(d.get("whole"), Some(&Bson::Double(5.0)));
+        assert_eq!(d.get("exp"), Some(&Bson::Double(1000.0)));
+        assert_eq!(d.get("long"), Some(&Bson::Int64(5)));
+        assert_eq!(d.get("int"), Some(&Bson::Int32(7)));
+        assert_eq!(d.get("dbl"), Some(&Bson::Double(5.0)));
+        assert_eq!(bson_type(d.get("dec").unwrap()), "decimal");
+        assert_eq!(
+            d.get("id"),
+            Some(&Bson::ObjectId(
+                ObjectId::parse_str("65a1b2c3d4e5f60718293a4b").unwrap()
+            ))
+        );
+        assert_eq!(
+            d.get("at"),
+            Some(&Bson::DateTime(
+                DateTime::parse_rfc3339_str("2024-01-02T03:04:05Z").unwrap()
+            ))
+        );
+        assert_eq!(
+            d.get("nested"),
+            Some(&Bson::Array(vec![
+                Bson::Document(doc! { "k": 1_i32 }),
+                Bson::Int64(9)
+            ]))
+        );
+        assert_eq!(d.get("op"), Some(&Bson::Document(doc! { "$gt": 3_i32 })));
+        // not a document, or a type it cannot be: said, not stored as something else
+        assert!(json_to_doc(&json!([1])).is_err());
+        assert!(json_to_doc(&json!({ "n": { "$numberLong": "x" } })).is_err());
+    }
+
+    #[test]
+    fn a_mongo_document_read_and_run_back_keeps_each_numbers_type() {
+        use mongodb::bson::{doc, Bson, Decimal128};
+        // Arrange: each numeric type, a whole double among them (mongosh writes those)
+        let stored = doc! {
+            "i": 5_i32, "l": 5_i64, "big": 1234567890123456789_i64, "d": 5.0_f64, "f": 2.5_f64,
+            "dec": Bson::Decimal128("1.10".parse::<Decimal128>().unwrap()),
+            "deep": { "l": 7_i64, "a": [1_i32, 2_i64, 3.0_f64] }
+        };
+        // Act: as the window shows it, through its JSON text, and back
+        let shown = bson_to_json(stored.clone());
+        let through_js: Value = serde_json::from_str(&shown.to_string()).unwrap();
+        let back = json_to_doc(&through_js).ok().unwrap();
+        // Assert
+        assert_eq!(shown["i"], json!(5));
+        assert_eq!(shown["l"], json!({ "$numberLong": "5" }));
+        assert_eq!(shown["d"], json!({ "$numberDouble": "5.0" }));
+        assert_eq!(shown["f"], json!(2.5));
+        assert_eq!(back, stored);
     }
 
     #[test]
