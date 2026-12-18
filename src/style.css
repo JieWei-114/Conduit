@@ -1567,6 +1567,30 @@ button.btn-primary.btn-danger-solid:hover:not(:disabled) { background: var(--bad
 .review-list li { display: grid; grid-template-columns: auto minmax(120px, max-content) minmax(0, 1fr); gap: var(--s-2); align-items: center; }
 .review-list li.review-dropped { opacity: .5; }
 .review-list .review-body { grid-column: 2 / -1; font-size: var(--fs-sm); }
+/* recycle bin */
+.bin-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s-2); }
+.bin-item { border: 1px solid var(--border-soft); border-radius: var(--r-sm); padding: var(--s-3); background: var(--panel); display: grid; gap: var(--s-1); min-width: 0; }
+/* kind, number, title (wraps), Restore: Restore stays on the first line at any width */
+.bin-head { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; align-items: center; gap: var(--s-2); }
+.bin-title { overflow-wrap: anywhere; min-width: 0; }
+/* the number as RefChip shows it, not a button: a binned item cannot be named to the assistant */
+span.ref-chip { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border: 1px solid var(--border-soft); border-radius: 10px; background: var(--bg-elev); color: var(--text-dim); font: 600 var(--fs-xs)/18px var(--mono); }
+.bin-reason { font-size: var(--fs-sm); color: var(--text); overflow-wrap: anywhere; }
+.bin-meta { display: flex; align-items: center; gap: var(--s-1) var(--s-3); flex-wrap: wrap; font-size: var(--fs-sm); }
+.bin-text summary { cursor: pointer; font-size: var(--fs-sm); color: var(--text-dim); }
+.bin-text > :not(summary) { margin-top: var(--s-1); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.bin-back { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
+/* a proposal to delete notes: each with its reason, the whole text of knowledge and lessons */
+.del-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s-2); }
+.del-item { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--s-1) var(--s-2); align-items: start; padding: var(--s-2); border: 1px solid var(--border-soft); border-radius: var(--r-sm); }
+.del-item.del-left { opacity: .55; }
+.del-item.del-gone { border-style: dashed; }
+.del-item > input { margin-top: 3px; }
+.del-main { display: grid; gap: var(--s-1); min-width: 0; }
+.del-head { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
+.del-head b { overflow-wrap: anywhere; min-width: 0; }
+.del-reason { font-size: var(--fs-sm); color: var(--bad); overflow-wrap: anywhere; }
+.del-text { font-size: var(--fs-sm); max-height: 16rem; overflow: auto; padding: var(--s-2); border: 1px solid var(--border-soft); border-radius: var(--r-sm); background: var(--bg-inset); overflow-wrap: anywhere; }
 .diff-table { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); table-layout: fixed; }
 .diff-table th { text-align: left; color: var(--text-faint); font-weight: 600; padding: var(--s-1); }
 .diff-table td { padding: var(--s-1); border-top: 1px solid var(--border-soft); vertical-align: top; white-space: pre-wrap; overflow-wrap: anywhere; }

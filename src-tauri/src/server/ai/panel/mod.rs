@@ -9,6 +9,7 @@ pub mod db;
 pub mod inbox;
 pub mod notes;
 pub mod overview;
+pub mod recycle;
 pub mod rules;
 pub mod sections;
 pub mod sessions;
@@ -164,6 +165,7 @@ pub fn routes() -> Router {
         .nest("/sessions", sessions::routes())
         .nest("/agents", agents::routes())
         .nest("/overview", overview::routes())
+        .nest("/bin", recycle::routes())
 }
 
 /// Each change as it happens, so the window reads what changed again.
@@ -182,7 +184,8 @@ async fn events() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     Sse::new(s).keep_alive(crate::server::keep_alive())
 }
 
-/// What is kept no longer than the rules say goes: ended sessions and their calls, task history.
+/// What is kept no longer than the rules say goes: ended sessions and their calls, task history,
+/// what has been in the recycle bin 30 days.
 /// Run at start and every hour after, so it holds for a Conduit left open for weeks too.
 pub fn trim_to_rules() {
     if let Err(e) = db::back_up_daily() {
@@ -202,6 +205,10 @@ pub fn trim_to_rules() {
             Ok(_) => {}
             Err(e) => eprintln!("ai panel: closed tasks were not trimmed ({e})"),
         }
+    }
+    // what has been in the recycle bin 30 days goes for good
+    if let Err(e) = recycle::purge_expired() {
+        eprintln!("ai panel: the recycle bin was not purged ({e})");
     }
     let history = days("keep.taskHistoryDays", 0);
     if history > 0 {

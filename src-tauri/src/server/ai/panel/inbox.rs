@@ -436,6 +436,16 @@ pub fn list(f: &Filter) -> Result<Vec<Item>, String> {
                 it.gone = now.is_none();
                 it.now = now;
             }
+            // notes asked to be deleted: each as it is now (null: gone since), gone when all are
+            if it.body["type"] == "note.delete" {
+                let mut each = vec![];
+                for x in it.body["notes"].as_array().cloned().unwrap_or_default() {
+                    let n = super::notes::get_in(c, x["note"].as_str().unwrap_or_default())?;
+                    each.push(n.map(|n| json!(n)).unwrap_or(Value::Null));
+                }
+                it.gone = each.iter().all(Value::is_null);
+                it.now = Some(json!(each));
+            }
         }
         // where each came from: a session's client and project, and the topic it is about (its
         // task's, else its own, else its question note's, else the session's)
@@ -687,9 +697,29 @@ pub fn approve(id: &str, edited: Option<Value>) -> Result<Value, String> {
             let task = it.body["task"]
                 .as_str()
                 .ok_or("the proposal names no task")?;
-            tasks::delete(task, false)?;
+            tasks::delete(task, false, "", "assistant, approved by you")?;
             made = it.body["before"]["ref"].as_str().map(str::to_string);
-            json!({ "deleted": task })
+            json!({ "deleted": task, "recycled": true })
+        }
+        Some("note.delete") => {
+            // the user may leave some out: the ids (or numbers) of those still to go
+            let keep: Option<Vec<String>> = edited
+                .as_ref()
+                .and_then(|e| e.get("notes"))
+                .and_then(Value::as_array)
+                .map(|l| {
+                    l.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                });
+            let r = super::notes::delete_approved(&it.body["notes"], keep.as_deref())?;
+            made = r["deleted"].as_array().filter(|d| !d.is_empty()).map(|d| {
+                d.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+            r
         }
         other => {
             return Err(format!(

@@ -16,6 +16,7 @@ tools.
 | Tasks | Work items, by topic, with sub-tasks |
 | Notes | Knowledge, lessons, questions and notes, each a tab; by topic |
 | Inbox | Questions from the assistant, proposals waiting for approval, fields to fill |
+| Recycle bin | Notes and tasks deleted in the last 30 days, each with why it went and who deleted it; Restore |
 | Skills | Procedures for a kind of work, followed by every session |
 | Agents | Specialist roles |
 | Rules | Pause, tools, what the assistant may read, instructions, tokens, defaults, usage |
@@ -102,7 +103,10 @@ start and renamed `conduit-todo.json.imported`.
   questions.
 - The assistant changes the note there rather than adding one like it (a question like one there,
   by its title or what it asks, is refused with its number, and one answered already with its
-  answer); it writes no secret; only the user deletes.
+  answer); it writes no secret. It deletes nothing itself: `note_delete` proposes several at once,
+  each with its reason (duplicate of or merged into another, stale, answered), which the user
+  approves in the Inbox in one go or with some left out; the briefing names notes that look
+  duplicate or stale once a session (`tidy`) so they do not pile up.
 - Notes of a kind that may say the same (titles sharing two in three words, or long texts alike)
   are shown in groups where each is like every other: never chained, so A like B and B like C put
   C with A only when C is like A too (C is then shown with B as a pair). The user ticks which go
@@ -139,9 +143,25 @@ item as is, edits it, or drops it: learned → facts or references; mistakes →
 rule); improvements → rules, or into an agent's standards. A lesson that recurs is marked with how
 many times.
 
+## Recycle bin
+
+- A note or a task deleted, by the user (Delete, or a note moved to the instructions or made a
+  skill) or by a proposal they approved (`note_delete`, `task_delete`), goes to the recycle bin
+  (`recycle_bin`, store version 20): its rows whole as JSON (a task's tags, steps, links, history
+  and handoff log with it, and its sub-tasks when they went too), its number, why it went (the
+  proposal's reason, or what became of it) and who deleted it.
+- **Restore** puts it back with its number, its dates, a lesson's count and (a task) its steps;
+  a topic or parent deleted since is left off; sub-tasks that became tasks of their own as it went
+  are put back under it while still on their own. It is searchable again at once.
+- Kept 30 days, then purged (at start, every hour, and as the page is read). The bin is the
+  user's page: the assistant never reads it, so a note hidden from it stays hidden there too.
+- Not in the bin: closed tasks trimmed after the days set in Rules, notes merged (Merged recently
+  takes those back), skills and summaries (the user deletes those, and summaries keep only their
+  latest versions on their own).
+
 ## Inbox
 
-- Holds: questions from the assistant, proposals (task edits, knowledge and lessons, reviews), fields to fill
+- Holds: questions from the assistant, proposals (task edits, knowledge and lessons, deletions, reviews), fields to fill
   (`flag_fields`).
 - A question may offer options and say which the assistant recommends; the user picks one or
   several, or writes an answer. A question may be marked blocking.
@@ -151,7 +171,9 @@ many times.
 - The top tab shows the count waiting; a blocking question sends a macOS notification.
 - A proposal shows its change as a before/after diff, both sides as the panel shows them (a
   priority's name, Yes or No, "none"), each field by its label; approve, reject, or edit then
-  approve. Several options picked are kept in the question's order.
+  approve. Several options picked are kept in the question's order. A proposal to delete notes
+  lists each with its reason (duplicate of N3, stale, merged into N3, answered), knowledge and
+  lessons with their whole text; unticking one keeps it, and the rest go to the recycle bin.
 - Each item links to its task, topic, agent and session. Its topic is its task's, else its own (the
   topic a proposed note, change or review names), else its question's in Notes, else the session's. Handled items move to "handled" and are
   kept 30 days.

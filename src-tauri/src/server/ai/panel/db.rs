@@ -553,6 +553,25 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE sessions ADD COLUMN client_pid INTEGER;
     ALTER TABLE sessions ADD COLUMN ended_why TEXT;
     "#,
+    // 20: the recycle bin. A note or a task deleted (by the user, or by a proposal they approved)
+    // is kept whole for 30 days to be restored: its rows as JSON (`data`: each table's rows, a
+    // task's own tables with it), the number it had (`ref`, N12 or T3: it gets it back), why it
+    // went and who deleted it. Purged by age (the index)
+    r#"
+    CREATE TABLE recycle_bin (
+        id          TEXT PRIMARY KEY,
+        kind        TEXT NOT NULL CHECK (kind IN ('note','task')),
+        item_id     TEXT NOT NULL,
+        ref         TEXT NOT NULL,
+        title       TEXT NOT NULL,
+        data        TEXT NOT NULL,
+        reason      TEXT NOT NULL DEFAULT '',
+        deleted_by  TEXT NOT NULL,
+        deleted_at  TEXT NOT NULL
+    );
+    -- the purge after 30 days, and the page's order (latest deleted first)
+    CREATE INDEX recycle_bin_by_time ON recycle_bin(deleted_at);
+    "#,
 ];
 
 /// The open store, and the file it is.

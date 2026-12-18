@@ -1,4 +1,4 @@
-//! Tools on Notes (knowledge, lessons, questions, notes): list, add, update.
+//! Tools on Notes (knowledge, lessons, questions, notes): list, add, update, delete (proposed).
 
 use rmcp::{
     handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
@@ -74,6 +74,24 @@ struct NoteUpdateArgs {
     text: Option<String>,
     /// Added at the end of the section's own text (before its first sub-heading), or of the whole text when no section is named.
     append: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct NoteDeleteOne {
+    /// The note: N12 or its id.
+    id: String,
+    /// Why it should go: duplicate (it says what `of` says), stale (it no longer holds), merged (what it held is in `of` now) or answered (a question answered or no longer asked).
+    reason: String,
+    /// For duplicate and merged: the note that stays (N3).
+    of: Option<String>,
+    /// More, in a line (optional): what makes it stale, where the answer went.
+    why: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct NoteDeleteArgs {
+    /// The notes to delete (1 to 50), each with its reason: one proposal the user approves in one go.
+    notes: Vec<NoteDeleteOne>,
 }
 
 /// A note as note_list gives it: what it is, a field only when it says something.
@@ -326,6 +344,35 @@ impl Conduit {
                 json!({ "proposed": inbox_id, "status": "waits in the user's inbox; the note is unchanged until they approve" })
             }
         }))
+    }
+
+    #[tool(
+        description = "Ask the user to delete notes that pile up: several at once (`notes`), each with its reason: duplicate or merged (with `of`, the note that stays), stale, or answered (a question). One proposal in the inbox, approved in one go; what goes is kept in the recycle bin for 30 days. Notes are never deleted any other way."
+    )]
+    async fn note_delete(
+        &self,
+        Parameters(a): Parameters<NoteDeleteArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let asks: Vec<panel::notes::DeleteAsk> = a
+            .notes
+            .into_iter()
+            .map(|n| panel::notes::DeleteAsk {
+                id: n.id,
+                reason: n.reason,
+                of: n.of,
+                why: n.why,
+            })
+            .collect();
+        let n = asks.len();
+        result(
+            panel::notes::propose_delete(&asks, &panel::current()).map(|id| {
+                assistant::record(&format!(
+                    "Proposed deleting {n} note{}",
+                    if n == 1 { "" } else { "s" }
+                ));
+                json!({ "proposed": id, "status": "waits in the user's inbox; the notes stay until they approve, then go to the recycle bin (restorable for 30 days)" })
+            }),
+        )
     }
 }
 

@@ -249,7 +249,7 @@ function NoteDetail({ n: kept, hidden, topics, onBack }: { n: Note; hidden: bool
       const there = all.find((i) => i.scope === scope && (scope === 'global' || (i.name ?? '').toLowerCase() === (n.topic ?? '').toLowerCase()))?.body.trim() ?? '';
       const block = n.body.trim() ? `${n.title}\n${n.body.trim()}` : n.title;
       await call('POST', '/rules/instructions', { scope, name: n.topic ?? '', body: there ? `${there}\n\n${block}` : block });
-      await call('DELETE', `/notes/${n.id}`);
+      await call('DELETE', `/notes/${n.id}?reason=${encodeURIComponent(`Moved to your instructions${n.topic ? ` for ${n.topic}` : ''}`)}`);
       onBack();
       openAiPage('rules');
     } catch (e) {
@@ -262,7 +262,7 @@ function NoteDetail({ n: kept, hidden, topics, onBack }: { n: Note; hidden: bool
     if (!name) return;
     try {
       const s = await call<{ id: string }>('POST', '/agents/skills', { name, description: n.title, body: n.body });
-      await call('DELETE', `/notes/${n.id}`);
+      await call('DELETE', `/notes/${n.id}?reason=${encodeURIComponent(`Made into the skill ${name}`)}`);
       onBack();
       openAiPage('skills', s.id);
     } catch (e) {
@@ -291,6 +291,7 @@ function NoteDetail({ n: kept, hidden, topics, onBack }: { n: Note; hidden: bool
         <button
           type="button"
           className={`btn-ghost btn-sm btn-danger ${del.showsArmed('d') ? 'btn-on' : ''}`}
+          title="Moves it to the recycle bin: restorable for 30 days"
           onBlur={del.disarm}
           onClick={async () => {
             if (!del.isArmed('d')) return del.arm('d');
@@ -307,7 +308,7 @@ function NoteDetail({ n: kept, hidden, topics, onBack }: { n: Note; hidden: bool
       </div>
       {toInstructions && (
         <div className="status mem-to-skill">
-          <span className="grow">Adds it to your instructions {n.topic ? `for ${n.topic}` : 'for every session'}, followed every time as written; this one then goes.</span>
+          <span className="grow">Adds it to your instructions {n.topic ? `for ${n.topic}` : 'for every session'}, followed every time as written; this one then goes to the recycle bin.</span>
           <button type="button" className="btn-primary btn-sm" onClick={() => void moveToInstructions()}>
             Move it
           </button>
@@ -325,7 +326,7 @@ function NoteDetail({ n: kept, hidden, topics, onBack }: { n: Note; hidden: bool
           <button type="button" className="btn-primary btn-sm" disabled={!asSkill.trim()} onClick={() => void makeSkill()}>
             Make it
           </button>
-          <span className="hint m-0">Its title becomes what the skill is for, its text the procedure; this one then goes.</span>
+          <span className="hint m-0">Its title becomes what the skill is for, its text the procedure; this one then goes to the recycle bin.</span>
         </div>
       )}
       <textarea className="task-title-input" aria-label="Title" rows={1} {...title} onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), (e.target as HTMLTextAreaElement).blur())} />

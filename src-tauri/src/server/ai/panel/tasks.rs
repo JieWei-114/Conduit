@@ -1448,8 +1448,9 @@ pub fn apply_approved(id: &str, ch: &Change) -> Result<Task, String> {
     Ok(t)
 }
 
-/// Delete task `id`; its sub-tasks with it (`subtasks`), or else kept as tasks of their own.
-pub fn delete(id: &str, subtasks: bool) -> Result<(), String> {
+/// Delete task `id` into the recycle bin (restorable for 30 days), `reason` and `by` kept with
+/// it; its sub-tasks with it (`subtasks`), or else kept as tasks of their own.
+pub fn delete(id: &str, subtasks: bool, reason: &str, by: &str) -> Result<(), String> {
     // T12 as the user (and the assistant) says it
     let id = &db::canon("tasks", 'T', id)?;
     let n = db::with(|c| {
@@ -1457,9 +1458,8 @@ pub fn delete(id: &str, subtasks: bool) -> Result<(), String> {
         let Some(t) = get_in(&tx, id)? else {
             return Ok(0);
         };
-        if subtasks {
-            tx.execute("DELETE FROM tasks WHERE parent_id = ?1", [id])?;
-        } else {
+        let mut detached = vec![];
+        if !subtasks {
             let subs: Vec<String> = tx
                 .prepare("SELECT id FROM tasks WHERE parent_id = ?1")?
                 .query_map([id], |r| r.get(0))?
@@ -1467,7 +1467,12 @@ pub fn delete(id: &str, subtasks: bool) -> Result<(), String> {
             for s in subs {
                 tx.execute("UPDATE tasks SET parent_id = NULL WHERE id = ?1", [&s])?;
                 log(&tx, &s, "you", "part of", Some(t.short.clone()), None)?;
+                detached.push(s);
             }
+        }
+        super::recycle::bin_task_in(&tx, id, subtasks, &detached, reason, by)?;
+        if subtasks {
+            tx.execute("DELETE FROM tasks WHERE parent_id = ?1", [id])?;
         }
         let n = tx.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
         tx.commit()?;
@@ -1996,7 +2001,10 @@ struct DeleteHow {
     subtasks: String,
 }
 async fn delete_route(Path(id): Path<String>, Query(how): Query<DeleteHow>) -> Json<Value> {
-    answer(delete(&id, how.subtasks == "delete").map(|_| json!({ "deleted": id })))
+    answer(
+        delete(&id, how.subtasks == "delete", "", "you")
+            .map(|_| json!({ "deleted": id, "recycled": true })),
+    )
 }
 async fn attention_route() -> Json<Value> {
     answer(attention(50).map(|v| {
@@ -2343,7 +2351,7 @@ pub(crate) mod tests {
             &ai
         )
         .is_err());
-        delete(&t.id, false).unwrap();
+        delete(&t.id, false, "", "you").unwrap();
         let left: i64 =
             db::with(|c| c.query_row("SELECT count(*) FROM task_handoffs", [], |r| r.get(0)))
                 .unwrap();
@@ -2478,7 +2486,7 @@ pub(crate) mod tests {
         let _g = fresh();
         let a = create(&ch(json!({ "title": "A" })), &Actor::You).unwrap();
         let a1 = create(&ch(json!({ "title": "A1", "parent": a.id })), &Actor::You).unwrap();
-        delete(&a.short, false).unwrap();
+        delete(&a.short, false, "", "you").unwrap();
         let kept = get(&a1.id).unwrap().unwrap();
         assert_eq!(kept.parent, None);
         assert!(history(&a1.id)
@@ -2491,7 +2499,7 @@ pub(crate) mod tests {
             &Actor::You,
         )
         .unwrap();
-        delete(&b.id, true).unwrap();
+        delete(&b.id, true, "", "you").unwrap();
         assert!(get(&b1.id).unwrap().is_none());
     }
 
@@ -2514,7 +2522,7 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(get(&a.id).unwrap().unwrap().priority, 3);
         // a deleted one's number is not given again
-        delete("T2", false).unwrap();
+        delete("T2", false, "", "you").unwrap();
         assert_eq!(create(&ch("third"), &Actor::You).unwrap().short, "T3");
         assert!(get("T2").unwrap_err().contains("no T2"));
     }

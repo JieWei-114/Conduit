@@ -1357,3 +1357,56 @@ describe('Sessions, activity and connecting', () => {
     assert.deepEqual(page.errors, []);
   });
 });
+
+describe('Recycle bin', () => {
+  it('deletes the knowledge and the lesson the assistant proposes once approved in one go, then restores them with their numbers', async () => {
+    const mk = async (kind, title, body) => (await c.api('/api/ai-panel/notes', { method: 'POST', body: { kind, title, body } })).json.value;
+    const keep = await mk('knowledge', 'Omega ledger closes at midnight', 'The ledger job runs at 00:00 UTC.');
+    const dup = await mk('knowledge', 'When the omega ledger closes', '## Close\nMidnight UTC, every day.');
+    const lesson = await mk('lesson', 'Omega: never restart during the close', 'Restarting during the close lost a batch.');
+    const hidden = await mk('note', 'Omega private note', '');
+    await c.api(`/api/ai-panel/notes/${hidden.id}`, { method: 'PATCH', body: { hidden: true } });
+    const s = await c.mcpSession({ client: 'Claude Code' });
+    try {
+      // a note the person hides is not there for the assistant, also to delete
+      const h = await s.call('note_delete', { notes: [{ id: hidden.ref, reason: 'stale' }] });
+      assert.ok(h.error && h.text.includes(`there is no ${hidden.ref}`), h.text);
+      // each one needs its reason, and a duplicate the note it repeats
+      const bare = await s.call('note_delete', { notes: [{ id: dup.ref, reason: '' }] });
+      assert.ok(bare.error && /duplicate/.test(bare.text), bare.text);
+      const of = await s.call('note_delete', { notes: [{ id: dup.ref, reason: 'duplicate' }] });
+      assert.ok(of.error && /`of`/.test(of.text), of.text);
+      const p = await s.call('note_delete', { notes: [{ id: dup.ref, reason: 'duplicate', of: keep.ref }, { id: lesson.ref, reason: 'stale', why: 'the close job is gone' }] });
+      assert.ok(p.json?.proposed, p.text);
+    } finally {
+      await s.close();
+    }
+    await nav('Inbox');
+    const it = inboxItem(`Delete 2 notes: ${dup.ref}, ${lesson.ref}`);
+    await shows(it, panel());
+    // knowledge and lessons show their whole text, each with why it goes
+    await it.getByText('Midnight UTC, every day.').waitFor();
+    await it.getByText('Restarting during the close lost a batch.').waitFor();
+    await it.getByText(`Duplicate of ${keep.ref}`).waitFor();
+    await it.getByText(/Stale: no longer holds — the close job is gone/).waitFor();
+    await it.getByRole('button', { name: 'Delete 2 notes' }).click();
+    await it.waitFor({ state: 'detached' });
+    const left = (await c.api('/api/ai-panel/notes?q=omega')).json.value.map((n) => n.ref);
+    assert.ok(left.includes(keep.ref) && !left.includes(dup.ref) && !left.includes(lesson.ref), left.join());
+
+    await nav('Recycle bin');
+    const item = (ref) => panel().locator('.bin-item', { has: page.locator('.bin-ref', { hasText: new RegExp(`^${ref}$`) }) });
+    await shows(item(dup.ref).getByText(`Duplicate of ${keep.ref}`), panel());
+    await item(lesson.ref).getByText('Deleted by the AI, approved by you').waitFor();
+    await item(lesson.ref).getByText(/^purged in (29|30) days$/).waitFor();
+    for (const n of [dup, lesson]) {
+      await panel().getByRole('button', { name: `Restore ${n.ref}` }).click();
+      await panel().getByRole('status').filter({ hasText: `${n.ref} is back in Notes` }).waitFor();
+      await item(n.ref).waitFor({ state: 'detached' });
+    }
+    const back = (await c.api(`/api/ai-panel/notes/${lesson.id}`)).json.value;
+    assert.deepEqual([back.ref, back.kind, back.body], [lesson.ref, 'lesson', 'Restarting during the close lost a batch.']);
+    assert.equal((await c.api(`/api/ai-panel/notes/${dup.id}`)).json.value.ref, dup.ref);
+    assert.deepEqual(page.errors, []);
+  });
+});

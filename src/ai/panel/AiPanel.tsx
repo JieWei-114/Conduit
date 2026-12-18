@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import OverviewPage from './OverviewPage';
 import TasksPage from './TasksPage';
 import NotesPage from './NotesPage';
+import RecycleBinPage from './RecycleBinPage';
 import InboxPage from './InboxPage';
 import AgentsPage, { Skills } from './AgentsPage';
 import RulesPage from './RulesPage';
@@ -12,13 +13,14 @@ import ClaudePage from './ClaudePage';
 import { OPEN_AI_PAGE, call } from './api';
 import { useLoad } from './ui';
 
-type Page = 'overview' | 'inbox' | 'tasks' | 'notes' | 'skills' | 'agents' | 'rules' | 'claude' | 'sessions' | 'activity' | 'connect';
+type Page = 'overview' | 'inbox' | 'tasks' | 'notes' | 'bin' | 'skills' | 'agents' | 'rules' | 'claude' | 'sessions' | 'activity' | 'connect';
 /** The pages in the order they are used: the work, how the assistant works, what it did. */
 export const AI_PAGES: { id: Page; label: string; title: string; group: string }[] = [
   { id: 'overview', label: 'Overview', title: 'Where things stand, and summaries of recent work', group: 'Work' },
   { id: 'inbox', label: 'Inbox', title: 'What the assistant asks you, and what waits for your yes', group: 'Work' },
   { id: 'tasks', label: 'Tasks', title: 'Work by topic: status, priority, due date, steps, sub-tasks, and how it was solved', group: 'Work' },
   { id: 'notes', label: 'Notes', title: 'Knowledge, lessons, questions and notes, by topic', group: 'Work' },
+  { id: 'bin', label: 'Recycle bin', title: 'Notes and tasks deleted in the last 30 days, each with why it went: restore one with its number', group: 'Work' },
   { id: 'skills', label: 'Skills', title: 'Procedures for a kind of work, followed by every session and called as prompts', group: 'How it works' },
   { id: 'agents', label: 'Agents', title: 'Specialists you name, with their steps, standards and skills', group: 'How it works' },
   { id: 'rules', label: 'Rules', title: 'Your instructions, pause, tools, what it may read and change, tokens', group: 'How it works' },
@@ -114,6 +116,7 @@ export default function AiPanel() {
           {page === 'tasks' && <TasksPage focus={focus} show={show} />}
           {page === 'inbox' && <InboxPage />}
           {page === 'notes' && <NotesPage focus={focus} />}
+          {page === 'bin' && <RecycleBinPage />}
           {page === 'skills' && <Skills focus={focus} />}
           {page === 'agents' && <AgentsPage focus={focus} />}
           {page === 'rules' && <RulesPage />}

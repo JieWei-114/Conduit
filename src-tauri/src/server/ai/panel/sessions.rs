@@ -527,6 +527,7 @@ const CHANGING_TOOLS: &[&str] = &[
     "task_delete",
     "note_add",
     "note_update",
+    "note_delete",
     "ask",
     "inbox_withdraw",
     "summary_write",

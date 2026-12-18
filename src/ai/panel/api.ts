@@ -137,6 +137,28 @@ export interface InboxItem {
   from?: { client: string | null; project: string | null; topic: string | null };
 }
 
+/** A note or a task in the recycle bin: restorable until `purgeAt` (30 days after it went). */
+export interface Binned {
+  id: string;
+  kind: 'note' | 'task';
+  /** its number as it was (N12, T3): it gets it back */
+  ref: string;
+  /** a note's kind; a task's status */
+  of: string;
+  title: string;
+  /** a note's text (a question's answer under it), a task's details */
+  text: string;
+  topic: string | null;
+  /** why it went: the proposal's reason, or what became of it; empty when the user deleted it */
+  reason: string;
+  /** `you`, or `assistant, approved by you` */
+  deletedBy: string;
+  deletedAt: string;
+  purgeAt: string;
+  /** a task's sub-tasks deleted with it */
+  subtasks: number;
+}
+
 export const STATUSES: { id: Status; label: string }[] = [
   { id: 'open', label: 'Open' },
   { id: 'in_progress', label: 'In progress' },

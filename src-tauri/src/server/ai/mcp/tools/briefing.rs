@@ -363,6 +363,40 @@ fn how_untold(session: Option<&str>, what: &'static str) -> bool {
     }
 }
 
+/// Notes that look duplicate or stale (none the user keeps from the assistant), for it to
+/// propose their cleanup: a few by number, how many in all. None when there are none.
+fn tidy_hint() -> Option<Value> {
+    let dup = panel::notes::duplicates(true).unwrap_or_default();
+    let stale = panel::notes::looks_stale().unwrap_or_default();
+    if dup.is_empty() && stale.is_empty() {
+        return None;
+    }
+    let mut v = json!({
+        "how": "check them (get N12) when it suits; then propose the cleanup in one go: note_delete, each with its reason (duplicate or merged with `of`, stale, answered). The tidy prompt lists them all",
+    });
+    if !dup.is_empty() {
+        v["duplicates"] = json!(dup
+            .iter()
+            .take(5)
+            .map(|g| g.iter().map(|n| n.short.clone()).collect::<Vec<_>>())
+            .collect::<Vec<_>>());
+        if dup.len() > 5 {
+            v["duplicateGroups"] = json!(dup.len());
+        }
+    }
+    if !stale.is_empty() {
+        v["stale"] = json!(stale
+            .iter()
+            .take(10)
+            .map(|n| n.short.clone())
+            .collect::<Vec<_>>());
+        if stale.len() > 10 {
+            v["staleCount"] = json!(stale.len());
+        }
+    }
+    Some(v)
+}
+
 /// Notes' counts as the briefing gives them: each kind there is, and its questions once, as how
 /// many are open and how many closed (answered or taken back), what is none left out.
 fn lean_counts(mut v: Value) -> Value {
@@ -531,6 +565,10 @@ impl Conduit {
         });
         let elsewhere_how = (!elsewhere.is_empty() && how_untold(session.as_deref(), "elsewhere"))
             .then_some("call briefing again with that topic (or agent) when the work touches it");
+        // once a session: notes that look duplicate or stale, so the assistant proposes a cleanup
+        let tidy = how_untold(session.as_deref(), "tidy")
+            .then(tidy_hint)
+            .flatten();
         let look_how = (needs_look.as_ref().is_some_and(|v| !v.is_empty())
             && how_untold(session.as_deref(), "needsALook"))
         .then_some("ask the user once, in a line: still on it (task_update snoozeUntil a few days on), close it with how it went, or wont_do with why");
@@ -558,6 +596,7 @@ impl Conduit {
                     "tasks": v.iter().map(|(r, t, w)| json!({ "ref": r, "title": t, "why": w })).collect::<Vec<_>>(),
                     "how": look_how,
                 })),
+                "tidy": tidy,
                 // the task picked up: where it stands
                 "task": picked.as_ref().map(picked_up),
                 "tasks": {

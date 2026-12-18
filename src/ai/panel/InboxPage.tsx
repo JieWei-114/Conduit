@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { goTo } from '../../lib/nav';
 import { NOTE_KINDS, PRIORITIES, REVIEW_KINDS, STATUSES, byWord, call, clientName, openAiPage, when, type InboxItem } from './api';
-import { Blank, ErrorLine, Markdown, Prose, useLoad, useResetWhenGone } from './ui';
+import { Blank, ErrorLine, Markdown, Prose, RefChip, useLoad, useResetWhenGone } from './ui';
 
 /** What the user is asked: questions from the assistant, proposals for changes it may not make
  *  itself, and fields it asked the user to fill. Many are gone through by topic, by search and
@@ -388,8 +388,13 @@ function Proposal({ it, onApprove, onReject, onDismiss }: { it: InboxItem; onApp
   // the kinds of what was memory before it became Notes, as Notes keeps them
   const asNow = (k: string) => (k === 'fact' || k === 'reference' ? 'knowledge' : k === 'decision' ? 'note' : k);
   const [review, setReview] = useState<any[]>(() => (it.body.items ?? []).map((x: any) => ({ ...x, kind: asNow(x.kind), keep: true })));
+  // notes asked to be deleted: the user may leave some out (they stay)
+  const delNotes: any[] = it.body.notes ?? [];
+  const [leave, setLeave] = useState<Set<string>>(new Set());
+  const goes = delNotes.filter((x) => !leave.has(x.note));
 
   const approve = () => {
+    if (type === 'note.delete') return onApprove(leave.size ? { notes: goes.map((x) => x.note) } : undefined);
     if (type === 'session.review') return onApprove({ items: review.filter((x) => x.keep).map(({ keep: _k, ...x }) => x) });
     if (!editing || !Object.keys(edit).length) return onApprove(undefined);
     // the edited text fields over the proposed change; other fields as proposed
@@ -432,7 +437,14 @@ function Proposal({ it, onApprove, onReject, onDismiss }: { it: InboxItem; onApp
     <div className="inbox-body">
       {gone && <div className="inbox-note bad" role="status">It is gone: deleted since the assistant proposed this. Reject or dismiss it.</div>}
       {drifted && <div className="inbox-note warn" role="status">Changed since the assistant proposed this. Now shows it as it is; approving sets what is proposed over it.</div>}
-      {type.endsWith('.delete') ? (
+      {type === 'note.delete' ? (
+        <NoteDeletes notes={delNotes} now={Array.isArray(it.now) ? it.now : []} leave={leave} onLeave={(id, left) => setLeave((l) => {
+          const n = new Set(l);
+          if (left) n.add(id);
+          else n.delete(id);
+          return n;
+        })} />
+      ) : type.endsWith('.delete') ? (
         <div className="inbox-delete">
           <b>{before.title as string}</b> would be deleted. {before.details || before.body ? <Prose className="faint" text={String(before.details ?? before.body)} /> : null}
         </div>
@@ -485,8 +497,14 @@ function Proposal({ it, onApprove, onReject, onDismiss }: { it: InboxItem; onApp
             Dismiss
           </button>
         ) : (
-          <button className="btn-primary btn-sm" disabled={type === 'session.review' && !review.some((x) => x.keep)} onClick={approve}>
-            {type === 'session.review' ? `Keep ${review.filter((x) => x.keep).length}` : editing ? 'Approve as edited' : 'Approve'}
+          <button className="btn-primary btn-sm" disabled={(type === 'session.review' && !review.some((x) => x.keep)) || (type === 'note.delete' && !goes.length)} onClick={approve}>
+            {type === 'session.review'
+              ? `Keep ${review.filter((x) => x.keep).length}`
+              : type === 'note.delete'
+                ? `Delete ${goes.length === 1 ? '1 note' : `${goes.length} notes`}`
+                : editing
+                  ? 'Approve as edited'
+                  : 'Approve'}
           </button>
         )}
         {!gone && !type.endsWith('.delete') && type !== 'session.review' && !editing && (
@@ -505,6 +523,55 @@ function Proposal({ it, onApprove, onReject, onDismiss }: { it: InboxItem; onApp
         )}
       </div>
     </div>
+  );
+}
+
+/** Notes the assistant asks to delete, each with its reason; knowledge and lessons show their
+ *  whole text (what took longest to learn), the others theirs folded. Unticked, one stays. */
+function NoteDeletes({ notes, now, leave, onLeave }: { notes: any[]; now: unknown[]; leave: Set<string>; onLeave: (id: string, left: boolean) => void }) {
+  const kindOf = (k: string) => NOTE_KINDS.find((x) => x.id === k)?.one ?? 'note';
+  return (
+    <>
+      <div className="hint m-0">Ticked notes go to the recycle bin, where you can restore them for 30 days. Untick any you want to keep.</div>
+      <ul className="del-list">
+        {notes.map((x, i) => {
+          const gone = now.length > i && now[i] == null;
+          const left = leave.has(x.note);
+          const whole = x.kind === 'knowledge' || x.kind === 'lesson';
+          const text = [String(x.body ?? '').trim(), x.answer ? `**Answer:** ${x.answer}` : ''].filter(Boolean).join('\n\n');
+          return (
+            <li key={x.note} className={`del-item ${left ? 'del-left' : ''} ${gone ? 'del-gone' : ''}`}>
+              <input type="checkbox" aria-label={`Delete ${x.ref}`} checked={!left && !gone} disabled={gone} onChange={(e) => onLeave(x.note, !e.target.checked)} />
+              <div className="del-main">
+                <div className="del-head">
+                  <span className="badge">{kindOf(x.kind).replace(/^./, (c: string) => c.toUpperCase())}</span>
+                  <RefChip short={x.ref} />
+                  <b>{x.title}</b>
+                  {x.kind === 'lesson' && x.recurrences > 1 && <span className="text-warn">×{x.recurrences}</span>}
+                  {x.topic && <span className="chip">{x.topic}</span>}
+                </div>
+                <div className="del-reason">
+                  {x.reason === 'duplicate' ? `Duplicate of ${x.of}` : x.reason === 'merged' ? `Merged into ${x.of}` : x.reason === 'stale' ? 'Stale: no longer holds' : 'Answered'}
+                  {x.ofTitle ? ` (“${x.ofTitle}”)` : ''}
+                  {x.why ? ` — ${x.why}` : ''}
+                </div>
+                {gone && <div className="faint">Gone already: deleted since it was proposed.</div>}
+                {text && !gone && (whole ? (
+                  <div className="del-text">
+                    <Markdown text={text} />
+                  </div>
+                ) : (
+                  <details className="bin-text">
+                    <summary>Text</summary>
+                    <Markdown text={text} />
+                  </details>
+                ))}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </>
   );
 }
 

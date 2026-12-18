@@ -20,7 +20,7 @@ pub(super) fn tidy_prompt() -> String {
     // grouped, so twenty notes that say the same are one line, not 190 pairs; none the user
     // keeps from the assistant
     let groups = panel::notes::duplicates(true).unwrap_or_default();
-    out.push_str("Notes that may say the same (the user merges them in Notes; tell them which into which, and why):\n");
+    out.push_str("Notes that may say the same (move what only a repeat holds into the one that stays (note_update), then propose deleting the repeats in one go: note_delete, reason duplicate, `of` the one that stays; or tell the user which to merge in Notes, and why):\n");
     if groups.is_empty() {
         out.push_str("- none\n");
     }
@@ -30,6 +30,16 @@ pub(super) fn tidy_prompt() -> String {
             .map(|n| format!("{} \"{}\"", n.short, n.title))
             .collect();
         out.push_str(&format!("- {} ({})\n", named.join(", "), g[0].kind));
+    }
+    // notes that may no longer hold: knowledge naming files that are gone, questions taken back
+    let stale = panel::notes::looks_stale().unwrap_or_default();
+    out.push_str("\nNotes that look stale (check each: propose its correction with note_update, or its deletion with note_delete, reason stale, or answered for a question):\n");
+    if stale.is_empty() {
+        out.push_str("- none\n");
+    }
+    for n in stale.iter().take(30) {
+        let why = n.stale.as_deref().unwrap_or("a question taken back");
+        out.push_str(&format!("- {} \"{}\" ({why})\n", n.short, n.title));
     }
     // open tasks of a topic that may be one piece of work
     let open_tasks = tasks::list(&tasks::Filter {

@@ -970,6 +970,22 @@ pub fn duplicates(for_assistant: bool) -> Result<Vec<Vec<Note>>, String> {
     )
 }
 
+/// Notes that look stale, for the assistant to propose tidying: knowledge naming a file that is
+/// gone (as last read), and questions the assistant took back. None the user keeps from it.
+pub fn looks_stale() -> Result<Vec<Note>, String> {
+    db::with(|c| {
+        let mut st = c.prepare(
+            "SELECT * FROM notes WHERE hidden = 0 AND ((kind = 'knowledge' AND stale IS NOT NULL) OR (kind = 'question' AND answered_by = ?1)) ORDER BY ref LIMIT 200",
+        )?;
+        let mut q = st.query([WITHDRAWN])?;
+        let mut out = vec![];
+        while let Some(r) = q.next()? {
+            out.push(note_row(c, r)?);
+        }
+        Ok(out)
+    })
+}
+
 /// Whether two notes of a kind may say the same: their titles similar, or texts of some length
 /// alike (two notes titled apart that hold the same text).
 pub fn same_note(a: &Note, b: &Note) -> bool {
@@ -1231,7 +1247,8 @@ pub fn unmerge(id: &str) -> Result<Unmerged, String> {
     Ok(out)
 }
 
-/// Delete a note: the user's to do, in the panel.
+/// Delete a note for good, with no trace: a question kept in Notes that was not asked after all.
+/// Anything the user or a proposal deletes goes to the recycle bin instead ([`recycle`]).
 pub fn delete(id: &str) -> Result<(), String> {
     let id = &db::canon("notes", 'N', id)?;
     let n = db::with(|c| c.execute("DELETE FROM notes WHERE id = ?1", [id]))?;
@@ -1240,6 +1257,225 @@ pub fn delete(id: &str) -> Result<(), String> {
     }
     changed("notes");
     Ok(())
+}
+
+/// Delete note `id` into the recycle bin (restorable for 30 days), `reason` and `by` kept with it.
+pub fn recycle(id: &str, reason: &str, by: &str) -> Result<(), String> {
+    let id = &db::canon("notes", 'N', id)?;
+    let found = db::with(|c| {
+        let tx = c.unchecked_transaction()?;
+        let found = super::recycle::bin_note_in(&tx, id, reason, by)?;
+        tx.commit()?;
+        Ok(found)
+    })?;
+    if !found {
+        return Err(format!("there is no note {id}"));
+    }
+    changed("notes");
+    changed("bin");
+    Ok(())
+}
+
+/// Why the assistant may ask to delete a note: it says the same as another (`of`), it no longer
+/// holds, it went into another (`of`), or (a question) it was answered.
+pub const DELETE_REASONS: [&str; 4] = ["duplicate", "stale", "merged", "answered"];
+
+/// One note the assistant asks to delete, and why.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub struct DeleteAsk {
+    pub id: String,
+    pub reason: String,
+    /// The note it duplicates or went into (duplicate, merged)
+    #[serde(default)]
+    pub of: Option<String>,
+    /// More, in a line
+    #[serde(default)]
+    pub why: Option<String>,
+}
+
+/// The most notes one proposal asks to delete.
+const MAX_DELETE: usize = 50;
+
+/// The reason as the user reads it, in the inbox and the recycle bin.
+fn reason_words(item: &Value) -> String {
+    let of = item["of"].as_str().unwrap_or_default();
+    let mut r = match item["reason"].as_str().unwrap_or_default() {
+        "duplicate" => format!("Duplicate of {of}"),
+        "merged" => format!("Merged into {of}"),
+        "stale" => "Stale: no longer holds".to_string(),
+        "answered" => "Answered".to_string(),
+        other => other.to_string(),
+    };
+    if let Some(w) = item["why"].as_str().filter(|w| !w.trim().is_empty()) {
+        r.push_str(&format!(" — {}", w.trim()));
+    }
+    r
+}
+
+/// Ask the user to delete several notes at once, each with its reason: one inbox proposal they
+/// approve in one go (or with some left out). A note the user keeps from the assistant is, to it,
+/// not there; so is one it names as the note another duplicates.
+pub fn propose_delete(asks: &[DeleteAsk], by: &Actor) -> Result<String, String> {
+    if asks.is_empty() || asks.len() > MAX_DELETE {
+        return Err(format!(
+            "name 1 to {MAX_DELETE} notes, each with its reason"
+        ));
+    }
+    let visible = |given: &str| -> Result<Note, String> {
+        get(given)
+            .ok()
+            .flatten()
+            .filter(|n| !n.hidden)
+            .ok_or_else(|| no_such_note(given))
+    };
+    let mut found: Vec<(Note, &DeleteAsk)> = vec![];
+    for a in asks {
+        let n = visible(&a.id)?;
+        if found.iter().any(|(x, _)| x.id == n.id) {
+            return Err(format!("{} is named twice", n.short));
+        }
+        found.push((n, a));
+    }
+    let open = super::inbox::list(&super::inbox::Filter::default())?;
+    let mut items = vec![];
+    for (n, a) in &found {
+        let reason = a.reason.trim().to_lowercase();
+        if !DELETE_REASONS.contains(&reason.as_str()) {
+            return Err(format!(
+                "the reason for {} is duplicate (of: the note it repeats), stale, merged (of: the note it went into) or answered, not {:?}",
+                n.short, a.reason
+            ));
+        }
+        let of = match reason.as_str() {
+            "duplicate" | "merged" => {
+                let Some(o) = a.of.as_deref().map(str::trim).filter(|o| !o.is_empty()) else {
+                    return Err(format!(
+                        "{} is {reason}: say which note in `of` (N12)",
+                        n.short
+                    ));
+                };
+                let o = visible(o)?;
+                if o.id == n.id {
+                    return Err(format!("{} cannot be a {reason} of itself", n.short));
+                }
+                if found.iter().any(|(x, _)| x.id == o.id) {
+                    return Err(format!(
+                        "{} is to be deleted too: the note {} is a {reason} of has to stay",
+                        o.short, n.short
+                    ));
+                }
+                Some(o)
+            }
+            _ => None,
+        };
+        if reason == "answered" && n.kind != "question" {
+            return Err(format!(
+                "{} is {}, not a question: answered is a question's reason",
+                n.short,
+                if n.kind == "knowledge" {
+                    "knowledge".to_string()
+                } else {
+                    format!("a {}", n.kind)
+                }
+            ));
+        }
+        let why = a.why.as_deref().map(str::trim).filter(|w| !w.is_empty());
+        if why.is_some_and(|w| w.chars().count() > 300) {
+            return Err(format!(
+                "the why for {} is one line (300 characters at most)",
+                n.short
+            ));
+        }
+        super::refuse_secret(why, by)?;
+        if let Some(w) = open.iter().find(|it| {
+            it.kind == "proposal"
+                && it.body["type"] == "note.delete"
+                && it.body["notes"]
+                    .as_array()
+                    .is_some_and(|l| l.iter().any(|x| x["note"] == n.id.as_str()))
+        }) {
+            return Err(format!(
+                "{} waits to be deleted already (proposal {}): withdraw that one to ask again",
+                n.short, w.id
+            ));
+        }
+        items.push(json!({
+            "note": n.id,
+            "ref": n.short,
+            "kind": n.kind,
+            "title": n.title,
+            // the whole text, so the user sees what goes (knowledge and lessons above all)
+            "body": n.body,
+            "answer": n.answer,
+            "recurrences": n.recurrences,
+            "topic": n.topic,
+            "reason": reason,
+            "of": of.as_ref().map(|o| o.short.clone()),
+            "ofTitle": of.as_ref().map(|o| o.title.clone()),
+            "why": why,
+        }));
+    }
+    let title = match found.as_slice() {
+        [(n, _)] => format!("Delete {} \"{}\"", n.short, n.title),
+        many => format!(
+            "Delete {} notes: {}",
+            many.len(),
+            many.iter()
+                .map(|(n, _)| n.short.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    // one topic for all of them: the inbox says it
+    let topics: std::collections::BTreeSet<Option<&str>> =
+        found.iter().map(|(n, _)| n.topic.as_deref()).collect();
+    let topic = (topics.len() == 1)
+        .then(|| topics.into_iter().next().flatten())
+        .flatten();
+    super::inbox::propose(
+        &title,
+        json!({ "type": "note.delete", "notes": items, "topic": topic }),
+        None,
+        by,
+    )
+}
+
+/// Apply a delete proposal the user approved: each note it names (only those in `keep` when the
+/// user left some out: their ids or numbers) goes to the recycle bin with its reason, all in one
+/// go. Gives the numbers deleted and those already gone.
+pub fn delete_approved(items: &Value, keep: Option<&[String]>) -> Result<Value, String> {
+    let all = items.as_array().cloned().unwrap_or_default();
+    let chosen: Vec<&Value> = all
+        .iter()
+        .filter(|x| {
+            keep.is_none_or(|k| {
+                k.iter()
+                    .any(|id| x["note"] == id.as_str() || x["ref"] == id.as_str())
+            })
+        })
+        .collect();
+    if chosen.is_empty() {
+        return Err("keep at least one note to delete, or reject the proposal".into());
+    }
+    let (deleted, gone) = db::with(|c| {
+        let tx = c.unchecked_transaction()?;
+        let (mut deleted, mut gone) = (vec![], vec![]);
+        for x in &chosen {
+            let short = x["ref"].as_str().unwrap_or_default().to_string();
+            let id = x["note"].as_str().unwrap_or_default();
+            if super::recycle::bin_note_in(&tx, id, &reason_words(x), "assistant, approved by you")?
+            {
+                deleted.push(short);
+            } else {
+                gone.push(short);
+            }
+        }
+        tx.commit()?;
+        Ok((deleted, gone))
+    })?;
+    changed("notes");
+    changed("bin");
+    Ok(json!({ "deleted": deleted, "gone": gone }))
 }
 
 // ---------- routes ----------
@@ -1296,8 +1532,15 @@ async fn merges_route() -> Json<Value> {
 async fn unmerge_route(Path(id): Path<String>) -> Json<Value> {
     answer(unmerge(&id))
 }
-async fn delete_route(Path(id): Path<String>) -> Json<Value> {
-    answer(delete(&id).map(|_| json!({ "deleted": id })))
+#[derive(Deserialize)]
+struct DeleteWhy {
+    /// What became of it, for the recycle bin (moved to the instructions, made a skill)
+    #[serde(default)]
+    reason: String,
+}
+async fn delete_route(Path(id): Path<String>, Query(w): Query<DeleteWhy>) -> Json<Value> {
+    let reason: String = w.reason.trim().chars().take(300).collect();
+    answer(recycle(&id, &reason, "you").map(|_| json!({ "deleted": id, "recycled": true })))
 }
 
 #[cfg(test)]

@@ -519,6 +519,7 @@ function TaskDetail({
           type="button"
           className={`btn-ghost btn-sm btn-danger ${del.showsArmed('d') || askDelete ? 'btn-on' : ''}`}
           aria-expanded={t.subTotal > 0 ? askDelete : undefined}
+          title="Moves it to the recycle bin: restorable for 30 days"
           onBlur={del.disarm}
           onClick={async () => {
             // with sub-tasks, which way is asked below

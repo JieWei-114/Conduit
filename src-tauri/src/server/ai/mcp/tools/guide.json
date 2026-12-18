@@ -1598,17 +1598,19 @@
     {
       "id": "ai",
       "name": "AI",
-      "purpose": "Where the user steers you: overview, tasks (with sub-tasks), notes (knowledge, lessons, questions, notes), inbox, skills, agents, rules, sessions, activity, connecting.",
-      "views": "Overview, Inbox, Tasks, Notes (Knowledge, Lessons, Questions, Notes), Skills, Agents, Rules, MCP & plugins (Claude Code's MCP servers and plugins in a project: source, on or off, reachable; a check runs at once only what Claude Code would run itself, shows the user exactly what else it would run and asks first, and runs nothing a project in an untrusted folder defines), Sessions, Activity, Connect.",
+      "purpose": "Where the user steers you: overview, tasks (with sub-tasks), notes (knowledge, lessons, questions, notes), inbox, recycle bin, skills, agents, rules, sessions, activity, connecting.",
+      "views": "Overview, Inbox, Tasks, Notes (Knowledge, Lessons, Questions, Notes), Recycle bin (notes and tasks deleted by the user or by a proposal they approved, each with why and who; Restore puts one back with its number; purged after 30 days), Skills, Agents, Rules, MCP & plugins (Claude Code's MCP servers and plugins in a project: source, on or off, reachable; a check runs at once only what Claude Code would run itself, shows the user exactly what else it would run and asks first, and runs nothing a project in an untrusted folder defines), Sessions, Activity, Connect.",
       "fields": [],
       "actions": [],
       "ai": [
         "briefing, get, ask, read_result, task_*, note_*, inbox_*, skill_*, agent_*, summary_*, session_review: each tool says what it does.",
         "task_update / get: a task's Where it stands (Tasks) is its handoff and, under it, its handoff log, the lines sessions add (handoffAdd) and those Conduit adds when a session is cut off, compacted, cleared or ends (Cut off, Compacted…); get T12 gives the latest lines, section handoff up to 20.",
+        "note_delete: notes that repeat, no longer hold, went into another or were answered, proposed for deletion several at once, each with its reason; the user approves them in the Inbox in one go (or leaves some out), and they go to the Recycle bin for 30 days. task_delete waits the same way.",
         "briefing / task_update: the task a session is on (picked with briefing task or continue, else the last it started or handed off) shows under it in Sessions (On T12 …) and in its detail (On task)."
       ],
       "user_only": [
         "Approving proposals",
+        "Restoring from the Recycle bin",
         "Rules, tokens, pausing you",
         "Switching Claude Code's MCP servers and plugins on or off (MCP & plugins)"
       ]
