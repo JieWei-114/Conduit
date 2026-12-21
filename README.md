@@ -34,7 +34,7 @@ A ready-made app for macOS 13 or later (Apple Silicon and Intel) is on the
 ## Quick start
 
 Conduit is a Tauri app: a Rust backend (all protocol clients built in) behind a
-React UI, in one native window. Rust stable and Node ≥ 20.11 with pnpm are required;
+React UI, in one native window. Rust 1.95 or later and Node ≥ 20.11 with pnpm are required;
 `pnpm bundle` builds for both Mac architectures, so it also needs their Rust targets.
 
 ```bash
@@ -51,7 +51,8 @@ folder; the gRPC panel holds its proto folder.
 |---|---|---|
 | Port | `7788` | The window and its API |
 | Webhook receiver port | port + 1 | Where webhook callers (or a tunnel) send |
-| Data folder | see [Your data](#your-data) | Where the three files below are kept; changing it moves them on restart, and a folder that already has them is refused |
+| Data folder | see [Your data](#your-data) | Where Conduit's files are kept; changing it moves them on restart, and a folder that already has them is refused |
+| Open Conduit when you log in | off | The installed app only: opens at login, so an assistant can reach your tasks and notes whenever you work |
 
 Each field is checked as you type (a port from 1024 to 65535, the receiver's not the main one; a
 full path or `~/…`), and Save waits until all are right; **Back** (or Esc) returns to the panel
@@ -69,6 +70,13 @@ runs as `cargo run --features devserve --bin serve -- [--port N] [--data DIR]
 it as the `conduit_session` cookie on `localhost`), `--help` lists the options, and
 an unknown option, or a port outside 1024–65535 (the range Settings takes), stops it
 before it writes anything.
+
+### Tests
+
+`pnpm test` runs the UI's unit tests, `cargo test --manifest-path src-tauri/Cargo.toml --features
+devserve --lib` the backend's, and `pnpm e2e` the end-to-end and attack tests against a real
+backend and browser; `pnpm hooks` (once per clone) runs all three before every push. What each
+covers, fuzzing, load tests and real services: [`e2e/README.md`](e2e/README.md).
 
 ### Sandbox
 
@@ -108,15 +116,16 @@ Conduit: [`docs/AI.md`](docs/AI.md).
 
 ### Your data
 
-| File | Holds |
-|---|---|
-| `conduit-data.json` | Settings, saved connections and requests (saved recipes too); each secret is in the macOS Keychain and the file keeps a marker in its place |
-| `conduit-ai.db` (with `-wal`, `-shm`; a copy a day in `backups/`, the last 7 kept) | The AI panel: tasks, notes, the inbox, agents, skills, rules, sessions and their calls, summaries (SQLite). A `conduit-todo.json` from an older Conduit is brought in once and renamed `.imported` |
-| Keychain, service `my.conduit`, item `secrets` | The secrets and the MCP token, in one item (a development run keeps them in `conduit-keychain-dev.json` and `conduit-mcp-token` instead) |
+Everything stays on this Mac: `conduit-data.json` (settings, saved connections, requests and
+recipes), `conduit-ai.db` (the AI panel, SQLite; a copy a day in `backups/`, the last 7 kept), and
+one Keychain item, `secrets`, for every secret and the MCP token (the data file keeps a marker in
+each secret's place). The desktop app keeps the files in `~/Library/Application Support/my.conduit/`
+unless Settings names another folder; a development run keeps them in the directory it starts
+from. A `conduit-todo.json` from an older Conduit is brought into the AI panel once and renamed
+`.imported`. Which file holds what, and how the folder is protected:
+[`docs/SECURITY.md` → Your data on disk](docs/SECURITY.md#your-data-on-disk).
 
-The desktop app keeps them in `~/Library/Application Support/my.conduit/`
-(macOS) unless Settings names another folder; a development run keeps them in the
-directory it starts from. All of them are git-ignored (the development keychain file too). New files are owner-only. **Reset data**, in
+**Reset data**, in
 Settings under **Danger zone** (or <kbd>⌘K</kbd> **Reset data**), clears settings, connections and requests
 and their Keychain secrets once you type `reset`; it keeps the AI panel's store and the token. What
 runs in the window (commands, follows, streams) stops first: the window reloads and the wipe is done
@@ -720,16 +729,16 @@ Where you work with an AI assistant and decide what it may do. Its pages:
 | Page | What it is for |
 |---|---|
 | **Overview** | When the assistant can read nothing at all (no saved connection or source has **AI can read**), it says so, with a way to each panel that has some saved. Where things stand: what the assistant prepared for you to run (each with Open and Not now), in progress, blocked, overdue (a task you are still on stays out of it until that day), what waits for you, which assistants are working now ("Claude Code ×2, conduit, 3 more", and how many sit idle), done this week, each card opening Tasks on what it counts; and the summaries of recent work (overall, per topic, per agent), each version kept and compared |
-| **Tasks** | Your tasks and the assistant's, by topic (A to Z, no topic last); in each, open ones by priority, then due date, then the order they were added, so a task you edit stays where it is; closed ones last, each with a short number (`T12`; a note has `N3`) to tell the assistant which one ("close T12"): status (open, in progress, blocked and by what, done, won't do), priority, due date, tags, steps, links, how it was solved, and its history (deletable). Untick **The AI assistant may change it** to lock one, or close it yourself: its changes then wait in the inbox. Pick a topic to rename it, merge it into another (give that one's name: its tasks, notes and instructions go along, its summaries only if you keep them), or delete it (its tasks stay); a topic with no tasks is listed apart, with what it holds. **Sub-tasks**: split a task into parts with their own number and status (three levels: topic, task, sub-task; steps stay the checklist inside any of them). They show under their task, folded or not, with its progress (2/3); closing a task with open ones asks first, closing the last offers to close the task too, and deleting a task asks whether its sub-tasks go too or stay as tasks of their own. **Where it stands** (the handoff): what is done, the next step, files, branch, which the assistant keeps current as it works, so any session can end at any time and the next picks it up (`/mcp__conduit__continue T12`); a task in progress shows its next step on its row. Under it, the **handoff log**: the lines each session adds (none overwrites another's) and the ones Conduit adds itself when a session is cut off, compacted or ends without wrapping up (when, why, what it was doing). With the hooks set up (Conduit's built-in hook helper for Claude Code, Codex, Cursor and Antigravity, or `scripts/claude-code/conduit-hook.sh`; docs/AI.md), every new, compacted or cleared session is told to call the briefing again and starts knowing which task it is on and where it stopped. Closed tasks are deleted after 30 days (Rules → What is kept). A task overdue, urgent and untouched, or with where it stands gone stale **needs a look**: in Overview, on the task, asked about by the assistant once a session, and in one notification a day; "Still on it" puts it off for 3 days |
+| **Tasks** | Your tasks and the assistant's, by topic (A to Z, no topic last); in each, open ones by priority, then due date, then the order they were added, so a task you edit stays where it is; closed ones last, each with a short number (`T12`; a note has `N3`) to tell the assistant which one ("close T12"): status (open, in progress, blocked and by what, done, won't do), priority, due date, tags, steps, links, how it was solved, and its history (deletable). Untick **The AI assistant may change it** to lock one, or close it yourself: its changes then wait in the inbox. Pick a topic to rename it, merge it into another (give that one's name: its tasks, notes and instructions go along, its summaries only if you keep them), or delete it (its tasks stay); a topic with no tasks is listed apart, with what it holds. **Sub-tasks**: split a task into parts with their own number and status (three levels: topic, task, sub-task; steps stay the checklist inside any of them). They show under their task, folded or not, with its progress (2/3); closing a task with open ones asks first, closing the last offers to close the task too, and deleting a task asks whether its sub-tasks go too or stay as tasks of their own. **Where it stands** (the handoff): what is done, the next step, files, branch, which the assistant keeps current as it works, so any session can end at any time and the next picks it up (`/mcp__conduit__continue T12`); a task in progress shows its next step on its row. Under it, the **handoff log**: the lines each session adds (none overwrites another's) and the ones Conduit adds itself when a session is cut off, compacted or ends without wrapping up (when, why, what it was doing). With the hooks Connect sets up (Conduit's built-in hook helper, for Claude Code, Codex, Cursor and Antigravity; docs/AI.md), every new, compacted or cleared session is told to call the briefing again and starts knowing which task it is on and where it stopped. Closed tasks are deleted after 30 days (Rules → What is kept). A task overdue, urgent and untouched, or with where it stands gone stale **needs a look**: in Overview, on the task, asked about by the assistant once a session, and in one notification a day; "Still on it" puts it off for 3 days |
 | **Inbox** | The assistant's questions (options, its recommendation; a blocking one notifies you) and its proposals: a change to a locked task, knowledge or a lesson, a delete (notes it asks to delete come several at once, each with its reason, knowledge and lessons with their whole text: untick one to keep it), its look back on a session. Approve, edit then approve, or reject with why (it reads why); find by words, kind and topic (grouped by topic, each card naming the session it came from); tick several (any kind) to approve, reject, answer as recommended or dismiss them together, the bar staying in view; the keyboard: j/k move, x picks, a approves or answers, r rejects, / finds. The assistant can take back its own (shown as withdrawn, with why). The AI tab counts what waits, red when the assistant cannot go on without it. A proposal shows the task or note as it is now, and says when it changed since |
 | **Notes** | What you and the assistant know and keep, in four tabs: **Knowledge** (how a system or the business works, where something is), **Lessons** (a mistake and the rule it became; learned again, it counts up), **Questions** (open ones above answered ones, in one list) and **Notes** (records, reports, decisions). Each is written in Markdown and shown formatted (headings, bold, lists, numbered steps, tables, code; **Edit** or a double click to change it); the same goes for a task's details, the inbox's questions and the summaries. A topic is a label on any of them: filter by it, sort (newest, oldest, last changed, A to Z), search; a topic is listed where it has something (Notes for one with notes, Tasks for one with tasks), and renamed, merged or deleted from either; adding puts it in the tab shown, with a topic picked right there. **Hide it from the AI assistant** keeps one yours alone. None is given to the assistant every session: it is told how many there are, and the few that bear on a task come with it as it starts the task. What it learns waits in the inbox for your yes (or, if you let it in Rules, is kept at once). **Move to instructions** makes a standing order an instruction; **Make it a skill** a procedure a skill. Notes that may say the same are pointed out in their tab, in groups where each is like every other (one like two others that are not alike is shown with each of them apart): tick the ones that go into the note kept (the newest, or pick another), and only those merge; or set the group aside as different. A merged note is kept, and **Merged recently** takes a merge back: the note returns with its number, and its text comes out of the one it went into (if that was changed since, its text is left there too, and you are told). Every question the assistant asks is kept here with its answer |
 | **Recycle bin** | Notes and tasks deleted in the last 30 days, by you or by a proposal of the assistant you approved, each with why it went ("Duplicate of N3", "Stale", "Moved to your instructions") and who deleted it. **Restore** puts one back with its number, dates and (a lesson) its count; after 30 days it is purged |
 | **Skills** | Procedures for a kind of work (the tools, the steps in order, the pitfalls), which every session follows when that work comes up; called in Claude Code as `/mcp__conduit__skill-<name>`, in Claude Desktop from its + menu, elsewhere by asking for it. The assistant can propose one (it waits in the inbox) |
 | **Agents** | Specialist roles (start from Reviewer, Debugger, Deployer, Writer, or blank): what it does, how it works, its standards, your instructions, its skills, the tools it may use. "Use the reviewer agent" and it works by it. Copy one as a Claude Code agent file |
 | **Rules** | Pause every assistant at once (one session: Sessions → Pause); what it may change without asking; tools on and off, by panel, each with about how many tokens it takes in every session's context (one switched off is left out of what the assistant is given); what each panel lets it read (and revoking all of it); instructions given every session; usage per minute over the last hour (a minute with no call is 0; your line dashed and named; watched, never limited); tokens, each optionally for one agent (replace one with a new secret on the same row, or revoke it, each on a second click, and the sessions using it end; deleting the agent revokes its tokens); how long sessions and task history are kept |
-| **MCP & plugins** | Claude Code's own MCP servers and plugins in a project you add (the list offers the folders Claude Code has been used in): each server from every source (user and local in `~/.claude.json`, the project's `.mcp.json`, plugins' own, your organization's), each plugin, where it is defined, whether it is on and the file and key that decide it (precedence spelled out under **Which setting wins**: local over project over user for a name; managed › `.claude/settings.local.json` › `.claude/settings.json` › `~/.claude/settings.json` for settings; any `disabledMcpjsonServers` wins), **Check** (the MCP handshake with a time limit: reachable, how many tools, or why not; a server Claude Code would not start or reach itself, and the first check of one a project's `.mcp.json` defines, shows exactly what runs, the command line or URL as written and the variables it fills from your login shell, and runs only on your yes; in a folder Claude Code does not trust yet, a project's servers show as **Folder not trusted** and are never checked), and a one-line description, its own when it has one, yours to change. A switch writes one key: a `.mcp.json` server or a plugin in the settings file of the scope picked (**Local** unless you pick **Project (shared)** or **User**), a user, local or plugin server in `~/.claude.json` for that project only, as `/mcp` does; a copy of the file goes to the data folder first (`claude-code-backups/`, the newest 20 per file), the rest of the file is left byte for byte, a change another file would undo is refused with where that file is, and a file that is not valid JSON is named and never written. It takes effect when Claude Code restarts (or `/mcp` in a running session). claude.ai connectors belong to your account: the page says where to manage them. Env and header values are never shown, only their names |
+| **MCP & plugins** | Claude Code's own MCP servers and plugins in a project you add (the list offers the folders Claude Code has been used in): each server from every source (user and local in `~/.claude.json`, the project's `.mcp.json`, plugins' own, your organization's), each plugin, where it is defined, whether it is on and the file and key that decide it (precedence spelled out under **Which setting wins**: local over project over user for a name; managed › `.claude/settings.local.json` › `.claude/settings.json` › `~/.claude/settings.json` for settings; any `disabledMcpjsonServers` wins), **Check** (the MCP handshake with a time limit: reachable, how many tools, or why not; a server Claude Code would not start or reach itself, and the first check of one a project's `.mcp.json` defines, shows exactly what runs, the command line or URL as written and the variables it fills from your login shell, and runs only on your yes; in a folder Claude Code does not trust yet, a project's servers show as **Folder not trusted** and are never checked), and a one-line description, its own when it has one, yours to change. A switch writes one key: a `.mcp.json` server or a plugin in the settings file of the scope picked (**Local** unless you pick **Project (shared)** or **User**), a user, local or plugin server in `~/.claude.json` for that project only, as `/mcp` does; a copy of the file goes to the data folder first (`claude-code-backups/`, the newest 20 per file), the rest of the file is left byte for byte, a change another file would undo is refused with where that file is, and a file that is not valid JSON is named and never written. It takes effect when Claude Code restarts (or `/mcp` in a running session). claude.ai connectors belong to your account: the page says where to manage them. Env and header values are never shown, only their names. How it reads and writes: [docs/AI-PANEL.md → MCP & plugins](docs/AI-PANEL.md#mcp--plugins) |
 | **Sessions** / **Activity** | Each conversation of an assistant (one per connection, or each chat of an app that keeps one connection for all, told apart by its key; idle after 30 minutes with no call, ended after 8 hours, or 30 minutes for a client that keeps no stream open), named by what it worked on (its tasks and topic, else its project or client, numbered only when several share a name) with its project and client beside it, the task it is on (picked up, or last started or handed off; opens it in Tasks), how long it was at work (to its last call), and every call and prompt it made, opening to what it sent and got back (masked as it saw it); a connection that made no call is left out (shown with **Every session**) and not kept once it ends; filter by working now; end a session, export it as Markdown (local times, each call with how it went and what came back), delete it (the confirmation says how many calls go and what it asked that still waits) or one call. Activity filters by session, tool, agent, topic and outcome |
-| **Connect** | One click per client (Claude Code, Codex, Cursor, Claude Desktop, Antigravity): **Connect** writes its MCP entry and the hooks it supports into its own user-level files, merged with what is there (a security tool's hooks stay; a copy of each file kept first; a broken file or a link refused, nothing written); **Remove** takes out only Conduit's. Each shows Not connected, Connected, or Connected, changed since (another port, an older token, the helper moved, hooks missing) with why. Claude Desktop runs Conduit's own stdio bridge (no Node.js). **What it gets**: per client, what it has (tools, a notice at start, after a compact or a clear, the end recorded, each chat kept apart, start prompts) and what to do instead. **Rules file**: one marked "call Conduit's briefing first" block in a project's `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` or `.cursor/rules/conduit.mdc`, shown first, added once, removable. Or set any client, or another MCP client, up by hand; who is connected now; **Test the connection** |
+| **Connect** | One click per client (Claude Code, Codex, Cursor, Claude Desktop, Antigravity): **Connect** writes its MCP entry and the hooks it supports into its own user-level files, merged with what is there (a security tool's hooks stay; a copy of each file kept first; a broken file or a link refused, nothing written); **Remove** takes out only Conduit's. Each shows Not connected, Connected, or Connected, changed since (another port, an older token, the helper moved, hooks missing) with why. Claude Desktop runs Conduit's own stdio bridge (no Node.js). **What it gets**: per client, what it has (tools, a notice at start, after a compact or a clear, the end recorded, each chat kept apart, start prompts) and what to do instead. **Rules file**: one marked "call Conduit's briefing first" block in a project's `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` or `.cursor/rules/conduit.mdc`, shown first, added once, removable. Or set any client, or another MCP client, up by hand; who is connected now; **Test the connection**. A Conduit opened from its disk image, not yet in Applications, refuses Connect (the entries would name a helper that goes away). Which file and key each client gets: [docs/AI.md → Connecting](docs/AI.md#connecting) |
 
 **Start here** has the same steps: connect (**Connect** on the Connect page), open a new session,
 start with the briefing (its hooks tell it to; in Claude Code, `/mcp__conduit__start`), end with
@@ -765,7 +774,7 @@ its port is taken by another program, it says so and offers a free one.
 
 Quitting saves first, however it is asked for: the menu, ⌘Q, closing the window, the Dock's
 **Quit**, or logging out (which waits for the save rather than being cancelled). The first start
-of this version clears what older versions left in the window's own storage on disk.
+of 1.2 or later clears what earlier versions left in the window's own storage on disk.
 
 ```bash
 pnpm bundle      # universal tauri build → src-tauri/target/universal-apple-darwin/release/bundle/{macos,dmg}; a flaky DMG step is retried once
@@ -773,7 +782,7 @@ pnpm bundle      # universal tauri build → src-tauri/target/universal-apple-da
 
 Conduit keeps all its secrets, the MCP token too, in one Keychain item (`secrets`). macOS knows
 an unsigned build by its exact contents, so it asks once for each new version whether Conduit
-may use that item: enter your password and choose **Always Allow**. A version from before this
+may use that item: enter your password and choose **Always Allow**. A version before 1.2
 kept one item per secret: each is moved into `secrets` the first time it is read (macOS asks once
 for each, a last time) and its old item deleted.
 
@@ -789,7 +798,8 @@ Releases ship it on the [Releases page](https://github.com/JieWei-114/Conduit/re
 **Install:**
 
 1. Download the `.dmg` from the [latest release](https://github.com/JieWei-114/Conduit/releases/latest),
-   open it and drag `conduit` to Applications.
+   open it and drag `conduit` to Applications (run from the disk image, it cannot connect an
+   assistant).
 2. The app is signed ad hoc, not with an Apple Developer ID, so macOS stops the first launch
    ("cannot verify the developer"). Open **System Settings → Privacy & Security**, scroll to the
    message about conduit and choose **Open Anyway** (right-click → Open no longer does this since
@@ -821,9 +831,10 @@ what it works on, all mounted under `/api/*` and served on loopback by the Tauri
 
 ```
 src-tauri/src/
-  main.rs                 Tauri shell — spawns the axum server, opens the window (or runs the hook helper)
+  main.rs                 Tauri shell — spawns the axum server, opens the window (or runs the hook helper or the stdio bridge)
   lib.rs                  library root (the server is shared by the app and bin/serve.rs)
   hook_cli.rs             the built-in hook helper (`conduit-app hook`, `headers`) the assistants' hooks run
+  stdio_bridge.rs         `conduit-app stdio`: the MCP endpoint over stdin/stdout, for Claude Desktop
   bin/serve.rs            headless server for development (feature `devserve`)
   server/
     mod.rs                router; the loopback/cross-site/tunnel guard; main and webhook-receiver listeners
@@ -835,6 +846,8 @@ src-tauri/src/
     stream_ticket.rs      tickets for a stream's settings, so its address names only the ticket
     streams.rs            /api/streams        one WebSocket carrying every stream the window keeps open
     static_files.rs       the embedded UI
+    text.rs               small text helpers (counts, shell quoting)
+    scratch.rs            temporary folders for the tests
     protocols/
       http.rs             /api/http/*         server-side reqwest proxy (no CORS)
       encoding.rs         undoing a Content-Encoding (gzip, deflate, br, zstd), capped, for HTTP and the webhook
@@ -866,7 +879,10 @@ src-tauri/src/
       assistant.rs        /api/ai/*           what the assistant prepares and its results; what it may read
       mask.rs             what the assistant sees with secrets masked
       panel/              /api/ai-panel/*     the AI panel's store (SQLite): tasks, inbox, notes, rules, sessions, agents, overview; live SSE
-      mcp/                /mcp, /api/mcp/*    the MCP server: its token, instructions, prompts and tools (tools/, one file per area)
+      mcp/                /mcp, /api/mcp/*    the MCP server: its token, instructions, prompts and tools (tools/, one file per area);
+                          /api/ai/now, /event the hooks' endpoints (hook.rs)
+      claude/             /api/claude/*       the MCP & plugins page: Claude Code's servers and plugins, switched and checked
+      clients/            /api/clients/*      the Connect page: each client's MCP entry, hooks and rules file
 src/
   main.tsx                startup: loads the settings store, mirrors saves to it
   App.tsx                 tab shell (panels stay mounted across switches)

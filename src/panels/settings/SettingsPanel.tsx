@@ -200,7 +200,7 @@ export default function SettingsPanel({ onClose, backTo }: { onClose: () => void
                 port after the first. Running now on {view.running.port} and {view.running.webhookPort}.
               </div>
             </Section>
-            <Section title="Data folder" hint="Saved connections and requests, the AI panel's tasks, notes and sessions, and the AI token are kept here.">
+            <Section title="Data folder" hint="Saved connections and requests, and the AI panel's tasks, notes and sessions, are kept here; their secrets and the AI token are in the Keychain.">
               <LongField
                 aria-label="Data folder"
                 value={form.dataDir}

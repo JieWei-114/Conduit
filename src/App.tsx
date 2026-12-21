@@ -424,7 +424,7 @@ function Welcome({
           </div>
           <div>
             <div className="welcome-tip-title">Your data stays local</div>
-            <div className="welcome-tip">Everything is saved to conduit-data.json on this machine. Reset data, in Settings, clears it.</div>
+            <div className="welcome-tip">Everything is saved on this machine: your requests and connections in conduit-data.json, their secrets in the Keychain, the AI panel in conduit-ai.db. Reset data, in Settings, clears the requests, connections and secrets.</div>
           </div>
         </div>
         <div className="welcome-foot">

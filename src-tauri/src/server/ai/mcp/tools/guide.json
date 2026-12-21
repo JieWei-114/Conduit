@@ -595,7 +595,8 @@
       ],
       "ai": [
         "db_read: one read-only query on a saved connection marked AI can read (at most 100 rows as columns and row arrays, in a read-only transaction; MongoDB: reads only, stopped at 60 s).",
-        "db_prepare: opens a query (one that writes, or any on a connection you may not read) in a new tab on a saved connection; the user runs it, read_result says how it went, with the rows (at most 100) only on a connection marked AI can read."
+        "db_prepare: opens a query (one that writes, or any on a connection you may not read) in a new tab on a saved connection; the user runs it, read_result says how it went, with the rows (at most 100) only on a connection marked AI can read.",
+        "db_read / db_prepare: MongoDB numbers keep their type, as Extended JSON. Rows give an Int64 as {\"$numberLong\": \"…\"} and a whole double as {\"$numberDouble\": \"5.0\"}; in a query a plain whole number is an Int32 when it fits, else an Int64 (never a double, unlike mongosh), and $oid, $date, $numberLong, $numberInt, $numberDouble, $numberDecimal give their types."
       ],
       "user_only": [
         "Running anything that writes",

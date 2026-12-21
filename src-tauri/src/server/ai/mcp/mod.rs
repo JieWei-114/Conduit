@@ -6,9 +6,9 @@
 //! Who can call it: the server only listens on loopback, and every route refuses a non-loopback
 //! `Host`, a request through an HTTP tunnel and a request from another web site
 //! (`crate::server::guard`). The rest of the API needs the window's session key, so a program on
-//! this machine reaches it only through here; `/mcp` needs the bearer token kept in
-//! `conduit-mcp-token` beside the settings store, readable only by the user's own account. The
-//! token is never sent over HTTP: the connect command reads it from that file.
+//! this machine reaches it only through here; `/mcp` needs the bearer token (`auth`: the
+//! keychain in the desktop app, else `conduit-mcp-token` beside the settings store, readable only
+//! by the user's own account). Only Conduit's own window is given it, to connect a client.
 //!
 //! Layout: this file wires the server (sessions, the tool list, calls, prompts); `auth` keeps the
 //! token, `connect` the Connect page's routes, `instructions` and `prompts` the texts, `news` what

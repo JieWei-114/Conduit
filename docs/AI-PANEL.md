@@ -1,8 +1,9 @@
 # The AI panel — design
 
-The TODO panel becomes the **AI panel**: one place where the user sees and controls everything an
-AI assistant does through Conduit. Decided with the user on 2026-12-08; this file is the spec the
-work follows. When a decision changes, change it here first.
+The **AI panel** (it replaced the TODO panel) is one place where the user sees and controls
+everything an AI assistant does through Conduit. This file is its design; when a decision
+changes, change it here first. What the assistant is told, its tools and how it connects are in
+[`AI.md`](AI.md).
 
 Conduit is the MCP server the assistant connects to. It never runs a model itself: everything
 here is data the assistant reads and writes through tools, and controls Conduit enforces on those
@@ -10,18 +11,20 @@ tools.
 
 ## Pages
 
+In the order of the panel's nav, in three groups (Work; How it works; What it did):
+
 | Page | Holds |
 |---|---|
 | Overview | Live status and written summaries |
+| Inbox | Questions from the assistant, proposals waiting for approval, fields to fill |
 | Tasks | Work items, by topic, with sub-tasks |
 | Notes | Knowledge, lessons, questions and notes, each a tab; by topic |
-| Inbox | Questions from the assistant, proposals waiting for approval, fields to fill |
 | Recycle bin | Notes and tasks deleted in the last 30 days, each with why it went and who deleted it; Restore |
 | Skills | Procedures for a kind of work, followed by every session |
 | Agents | Specialist roles |
-| Rules | Pause, tools, what the assistant may read, instructions, tokens, defaults, usage |
+| Rules | What it may change by itself, reminders, what is kept, tools, what it may read and run, instructions, usage, tokens, pause |
 | MCP & plugins | Claude Code's MCP servers and plugins in a project: source, on or off and where, reachable, a switch |
-| Sessions | One per assistant connection, with its timeline and its review |
+| Sessions | One per conversation of an assistant, with its timeline and its review |
 | Activity | Every call of every session, filterable |
 | Connect | How to connect an assistant, and whether one is connected |
 
@@ -90,17 +93,30 @@ start and renamed `conduit-todo.json.imported`.
 
 ## Notes
 
-- Two kinds: a note (kept on record) and a question (open until it is answered; its answer is
-  written in, and it can be opened again with the answer kept as a draft). By topic; `N12`. A
+- Four kinds, each a tab: **knowledge** (how a system or the business works, where something
+  is), **lessons** (a mistake and the rule it became; one learned again counts up), **questions**
+  (open until answered; the answer is written in, and it can be opened again with the answer kept
+  as a draft, whoever reopens it) and **notes** (records, reports, decisions). By topic; `N12`. A
   question the assistant takes back (`inbox_withdraw`) reads Withdrawn: closed, not counted open,
   and it may be opened again like an answered one.
+- Memory became Notes (12-10): its facts and references are knowledge, its lessons lessons, its
+  decisions notes; its rules went to the instructions of their scope. A topic is a label on any
+  note, not where it is kept.
 - One place for questions: every question the assistant asks (`ask`) is kept here. One asked of
   the user also waits in the Inbox until answered, on either page; one nobody can answer yet
   (`open`) stays here to be found out.
 - The user writes them, or tells the assistant to ("note this down"); the assistant writes down a
   question it cannot answer yet, and the answer when it finds it.
-- Never given to the assistant every session: see below. The nav shows the number of open
-  questions.
+- Never given to the assistant every session: the briefing counts them (with a topic, the
+  knowledge and lessons that bear on it, by number and title), and those that bear on a task come
+  with it when it reads or starts it; it reads one whole when it needs it. The nav shows the
+  number of open questions.
+- What it learns (knowledge, a lesson), and making a note either, waits in the inbox for the
+  user's yes, unless Rules lets it write directly; it says so in the chat.
+- A note can be hidden from the assistant: it is not there for it at all (lists, reads, counts).
+- Knowledge naming a file or path is checked before use; one whose target is gone is marked
+  "may be stale". Only knowledge the user wrote is checked: checking a path the assistant wrote
+  would tell it whether any file on the machine exists.
 - The assistant changes the note there rather than adding one like it (a question like one there,
   by its title or what it asks, is refused with its number, and one answered already with its
   answer); it writes no secret. It deletes nothing itself: `note_delete` proposes several at once,
@@ -118,30 +134,13 @@ start and renamed `conduit-todo.json.imported`.
   longer be found there (rewritten, or the note itself merged on or deleted), the notes come back
   and the user is told the text stays.
 
-## Notes, and what was memory
-
-- Memory became Notes (12-10): its facts and references are knowledge, its lessons lessons, its
-  decisions notes; its rules went to the instructions of their scope. Agent and session scopes are
-  gone: a topic is a label on any note, not where it is kept.
-- The assistant gets none of them every session: the briefing counts them (with a topic, the
-  knowledge and lessons that bear on it, by number and title), and those that bear on a task come
-  with it when it reads or starts it. It reads one whole when it needs it.
-- What it learns (knowledge, a lesson) waits in the inbox for the user's yes, unless Rules lets it
-  write directly; it says so in the chat. A lesson learned again counts up.
-- A note can be hidden from the assistant: it is not there for it at all (lists, reads, counts).
-- Knowledge naming a file or path is checked before use; one whose target is gone is marked
-  "may be stale". Only knowledge the user wrote is checked: checking a path the assistant wrote
-  would tell it whether any file on the machine exists.
-- Reopening a question keeps its answer as a draft, whoever reopens it; the assistant making a
-  note knowledge or a lesson waits for the user's yes like knowledge it adds.
-
 ## Session review
 
-When a session ends, the assistant may propose a review in three parts: what it learned, what it
-got wrong (why, and how the user corrected it), and what it could do better. The user takes each
-item as is, edits it, or drops it: learned → facts or references; mistakes → lessons (mistake →
-rule); improvements → rules, or into an agent's standards. A lesson that recurs is marked with how
-many times.
+When a session ends, the assistant may propose a review (`session_review`) in three parts: what
+it learned, what it got wrong (what, why, the rule that would have prevented it), and what it
+could do better. In the Inbox the user takes each item as is, edits it, or drops it, and keeps it
+as knowledge, a lesson or a note in Notes, a rule in their instructions, or (when the session
+worked as an agent) one of that agent's standards; all of it is kept at once, or none.
 
 ## Recycle bin
 
@@ -181,14 +180,15 @@ many times.
 ## Agents and skills
 
 - An agent: name, what it does, how it works (steps), its standards, the skills it uses, the
-  topics it works on, the tools it may use. Built-in templates (review, debug,
-  deploy, write docs) to copy and change.
+  topics it works on, the tools it may use. Built-in templates (reviewer, debugger, deployer,
+  writer) to start from and change.
 - The user says "use agent A"; the assistant reads it with `agent_get` and works by it; Conduit
   records which agent a call was made as.
 - Tool limits are enforced only for a connection made with that agent's own token; otherwise an
   agent's tool list is guidance. Such a connection is given only its tools (`connections` with
   them, none for an agent with no tool), and its instructions and rules name only those.
-- Export an agent as a Claude Code agent file (`.claude/agents/<name>.md`).
+- **Copy as a Claude Code agent**: the agent as a Claude Code agent file, for the user to save as
+  `.claude/agents/<name>.md`.
 - A skill: a reusable procedure (steps, checks) the assistant lists and reads; also offered as an
   MCP prompt, which Claude Code shows as a slash command. One the assistant proposes is named in
   lowercase words joined by `-`, and refused at once when one like it is there or waits already.
@@ -196,10 +196,12 @@ many times.
 ## Rules
 
 - Pause: one switch; every tool answers "paused by the user" until it is switched back.
-- Tools: each with on/off, last use, uses today; by category (read, prepare changes, tasks and
-  notes).
-- What the assistant may read: every "AI can read" across the panels in one list; take back one
-  or all.
+- Tools: each with on/off, last use, uses today; grouped by panel (Tasks, notes and the inbox;
+  HTTP, gRPC, WS/SSE, Webhook; DB and Redis; Kafka and Pulsar; Logs, Metrics and Config; Diag;
+  Deploy and CI; Commands; Utils; the rest shared by every panel), a group switched off together.
+  A tool switched off is left out of the assistant's list.
+- What it may read and run: every "AI can read" and "AI can run" across the panels in one list;
+  take back one or all.
 - Instructions: the user's own, given at every connect; also per topic and per agent.
 - Usage: calls per minute and data read, charted over the last hour (a minute with no call is 0,
   the axis never below 0, the user's line dashed and named in the legend); above it it turns amber.
@@ -208,8 +210,11 @@ many times.
   (one row, no revoked ones piling up); replace and revoke each ask a second click, and the
   sessions using the old secret end. The existing MCP token is the default token (no agent, every
   tool); making a new one ends its sessions too.
-- Defaults: whether the assistant may edit tasks, and keep the knowledge and lessons it learns
-  without asking; otherwise its change is a proposal. New tasks locked holds for the tasks the
+- Reminders: the daily notification of tasks that need a look, on or off.
+- What is kept: ended sessions and their calls (30 days), closed tasks (30 days after closing),
+  task history (kept; 0 always means kept).
+- What it may change by itself: whether the assistant may edit tasks, and keep the knowledge and
+  lessons it learns without asking; otherwise its change is a proposal. New tasks locked holds for the tasks the
   assistant adds too (decided 12-14: the setting is the user's say over every new task); it is told
   so when it adds one, and still writes the handoff and "still on it".
 
@@ -218,16 +223,11 @@ many times.
 - A session is on one task: the one it picked up (`briefing` with `task`, `continue`) or last
   started or handed off. Its calls default to it, a line goes on it when the session is cut off,
   and what needs a look is told once a session, of its topic. Sessions shows it under each
-  session's name (**On T12 …**) and in its detail, opening the task. A client that goes away without
-  closing its connection (killed, cut off) ends its session about a minute later: its stream to
-  Conduit dropped and nothing came back. One that keeps no stream open (a client that only posts)
-  ends after 30 minutes with nothing from it, and is taken back if it calls again. A new Claude
-  Code session in a project (with the hooks
-  and the headers helper set up, docs/AI.md) ends at once that project's sessions whose Claude
-  Code process has exited; one merely not connected yet (Conduit restarted, it has not called
-  since) stays. A session Conduit ended on its own whose client calls again is taken back, its
-  connection still kept so it outlives the next restart of Conduit; one you ended (or whose token
-  you replaced) refuses.
+  session's name (**On T12 …**) and in its detail, opening the task.
+- When a session ends and when it counts as gone (its connection closed, its client's hook said
+  so, its stream dropped, 30 minutes quiet, 8 hours idle, Conduit quit, the user ended it or
+  replaced its token), and when a client calling again is taken back: [`AI.md`](AI.md), "What
+  counts as gone" and the paragraph before "Tools". The review is asked for once it ends.
 
 - A session is one conversation of an assistant: client name, token, agent, start and end. Most
   clients run one per MCP connection; Claude Desktop, Cursor and Antigravity keep one connection
@@ -246,11 +246,10 @@ many times.
   much later (closed when Conduit next started).
 - A session's timeline: each call, its arguments, a summary of its result (masked), how long it
   took; errors in red.
-- A session ends when its connection closes, or by the user; then the review is asked for.
 - Activity: every call of every session on one timeline, filtered by session (newest first, by
   name), tool, agent, topic, outcome; what was sent to the assistant and how much. A call's topic is
   the one it names, else that of the task or note it names, else the session's.
-- Kept 30 days by default (configurable); delete a call or a session; export a session as Markdown
+- Kept 30 days by default (Rules → What is kept); delete a call or a session; export a session as Markdown
   (titled by its name, times in the user's local time with the offset, each call with its outcome
   and what came back). Deleting a session says first how many calls go from Activity and how many of
   its questions and proposals still wait: those stay in the inbox for the user, but belong to no
@@ -266,32 +265,28 @@ many times.
   day. Working now names who, in a few words ("Claude Code ×2, conduit, 3 more").
 - Summaries, written by the assistant (at a session's end or when the user asks) and editable by
   the user, versioned with a diff between versions: one overall, one per topic, one per agent.
-- The assistant gets the overall summary and its topic's at connect.
+- The assistant gets the latest summaries (overall, its topic's, its agent's) with its briefing.
 
 ## Connect
 
+What each client's **Connect**, **Remove**, **Or set it up by hand**, **What it gets**, **Rules
+file**, **Test the connection** and **Make a new token** do, and the files they write, is in
+[`AI.md`](AI.md), "Connecting" (code: `src-tauri/src/server/ai/clients/`, `/api/clients`). The
+page itself:
+
 - Pick the assistant (Claude Code, Codex, Cursor, Claude Desktop, Antigravity, other; a dot on
-  the ones connected, amber when changed since). **Connect** writes its MCP entry and the hooks
-  it supports into its own user-level files (`src-tauri/src/server/ai/clients/`, `/api/clients`;
-  docs/AI.md "Connecting" has the table): merged, a copy kept first, a broken file or a link
-  refused; **Remove** (a second click) takes out only Conduit's. The card names the files and
-  what Conduit keeps there before the click, shows **Not connected**, **Connected** or
-  **Connected, changed since** with why, and after a click what was written and where the copies
-  are. The state is read again when a client is picked and when the window comes back to the
-  front. Claude Desktop's entry is a command, Conduit's own stdio bridge (`conduit-app stdio`).
-- **Or set it up by hand**: each client's entry, with the token hidden until shown; one click to
-  copy.
-- **What it gets**: a table per client (tools, notice at session start, after a compact, after a
-  clear, end recorded, each chat kept apart, start prompts) with what to do instead; on a phone
-  each row is a block. The start hint is in the client's words: `/mcp__conduit__start` in Claude
-  Code, the + menu in Claude Desktop, else "ask it to call Conduit's briefing".
-- **Rules file**: for a project folder (the MCP & plugins page's folders offered), the client's
-  file (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules/conduit.mdc`) with exactly what Add
-  writes shown first; Add and Remove of one marked block, never twice. Claude Desktop: the line to
-  paste into a Claude Project's instructions.
+  the ones connected, amber when changed since). The card names the files and what Conduit keeps
+  there before the click, shows **Not connected**, **Connected** or **Connected, changed since**
+  with why, and after a click what was written and where the copies are. The state is read again
+  when a client is picked and when the window comes back to the front.
+- By hand: the token hidden until shown; one click to copy.
+- What it gets: on a phone each row is a block. The start hint is in the client's words:
+  `/mcp__conduit__start` in Claude Code, the + menu in Claude Desktop, else "ask it to call
+  Conduit's briefing".
+- Rules file: the project folders offered are the MCP & plugins page's; exactly what Add writes is
+  shown first.
 - Whether an assistant is connected now, and which (one that made no call yet is counted, not
   listed).
-- Test the connection: Conduit calls its own MCP endpoint with the token.
 - In plain words: what the assistant reads goes to its provider; secrets are always masked; every
   change waits for the user.
 
@@ -339,9 +334,3 @@ descriptions the user writes, under `conduit.claude.v1`; no store table).
   project's own `.mcp.json` server asks the first time even when on (the yes is kept by
   fingerprint in `claude-code-checks.json`, owner-only, and a changed definition asks again), and
   in a folder Claude Code does not trust it is refused outright.
-
-## Order of work
-
-Storage → Tasks → Notes → Inbox → Rules → Agents and skills → Sessions and activity → Overview →
-Connect and Start here. Each part with its tests and screenshots (light, dark, phone), then a
-review.

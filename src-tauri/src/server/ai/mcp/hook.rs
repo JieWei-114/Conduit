@@ -1,5 +1,6 @@
-//! What the assistants' hooks call (see `docs/AI.md`, Hooks): `GET /api/ai/now`, what a project's
-//! assistant is on now, in a few lines to print as a session starts; `POST /api/ai/event`, a
+//! What the assistants' hooks call (see `docs/AI.md`, "Carrying on across sessions"):
+//! `GET /api/ai/now`, what a project's assistant is on now, in a few lines to print as a session
+//! starts; `POST /api/ai/event`, a
 //! conversation starting, compacting, clearing or ending, noted on the task its session was on,
 //! answered with what to print. Every client's hook input is read here, in one place: Claude
 //! Code's and Codex's (`hook_event_name`, snake_case), Cursor's (`sessionStart`, `conversation_id`,
