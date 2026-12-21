@@ -391,6 +391,7 @@ pub fn app() -> Router {
         .nest("/api/store", store::routes())
         .nest("/api/ai-panel", ai::panel::routes())
         .nest("/api/claude", ai::claude::routes())
+        .nest("/api/clients", ai::clients::routes())
         .nest("/api/webhook", protocols::webhook::routes())
         .nest("/api/ws", protocols::ws::routes())
         // every stream the window keeps open, on one WebSocket (see streams.rs)

@@ -1295,10 +1295,13 @@ describe('Sessions, activity and connecting', () => {
 
   it('shows how to connect, and that Conduit answers', async () => {
     await nav('Connect');
+    // read only here: this test's Conduit may see the real home folder, so nothing is connected
+    await panel().getByRole('button', { name: 'Connect Claude Code' }).or(panel().getByRole('button', { name: 'Connect again' })).first().waitFor();
+    await panel().getByText('Or set it up by hand').click();
     await panel().getByText('claude mcp add').waitFor();
     // the token stays hidden until asked for
     await panel().getByRole('button', { name: 'Cursor', exact: true }).click();
-    const shown = await panel().locator('.cmd-preview').innerText();
+    const shown = await panel().locator('.client-by-hand .cmd-preview').innerText();
     assert.doesNotMatch(shown, /Bearer [0-9a-f]{20,}/);
     await panel().getByRole('button', { name: 'Test the connection' }).click();
     await panel().getByText('Conduit answers at its address, with its token.').waitFor();

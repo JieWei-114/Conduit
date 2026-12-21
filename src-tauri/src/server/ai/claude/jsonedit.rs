@@ -9,14 +9,19 @@
 
 use serde_json::{Map, Value};
 
-/// One change: a key set to a value, or a name added to or removed from a list of names. The
-/// path is the keys from the top (`["projects", "/a/b", "disabledMcpServers"]`); missing objects
-/// on the way are made.
+/// One change: a key set to a value, a name added to or removed from a list of names, a key or
+/// a list's item removed, or a value added at the end of a list. The path is the keys from the
+/// top (`["projects", "/a/b", "disabledMcpServers"]`); where the path is at a list, its next step
+/// is an item's place (`["hooks", "SessionStart", "1"]`). Missing objects on the way are made.
 #[derive(Debug, Clone)]
 pub enum Edit<'a> {
     Set { path: &'a [&'a str], value: Value },
     AddToList { path: &'a [&'a str], item: &'a str },
     RemoveFromList { path: &'a [&'a str], item: &'a str },
+    /// the key (or the list's item) at the path taken away; nothing when it is not there
+    Remove { path: &'a [&'a str] },
+    /// any value added at the end of the list at the path (made when missing)
+    Push { path: &'a [&'a str], value: Value },
 }
 
 impl Edit<'_> {
@@ -24,7 +29,9 @@ impl Edit<'_> {
         match self {
             Edit::Set { path, .. }
             | Edit::AddToList { path, .. }
-            | Edit::RemoveFromList { path, .. } => path,
+            | Edit::RemoveFromList { path, .. }
+            | Edit::Remove { path }
+            | Edit::Push { path, .. } => path,
         }
     }
 }
@@ -56,6 +63,12 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String, String> {
     if !before.is_object() {
         return Err("it is not a JSON object at the top".into());
     }
+    // nothing to take away: the text as it was (no objects made on the way to it)
+    if let Edit::Remove { path } = edit {
+        if lookup(&before, path).is_none() {
+            return Ok(text.to_string());
+        }
+    }
     let mut expected = before.clone();
     change_value(&mut expected, edit)?;
     if expected == before {
@@ -70,6 +83,15 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String, String> {
     Ok(format!("{bom}{edited}"))
 }
 
+/// The value at `path` (an item's place where the path is at a list), if it is there.
+pub fn lookup<'v>(v: &'v Value, path: &[&str]) -> Option<&'v Value> {
+    path.iter().try_fold(v, |at, k| match at {
+        Value::Array(a) => a.get(k.parse::<usize>().ok()?),
+        Value::Object(o) => o.get(*k),
+        _ => None,
+    })
+}
+
 /// The parsed text, or where it is not JSON (line and column) in words.
 pub fn parse_value(text: &str) -> Result<Value, String> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -82,6 +104,15 @@ fn change_value(root: &mut Value, edit: &Edit) -> Result<(), String> {
     let (last, parents) = path.split_last().ok_or("no key was given")?;
     let mut at = root;
     for (i, k) in parents.iter().enumerate() {
+        // a list is stepped into by an item's place, which must be there
+        if let Value::Array(a) = at {
+            at = k
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| a.get_mut(n))
+                .ok_or_else(|| format!("{} has no item {k}", shown(&path[..i])))?;
+            continue;
+        }
         let obj = at
             .as_object_mut()
             .ok_or_else(|| format!("{} is not an object", shown(&path[..i])))?;
@@ -89,10 +120,42 @@ fn change_value(root: &mut Value, edit: &Edit) -> Result<(), String> {
             .entry(k.to_string())
             .or_insert_with(|| Value::Object(Map::new()));
     }
+    if let Value::Array(a) = at {
+        return match edit {
+            Edit::Remove { .. } => {
+                if let Some(n) = last.parse::<usize>().ok().filter(|n| *n < a.len()) {
+                    a.remove(n);
+                }
+                Ok(())
+            }
+            // an item there replaced in its place
+            Edit::Set { value, .. } => {
+                let item = last
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| a.get_mut(n))
+                    .ok_or_else(|| format!("{} has no item {last}", shown(parents)))?;
+                *item = value.clone();
+                Ok(())
+            }
+            _ => Err(format!("{} is a list", shown(parents))),
+        };
+    }
     let obj = at
         .as_object_mut()
         .ok_or_else(|| format!("{} is not an object", shown(parents)))?;
     match edit {
+        Edit::Remove { .. } => {
+            obj.shift_remove(*last);
+        }
+        Edit::Push { value, .. } => {
+            let list = obj
+                .entry(last.to_string())
+                .or_insert_with(|| Value::Array(vec![]));
+            list.as_array_mut()
+                .ok_or_else(|| format!("{} is not a list", shown(path)))?
+                .push(value.clone());
+        }
         Edit::Set { value, .. } => {
             obj.insert(last.to_string(), value.clone());
         }
@@ -173,6 +236,13 @@ impl Node {
         match self {
             Node::Object { members, .. } => members.iter().rev().find(|m| m.key == key),
             _ => None,
+        }
+    }
+    /// One step of a path: an object's member, or a list's item by its place.
+    fn child(&self, step: &str) -> Option<&Node> {
+        match self {
+            Node::Array { items, .. } => items.get(step.parse::<usize>().ok()?),
+            _ => self.member(step).map(|m| &m.value),
         }
     }
 }
@@ -475,6 +545,37 @@ fn insert_item(text: &str, arr: &Node, item: &str, lay: &Layout) -> String {
     }
 }
 
+/// Add any `value` to the end of the list `arr`: over lines like its items when they are, an
+/// object or list into an empty list opened over lines, else on the one line.
+fn push_item(text: &str, arr: &Node, value: &Value, lay: &Layout) -> String {
+    let Node::Array { start, end, items } = arr else {
+        unreachable!("called on lists only")
+    };
+    let nested = value.is_object() || value.is_array();
+    match items.last() {
+        None if nested => {
+            let outer = line_indent(text, *start);
+            let inner = format!("{outer}{}", lay.unit);
+            let body = format!(
+                "[{nl}{inner}{}{nl}{outer}]",
+                render(value, &inner, lay),
+                nl = lay.nl
+            );
+            splice(text, *start, *end, &body)
+        }
+        None => insert_item(text, arr, &value.to_string(), lay),
+        Some(last) => {
+            let over_lines = text[start + 1..last.start()].contains('\n');
+            let item = if over_lines {
+                render(value, &line_indent(text, last.start()), lay)
+            } else {
+                value.to_string()
+            };
+            insert_item(text, arr, &item, lay)
+        }
+    }
+}
+
 /// Remove item `i` of the list `arr` with the separator beside it.
 fn remove_item(text: &str, arr: &Node, i: usize) -> String {
     let Node::Array { start, end, items } = arr else {
@@ -495,12 +596,36 @@ fn remove_item(text: &str, arr: &Node, i: usize) -> String {
 fn find<'n>(root: &'n Node, path: &[&str]) -> Result<&'n Node, (&'n Node, usize)> {
     let mut at = root;
     for (i, k) in path.iter().enumerate() {
-        match at.member(k) {
-            Some(m) => at = &m.value,
+        match at.child(k) {
+            Some(n) => at = n,
             None => return Err((at, i)),
         }
     }
     Ok(at)
+}
+
+/// Remove member `key` of the object `obj` with the separator beside it.
+fn remove_member(text: &str, obj: &Node, key: &str) -> String {
+    let Node::Object {
+        start,
+        end,
+        members,
+    } = obj
+    else {
+        unreachable!("called on objects only")
+    };
+    // the last of a key given twice, as `member` finds it
+    let Some(i) = members.iter().rposition(|m| m.key == key) else {
+        return text.to_string();
+    };
+    if members.len() == 1 {
+        return splice(text, start + 1, end - 1, "");
+    }
+    if i + 1 < members.len() {
+        splice(text, members[i].key_start, members[i + 1].key_start, "")
+    } else {
+        splice(text, members[i - 1].value.end(), members[i].value.end(), "")
+    }
 }
 
 fn edit_text(text: &str, edit: &Edit) -> Result<String, String> {
@@ -534,6 +659,25 @@ fn edit_text(text: &str, edit: &Edit) -> Result<String, String> {
     };
     match edit {
         Edit::Set { value, .. } => set(value.clone()),
+        Edit::Remove { .. } => {
+            let (last, parents) = path.split_last().ok_or("no key was given")?;
+            match find(&root, parents) {
+                Ok(arr @ Node::Array { items, .. }) => {
+                    match last.parse::<usize>().ok().filter(|n| *n < items.len()) {
+                        Some(n) => Ok(remove_item(text, arr, n)),
+                        None => Ok(text.to_string()),
+                    }
+                }
+                Ok(obj @ Node::Object { .. }) => Ok(remove_member(text, obj, last)),
+                Ok(_) => Err(format!("{} is not an object", shown(parents))),
+                Err(_) => Ok(text.to_string()),
+            }
+        }
+        Edit::Push { value, .. } => match find(&root, path) {
+            Ok(arr @ Node::Array { .. }) => Ok(push_item(text, arr, value, &lay)),
+            Ok(_) => Err(format!("{} is not a list", shown(path))),
+            Err(_) => set(Value::Array(vec![value.clone()])),
+        },
         Edit::AddToList { item, .. } => match find(&root, path) {
             Ok(arr @ Node::Array { .. }) => Ok(insert_item(
                 text,
@@ -722,6 +866,61 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("not a list"), "{e}");
+    }
+
+    #[test]
+    fn a_key_or_an_item_leaves_with_its_separator_and_the_rest_stays_byte_for_byte() {
+        let text = "{\n  \"mcpServers\": {\n    \"other\": { \"url\": \"http://x\" },\n    \"conduit\": { \"url\": \"http://c\" }\n  },\n  \"hooks\": {\n    \"SessionStart\": [\n      { \"hooks\": [{ \"command\": \"theirs\" }] },\n      { \"hooks\": [{ \"command\": \"ours\" }] }\n    ]\n  }\n}\n";
+        let r = |t: &str, p: &[&str]| apply(t, &Edit::Remove { path: p }).unwrap();
+        // the last member: its comma goes with it
+        assert_eq!(
+            r(text, &["mcpServers", "conduit"]),
+            text.replace(",\n    \"conduit\": { \"url\": \"http://c\" }", "")
+        );
+        // a member before others, and a list's item by its place
+        assert_eq!(
+            r(text, &["mcpServers", "other"]),
+            text.replace("\"other\": { \"url\": \"http://x\" },\n    ", "")
+        );
+        assert_eq!(
+            r(text, &["hooks", "SessionStart", "1"]),
+            text.replace(",\n      { \"hooks\": [{ \"command\": \"ours\" }] }", "")
+        );
+        // an item inside an item
+        assert_eq!(
+            r(text, &["hooks", "SessionStart", "0", "hooks", "0"]),
+            text.replace("[{ \"command\": \"theirs\" }]", "[]")
+        );
+        // not there: the text as it was, no object made on the way
+        assert_eq!(r(text, &["nope", "deeper"]), text);
+        assert_eq!(r(text, &["hooks", "SessionStart", "7"]), text);
+        assert_eq!(r("{\"only\": 1}", &["only"]), "{}");
+    }
+
+    #[test]
+    fn a_value_pushed_onto_a_list_is_laid_out_like_its_items() {
+        let p = |t: &str, path: &[&str], v: Value| {
+            apply(t, &Edit::Push { path, value: v }).unwrap()
+        };
+        let text = "{\n  \"hooks\": {\n    \"SessionStart\": [\n      {\n        \"hooks\": []\n      }\n    ]\n  }\n}\n";
+        let out = p(text, &["hooks", "SessionStart"], json!({ "hooks": [{ "command": "c" }] }));
+        assert_eq!(
+            out,
+            "{\n  \"hooks\": {\n    \"SessionStart\": [\n      {\n        \"hooks\": []\n      },\n      {\n        \"hooks\": [\n          {\n            \"command\": \"c\"\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+        );
+        // an empty list opens over lines; a missing one is made; a one-line list stays one line
+        assert_eq!(
+            p("{\n  \"l\": []\n}", &["l"], json!({ "a": 1 })),
+            "{\n  \"l\": [\n    {\n      \"a\": 1\n    }\n  ]\n}"
+        );
+        assert_eq!(
+            p("{\"x\": 1}", &["l"], json!(2)),
+            "{\"x\": 1, \"l\": [2]}"
+        );
+        assert_eq!(p("{\"l\": [1]}", &["l"], json!({ "a": 1 })), "{\"l\": [1, {\"a\":1}]}");
+        // an item replaced where it is, the others untouched
+        let set = |t: &str, path: &[&str], v: Value| apply(t, &Edit::Set { path, value: v }).unwrap();
+        assert_eq!(set("{\"l\": [1, 2, 3]}", &["l", "1"], json!(9)), "{\"l\": [1, 9, 3]}");
     }
 
     #[test]

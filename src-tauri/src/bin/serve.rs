@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use conduit_tauri::server::settings;
 
 const USAGE: &str = "usage: serve [--port N] [--data DIR] [--print-session]
-       serve hook [--client claude-code|codex|cursor|antigravity] | serve headers
+       serve hook [--client claude-code|codex|cursor|antigravity] | serve headers | serve stdio
 
   --port N          the port to listen on, 1024 to 65535 (default: the saved settings', else 7788)
   --data DIR        the data folder (default: the current folder)

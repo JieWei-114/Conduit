@@ -1599,7 +1599,7 @@
       "id": "ai",
       "name": "AI",
       "purpose": "Where the user steers you: overview, tasks (with sub-tasks), notes (knowledge, lessons, questions, notes), inbox, recycle bin, skills, agents, rules, sessions, activity, connecting.",
-      "views": "Overview, Inbox, Tasks, Notes (Knowledge, Lessons, Questions, Notes), Recycle bin (notes and tasks deleted by the user or by a proposal they approved, each with why and who; Restore puts one back with its number; purged after 30 days), Skills, Agents, Rules, MCP & plugins (Claude Code's MCP servers and plugins in a project: source, on or off, reachable; a check runs at once only what Claude Code would run itself, shows the user exactly what else it would run and asks first, and runs nothing a project in an untrusted folder defines), Sessions, Activity, Connect.",
+      "views": "Overview, Inbox, Tasks, Notes (Knowledge, Lessons, Questions, Notes), Recycle bin (notes and tasks deleted by the user or by a proposal they approved, each with why and who; Restore puts one back with its number; purged after 30 days), Skills, Agents, Rules, MCP & plugins (Claude Code's MCP servers and plugins in a project: source, on or off, reachable; a check runs at once only what Claude Code would run itself, shows the user exactly what else it would run and asks first, and runs nothing a project in an untrusted folder defines), Sessions, Activity, Connect (the user connects a client with one click: Claude Code, Codex, Cursor, Claude Desktop, Antigravity, its MCP entry and hooks written into its own files, and sees what each gets; you cannot do it for them: tell them where).",
       "fields": [],
       "actions": [],
       "ai": [

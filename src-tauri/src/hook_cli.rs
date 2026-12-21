@@ -8,6 +8,8 @@
 //!   Antigravity (a JSON object always, `{}` when there is nothing to say).
 //! - `headers`: prints `{"X-Conduit-Client-Pid": …}`, the client process that runs it (its
 //!   parent, past a shell it was started with), as Claude Code's `headersHelper`.
+//! - `stdio`: Conduit's MCP endpoint on stdin and stdout, for a client that only starts commands
+//!   (Claude Desktop): see `stdio_bridge`.
 //!
 //! Conduit not running, no URL or token found, anything wrong: it prints nothing (or `{}`) and
 //! exits 0, so a session never waits on it or sees an error from it.
@@ -47,6 +49,8 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
             println!("{}", headers(client_process()));
             Some(0)
         }
+        // Claude Desktop's MCP server: see `stdio_bridge`
+        Some("stdio") => Some(crate::stdio_bridge::run()),
         _ => None,
     }
 }
@@ -95,6 +99,16 @@ pub(crate) fn hook(input: &[u8], client: Option<Client>, env: &Env) -> String {
     let parsed: Option<Map<String, Value>> = serde_json::from_slice::<Value>(input)
         .ok()
         .and_then(|v| v.as_object().cloned());
+    // Cursor also runs the hooks in Claude Code's settings, with its own input (its version and
+    // conversation in it): Claude Code's hook run by Cursor says nothing, so a session is not
+    // told twice (Cursor's own hook, when it is connected, answers it). The input, not the
+    // environment: a Claude Code started in Cursor's terminal inherits Cursor's variables
+    let in_cursor = parsed
+        .as_ref()
+        .is_some_and(|o| Client::of_input(o) == Client::Cursor);
+    if client == Some(Client::ClaudeCode) && in_cursor {
+        return String::new();
+    }
     let client = client
         .or_else(|| parsed.as_ref().map(Client::of_input))
         .unwrap_or(Client::ClaudeCode);
@@ -583,6 +597,42 @@ mod tests {
         ] {
             assert_eq!(loopback(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn claude_codes_hook_run_by_cursor_says_nothing_and_calls_nobody() {
+        // Arrange: a "Conduit" that only counts who calls it
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/mcp", l.local_addr().unwrap().port());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let calls = calls.clone();
+            std::thread::spawn(move || {
+                for s in l.incoming() {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    drop(s);
+                }
+            });
+        }
+        let called = || calls.load(std::sync::atomic::Ordering::SeqCst);
+        let home = temp();
+        let input = br#"{"hook_event_name":"SessionStart","session_id":"s1","cwd":"/p"}"#;
+        let by_cursor = br#"{"hook_event_name":"sessionStart","conversation_id":"c","cursor_version":"3.7.42","workspace_roots":["/p"]}"#;
+        let vars = [("CONDUIT_HOOK_URL", url.as_str()), ("CONDUIT_HOOK_TOKEN", "t")];
+        // Act: Cursor runs the hooks in Claude Code's settings too, with its own input
+        let mut cursor = vars.to_vec();
+        cursor.push(("CURSOR_VERSION", "3.7.42"));
+        let out = hook(by_cursor, Some(Client::ClaudeCode), &env(&home, &cursor));
+        // Assert: nothing printed, nobody called; Claude Code's own run calls Conduit
+        assert_eq!(out, "");
+        assert_eq!(called(), 0, "Conduit was called");
+        // Claude Code itself (in Cursor's terminal too: Cursor's variables inherited) calls Conduit
+        let _ = hook(input, Some(Client::ClaudeCode), &env(&home, &cursor));
+        assert_eq!(called(), 1, "Claude Code's own hook did not call Conduit");
+        // Cursor's own hook, in Cursor, still answers (a JSON object)
+        let own = hook(br#"{"hook_event_name":"sessionStart","conversation_id":"c"}"#, Some(Client::Cursor), &env(&home, &cursor));
+        assert_eq!(own, "{}\n");
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

@@ -1680,6 +1680,38 @@ span.ref-chip { display: inline-flex; align-items: center; height: 22px; padding
 /* connect */
 .connect-setup { display: grid; gap: var(--s-2); margin-top: var(--s-2); }
 .connect-notes { margin: 0; padding-left: var(--s-4); display: grid; gap: var(--s-1); }
+.client-card { display: grid; gap: var(--s-2); margin-top: var(--s-2); padding: var(--s-3); border: 1px solid var(--border-soft); border-radius: var(--r-md); background: var(--bg-elev); min-width: 0; }
+.client-head { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
+.client-changes { margin: 0; padding-left: var(--s-4); display: grid; gap: 2px; color: var(--warn); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.client-files { margin: 0; padding-left: var(--s-4); display: grid; gap: 2px; font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.client-done { display: grid; gap: 2px; }
+.client-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 6px; vertical-align: middle; background: var(--ok); }
+.client-dot.changed { background: var(--warn); }
+.client-by-hand { margin-top: var(--s-2); }
+.client-by-hand summary { cursor: pointer; font-size: var(--fs-sm); color: var(--text-dim); }
+.client-by-hand[open] summary { margin-bottom: var(--s-1); }
+.cap-table { border-collapse: collapse; font-size: var(--fs-sm); width: 100%; }
+.cap-table th, .cap-table td { border: 1px solid var(--border-soft); padding: 4px var(--s-2); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.cap-table thead th { background: var(--bg-elev); white-space: nowrap; }
+.cap-table th[scope='row'] { font-weight: 600; width: 22%; }
+.cap-table td { width: 39%; }
+/* a phone: each row a block of its own, the "instead" under what it gets */
+@media (max-width: 600px) {
+  .cap-table thead { display: none; }
+  .cap-table, .cap-table tbody, .cap-table tr, .cap-table th, .cap-table td { display: block; width: auto; }
+  .cap-table tr { border: 1px solid var(--border-soft); border-radius: var(--r-sm); margin-bottom: var(--s-2); }
+  .cap-table th, .cap-table td, .cap-table th[scope='row'] { border: 0; width: auto; }
+  .cap-table td:last-child:not(:has(.faint)) { color: var(--text-dim); }
+  .cap-table td:last-child:has(.faint) { display: none; }
+  .cap-label { display: inline; }
+}
+.cap-mark { font-weight: 700; }
+.cap-label { display: none; font-weight: 600; }
+.cap-mark.yes { color: var(--ok); }
+.cap-mark.partly { color: var(--warn); }
+.cap-mark.no { color: var(--bad); }
+.rules-project input { flex: 1 1 240px; min-width: 0; }
+.skill-where { display: flex; flex-wrap: wrap; gap: 2px var(--s-3); }
 
 @media (max-width: 960px) {
   .ai-page { padding: var(--s-4); }

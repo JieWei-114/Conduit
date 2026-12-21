@@ -386,12 +386,12 @@ function Welcome({
             <div className="welcome-card-title">Use it with an AI assistant</div>
             <ol className="welcome-ai-steps">
               <li>
-                In the AI panel's Connect page, <b>Add to Claude Code</b> (or copy the setup for Codex, Cursor or another assistant).
+                In the AI panel's Connect page, pick your assistant (Claude Code, Codex, Cursor, Claude Desktop, Antigravity) and <b>Connect</b> it.
               </li>
               <li>Open a new session of your assistant: it finds Conduit when a session starts.</li>
               <li>
-                Start with <code>/mcp__conduit__start</code> (in Claude Code): it reads your instructions, what Notes holds and your tasks, and works through Conduit. End with{' '}
-                <code>/mcp__conduit__wrap-up</code>.
+                It starts with Conduit's briefing (its hooks tell it to; in Claude Code, <code>/mcp__conduit__start</code>): your instructions, what Notes holds and your tasks. End with{' '}
+                <code>/mcp__conduit__wrap-up</code> in Claude Code, or ask any assistant to wrap up in Conduit.
               </li>
             </ol>
             <div className="welcome-tip">It reads only what you let it, every change waits for you, and the AI panel shows everything it did: tasks, notes, questions, rules.</div>

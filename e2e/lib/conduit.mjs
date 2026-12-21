@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
 export const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-const SERVE = join(REPO, 'src-tauri/target/debug/serve');
+export const SERVE = join(REPO, 'src-tauri/target/debug/serve');
 
 /** Whether `port` can be listened on (loopback). */
 function free(port) {

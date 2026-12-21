@@ -361,7 +361,7 @@ pub fn toggle(
 }
 
 /// Conduit's turn at `file`: its switches of one file are made one at a time.
-fn turn(file: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+pub(crate) fn turn(file: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
     static TURNS: std::sync::Mutex<
         std::collections::BTreeMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>,
     > = std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -377,7 +377,7 @@ fn turn(file: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
 /// it): taken by making the folder, given back by removing it. One older than [`STALE`] is left
 /// over from a process that ended, and is taken over, as `proper-lockfile` does; one that cannot
 /// be removed (a file, a folder with something in it) is named in the error, never retried.
-struct ConfigLock(PathBuf);
+pub(crate) struct ConfigLock(PathBuf);
 
 /// `proper-lockfile`'s default: a holder refreshes its lock more often than this.
 const STALE: std::time::Duration = std::time::Duration::from_secs(10);
@@ -393,7 +393,7 @@ impl ConfigLock {
 
     /// Taken within [`LOCK_WAIT`], waiting longer each time it is held (20 ms up to a quarter
     /// of a second), or an error naming the lock.
-    fn take(file: &Path) -> Result<Self, String> {
+    pub(crate) fn take(file: &Path) -> Result<Self, String> {
         let lock = Self::path(file);
         let began = std::time::Instant::now();
         let mut pause = std::time::Duration::from_millis(20);
@@ -456,7 +456,7 @@ impl Drop for ConfigLock {
     }
 }
 
-fn read_or_empty(path: &Path) -> Result<String, String> {
+pub(crate) fn read_or_empty(path: &Path) -> Result<String, String> {
     match std::fs::read_to_string(path) {
         Ok(t) => Ok(t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -464,17 +464,35 @@ fn read_or_empty(path: &Path) -> Result<String, String> {
     }
 }
 
-/// Make `ops` in `path`: read, change, and replace it only if nobody wrote it meanwhile (Claude
-/// Code writes `~/.claude.json` often), keeping a copy of what it held. `None`: nothing to change.
+/// Make `ops` in `path` (see [`write_with`]).
 fn write_one(path: &Path, ops: &[Op], backups: &Path) -> Result<Option<Written>, String> {
+    let shown = path.display().to_string();
+    write_with(
+        path,
+        &|before: &str| {
+            let mut after = before.to_string();
+            for op in ops {
+                after = op.run(&after).map_err(|e| format!("{shown}: {e}"))?;
+            }
+            Ok(after)
+        },
+        backups,
+    )
+}
+
+/// Change `path` by `change` (its text, empty when there is no file, to the new text): read,
+/// change, and replace it only if nobody wrote it meanwhile (Claude Code writes `~/.claude.json`
+/// often), keeping a copy of what it held. `None`: nothing to change.
+pub(crate) fn write_with(
+    path: &Path,
+    change: &dyn Fn(&str) -> Result<String, String>,
+    backups: &Path,
+) -> Result<Option<Written>, String> {
     let shown = path.display().to_string();
     for _ in 0..5 {
         let existed = path.exists();
         let before = read_or_empty(path)?;
-        let mut after = before.clone();
-        for op in ops {
-            after = op.run(&after).map_err(|e| format!("{shown}: {e}"))?;
-        }
+        let after = change(&before)?;
         if after == before {
             return Ok(None);
         }
@@ -500,7 +518,7 @@ fn write_one(path: &Path, ops: &[Op], backups: &Path) -> Result<Option<Written>,
         crate::server::store::write_atomic(&target, after.as_bytes())
             .map_err(|e| format!("{shown} could not be written ({e})"))?;
         eprintln!(
-            "claude code: {} {shown}",
+            "ai panel: {} {shown}",
             if existed { "changed" } else { "made" }
         );
         return Ok(Some(Written {
@@ -510,7 +528,7 @@ fn write_one(path: &Path, ops: &[Op], backups: &Path) -> Result<Option<Written>,
         }));
     }
     Err(format!(
-        "{shown} kept changing while it was being written (Claude Code writes it often): try again"
+        "{shown} kept changing while it was being written (its program writes it often): try again"
     ))
 }
 
@@ -519,7 +537,7 @@ const COPIES_KEPT: usize = 20;
 
 /// A copy of `text` (what `path` held) in `backups`, owner-only: `~/.claude.json` holds Claude
 /// Code's tokens. Named by time and by the file, the newest [`COPIES_KEPT`] of each file kept.
-fn back_up(path: &Path, text: &str, backups: &Path) -> Result<PathBuf, String> {
+pub(crate) fn back_up(path: &Path, text: &str, backups: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(backups)
         .map_err(|e| format!("{} could not be made ({e})", backups.display()))?;
     #[cfg(unix)]

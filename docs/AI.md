@@ -14,24 +14,47 @@ Conduit's MCP endpoint, on the same machine.
 ## Connecting
 
 1. The user opens Conduit → **AI** tab → **Connect** (or **Connect an assistant** on Start here),
-   picks the assistant (Claude Code, Codex, Cursor, Claude Desktop, other). For Claude Code,
-   **Add to Claude Code** runs `claude mcp add-json` itself, for every project: the token goes
-   straight into Claude Code's settings, never into the chat, the page or a shell history. The
-   entry it writes is whole: the address, the token and the headers helper (see "Claude Code
-   hooks" below), whose script it puts in place first, so nothing is added to it by hand. Where
-   Conduit keeps the token in a file rather than the system keychain (the development server,
-   `serve`), the page gives instead a `claude mcp add-json` command to run once, which reads the
-   token from that file as it runs and makes the entry without the headers helper (the page says
-   so; "Claude Code hooks" below has the two steps to add it). Claude Desktop starts its
-   servers as commands: its setup runs `npx -y mcp-remote` with Conduit's address, and the token in
-   that server's `env` (Node.js needed). The other setups hold the token, shown only on request.
+   picks the assistant (Claude Code, Codex, Cursor, Claude Desktop, Antigravity, other) and clicks
+   **Connect**. Conduit writes that client's own user-level files itself, so the token goes
+   straight into them, never into the chat, the page or a shell history:
+
+   | Client | MCP entry | Hooks (all run `conduit-app hook --client <id>`) |
+   |---|---|---|
+   | Claude Code | `~/.claude.json` › `mcpServers.conduit` (`type: http`, the token in `headers`, `headersHelper: conduit-app headers`), under Claude Code's own lock | `~/.claude/settings.json`: SessionStart, PreCompact, SessionEnd |
+   | Codex | `$CODEX_HOME/config.toml` (else `~/.codex`) › `[mcp_servers.conduit]`: `url`, `http_headers` | `hooks.json` beside it: the same three; and, since Codex runs a new hook only once trusted, their `[hooks.state."…"] trusted_hash` in `config.toml`, as its `/hooks` review writes it (the hashes from `codex app-server` › `hooks/list`; without `codex` on the login PATH, Codex asks at its next start) |
+   | Cursor (IDE and cursor-agent) | `~/.cursor/mcp.json` › `mcpServers.conduit` | `~/.cursor/hooks.json` (`version: 1`): sessionStart, preCompact, sessionEnd. Cursor asks once per project before it uses a new server |
+   | Claude Desktop | `claude_desktop_config.json` › `mcpServers.conduit`: a command, since that file takes no URL: `conduit-app stdio` (Conduit's own bridge, no Node.js), the address and token in its `env` | none (it runs no hooks) |
+   | Antigravity | `~/.gemini/config/mcp_config.json` › `mcpServers.conduit` | `~/.gemini/config/hooks.json` › `conduit`: SessionStart (it has no compact or end hook) |
+
+   Every write keeps the rest of the file byte for byte (one key or list item changed; TOML
+   comments kept), keeps a copy of the file first (Conduit's data folder, `client-backups/`),
+   reads the file again just before replacing it, and refuses a file that does not parse or is a
+   symbolic link (or in a folder that is one), with nothing written. Other tools' hooks (a
+   security tool's in Codex's `hooks.json`) stay; Conduit's own are found by the program they run
+   (`conduit-app hook`, or the `conduit-hook.sh` older versions installed, which Connect replaces).
+   **Remove** takes out only Conduit's entry and hooks (and their Codex trust; the trust of a hook
+   after them moves with it). Each client shows **Not connected**, **Connected**, or **Connected,
+   changed since** with why (another port, an older token, the helper gone or moved, hooks missing
+   or untrusted): **Connect again** puts it right. A Conduit run from its disk image (or not yet
+   moved to Applications) refuses Connect: the helper would not stay where the entries name it.
+   **Or set it up by hand** gives each client's entry to paste (it holds the token, shown only on
+   request); the development server (`serve`) gives Claude Code a `claude mcp add-json` command
+   that reads the token from its file as it runs.
+   **What it gets** is a table per client: tools, a notice at session start, after a compact,
+   after a clear, the end recorded, each chat kept apart, start prompts, and what to do instead
+   where it falls short (after a compact in Cursor or Antigravity: ask it to call briefing with
+   `again: true`). **Rules file** adds, only when clicked and after showing it, one short block
+   between `<!-- conduit:start -->` and `<!-- conduit:end -->` to a project's `CLAUDE.md`,
+   `AGENTS.md` (Codex, other), `GEMINI.md` (Antigravity) or `.cursor/rules/conduit.mdc` (made with
+   `alwaysApply: true`), telling it to call briefing first; never twice; Remove takes out only the
+   block (the file goes if nothing else was in it). Claude Desktop reads none: the page gives the
+   line for a Claude Project's instructions.
    **Test the connection** checks that Conduit answers at its address with its token; **Make a new
    token** replaces it after a second click (every client set up with the old one is refused, and
-   its sessions end).
+   its sessions end; Connect each again).
 2. Conduit must be open for the tools to answer. When it is closed, the MCP server shows as
    unreachable; nothing needs to be set up again.
-3. If a `conduit` server was added before, run `claude mcp remove conduit` first.
-   Conduit speaks MCP with sessions (protocol versions before 2026-07-28): a connection carries one
+3. Conduit speaks MCP with sessions (protocol versions before 2026-07-28): a connection carries one
    conversation of the assistant's, or several (see "Conversations" below), each a session, which
    tasks and Activity are kept by. A client that offers the newer,
    session-less protocol first (Claude Code does) falls back to it on its own; one that speaks only
@@ -128,7 +151,9 @@ or note it names, else the one the session's briefing took up), which Activity f
 | `summary_read` / `summary_write` | Summaries of recent work: overall, per topic, per agent (`summary_read` with `topic` or `agent`, or `scope` and `name`). Each write is a new version (numbered within its own scope: a new topic's first is 1); the user sees them on the Overview, the next session in its briefing | You |
 | `session_review` | Before the session ends: what you learned, what you got wrong (what, why, the rule that would have prevented it), what you could do better; name the `agent` you worked as. Never a secret (refused). It goes to the inbox; what the user keeps becomes knowledge, a lesson or a note, a rule in their instructions, or one of that agent's standards, all at once or none | The user keeps what is worth keeping |
 
-Prompts: `start` (in Claude Code, `/mcp__conduit__start`) begins a session with the briefing;
+Prompts (offered as commands where a client takes MCP prompts: Claude Code as `/mcp__conduit__<name>`,
+Claude Desktop in its + menu; Codex, Cursor and Antigravity do not, so ask the assistant to call
+briefing, or to use a skill by name): `start` (in Claude Code, `/mcp__conduit__start`) begins a session with the briefing;
 `wrap-up` (`/mcp__conduit__wrap-up`) ends it properly: tasks and their handoffs updated, the summary
 written, the look back sent. `continue` (`/mcp__conduit__continue T12`) picks up a task where an
 earlier session left it (the session is on it from then on): its handoff and log, what the last sessions did on it, what bears on it (a task
@@ -375,72 +400,36 @@ Conduit writes beside its settings (`CONDUIT_HOME`, or the app's folder: its por
 token, owner-only). Only a loopback address is ever called; the token is never printed. `conduit-app
 headers` prints the client process as a headers helper does (`{"X-Conduit-Client-Pid": …}`).
 
-The hooks each client runs it for (user scope; merge into what is there, never replace it):
+The hooks each client runs it for (user scope; **Connect** writes them, merged into what is
+there, and **Remove** takes them out; "Connecting" above):
 
 | Client | File | Events |
 |---|---|---|
-| Claude Code | `~/.claude/settings.json` | `SessionStart` (matcher `startup\|resume\|clear\|compact`), `PreCompact`, `SessionEnd` |
-| Codex | `~/.codex/hooks.json` | `SessionStart`, `PreCompact`, `PostCompact`, `SessionEnd` |
+| Claude Code | `~/.claude/settings.json` | `SessionStart` (every source: startup, resume, clear, compact), `PreCompact`, `SessionEnd` |
+| Codex | `~/.codex/hooks.json` (trusted in `config.toml`) | `SessionStart`, `PreCompact`, `SessionEnd` |
 | Cursor | `~/.cursor/hooks.json` (`"version": 1`) | `sessionStart`, `preCompact`, `sessionEnd` |
 | Antigravity | `~/.gemini/config/hooks.json` (`"conduit": {…}`) | `SessionStart` (it has no compact, clear or end hook) |
 
 Each as `{"type": "command", "command": "/Applications/conduit.app/Contents/MacOS/conduit-app hook
---client codex", "timeout": 5}` (Cursor and Antigravity: `{"command": …}`). Claude Desktop has no
-hooks: its conversations get their key from their first briefing.
+--client codex", "timeout": 10}` (Cursor: `{"command": …}`). Claude Desktop has no hooks: its
+conversations get their key from their first briefing. Cursor also runs the hooks in Claude
+Code's settings: Claude Code's hook, run by Cursor, says nothing (Cursor's own answers), so a
+session is not told twice.
 
-**Claude Code hooks.** [`scripts/claude-code/conduit-hook.sh`](../scripts/claude-code/conduit-hook.sh)
-(Conduit ships it: **Add to Claude Code** puts it at `~/.claude/hooks/conduit-hook.sh`, or
-`$CLAUDE_CONFIG_DIR/hooks/` when that is set) reads the URL and token from Claude Code's own MCP setting for
-`conduit` (`~/.claude.json`; never printed, never passed on the command line), sends the hook's
-input to `/api/ai/event` with Claude Code's pid (`CLAUDE_PID`), and prints what comes back: a
-few lines at SessionStart, nothing otherwise. Conduit not running (or the token wrong), it prints
-nothing and exits 0 at once; it never takes more than four seconds. It keeps working as it is
-(installs from before the hook helper need nothing new); the hook helper above does the same
-without a shell script. Conduit installs only the
-script, never the hooks: they stay your choice. To use them, add them to
-`~/.claude/settings.json`:
+`conduit-app stdio` is Conduit's MCP endpoint on stdin and stdout, for a client that only starts
+commands (Claude Desktop): each line is a JSON-RPC message posted to `CONDUIT_MCP_URL` (a loopback
+address only) with `CONDUIT_MCP_TOKEN`; what Conduit answers is written back a line each, and its
+GET stream carries what Conduit sends on its own. It names no process (one Claude Desktop holds
+many chats). Conduit not running, each request is answered with an error that says so.
 
-```json
-{
-  "hooks": {
-    "SessionStart": [{ "matcher": "startup|resume|clear|compact", "hooks": [{ "type": "command", "command": "~/.claude/hooks/conduit-hook.sh", "timeout": 5 }] }],
-    "PreCompact": [{ "hooks": [{ "type": "command", "command": "~/.claude/hooks/conduit-hook.sh", "timeout": 5 }] }],
-    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "~/.claude/hooks/conduit-hook.sh", "timeout": 5 }] }]
-  }
-}
-```
-
-So that hooks land on the right session when several run in one folder, the `conduit` entry of
-`~/.claude.json` (`mcpServers.conduit`, beside its `url` and `headers`) has the same script as its
-headers helper, by its whole path (a `~` is not expanded everywhere), which names Claude Code's
-process on each request of the connection:
-
-```json
-"headersHelper": "/Users/you/.claude/hooks/conduit-hook.sh headers"
-```
-
-**Add to Claude Code** puts the script in place, then writes the entry with this line. It writes
-the script (mode 755, whole: a temporary file renamed over it) only when it is missing or differs
-from the one this Conduit ships; one that differs (your own changes, an older Conduit's) is kept
-first beside it as `conduit-hook.sh.<date>-<time>.bak`, and the page says so. It never writes
-through a symbolic link: a script that is one is kept as the backup, and a `hooks` folder that is
-one is left alone. When the script cannot be put in place, the entry goes in without the line and
-the page says why; the connection works as before, and hooks tell sessions apart only when one
-runs per folder.
-
-The command the Connect page gives to run by hand (the development server) and the setup shown
-for adding it by hand make the entry without this line: a pasted command cannot install the script
-with the same care, and a helper naming a script that is not there is what this avoids. To add it
-by hand, from Conduit's repository and with no Claude Code running (it rewrites that file):
-
-```bash
-mkdir -p ~/.claude/hooks
-install -m 755 scripts/claude-code/conduit-hook.sh ~/.claude/hooks/conduit-hook.sh
-(umask 077 && jq --arg h "$HOME/.claude/hooks/conduit-hook.sh headers" '.mcpServers.conduit.headersHelper = $h' \
-  ~/.claude.json > ~/.claude.json.new && mv ~/.claude.json.new ~/.claude.json)
-```
-
-or use **Add to Claude Code** in the desktop app.
+**Claude Code hooks, from older versions.** [`scripts/claude-code/conduit-hook.sh`](../scripts/claude-code/conduit-hook.sh)
+(older versions put it at `~/.claude/hooks/conduit-hook.sh`) reads the URL and token from Claude
+Code's own MCP setting for `conduit`, sends the hook's input to `/api/ai/event` with Claude Code's
+pid (`CLAUDE_PID`), and prints what comes back. It keeps working as it is; **Connect** replaces
+the hooks and headers helper that run it with the built-in helper (the script file is left where
+it is). The headers helper (`headersHelper` in the `conduit` entry of `~/.claude.json`) names
+Claude Code's process on each request of the connection, so hooks land on the right session when
+several run in one folder.
 
 ## How a session usually goes
 

@@ -30,6 +30,7 @@ mod tools;
 pub use connect::info_routes;
 pub use hook::publish as publish_hook_file;
 pub use hook::routes as hook_routes;
+pub(crate) use auth::token as mcp_token;
 pub(crate) use hook::{Client as HookClient, HOOK_FILE};
 
 /// Whether a tool's answer is masked as notes (see `news::answers_notes`), for the masking tests.

@@ -77,7 +77,7 @@ fn load_or_create(path: &std::path::Path) -> Option<String> {
 static TOKEN: Lazy<std::sync::RwLock<Option<String>>> =
     Lazy::new(|| std::sync::RwLock::new(load_token()));
 
-pub(super) fn token() -> Option<String> {
+pub(crate) fn token() -> Option<String> {
     TOKEN.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 

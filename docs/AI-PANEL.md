@@ -270,9 +270,25 @@ many times.
 
 ## Connect
 
-- Pick the assistant (Claude Code, Codex, Cursor, Claude Desktop, other): its setup, command or
-  JSON, with the token filled in and hidden until shown; one click to copy. Claude Desktop runs
-  `npx -y mcp-remote` with Conduit's address, the token in that server's `env`.
+- Pick the assistant (Claude Code, Codex, Cursor, Claude Desktop, Antigravity, other; a dot on
+  the ones connected, amber when changed since). **Connect** writes its MCP entry and the hooks
+  it supports into its own user-level files (`src-tauri/src/server/ai/clients/`, `/api/clients`;
+  docs/AI.md "Connecting" has the table): merged, a copy kept first, a broken file or a link
+  refused; **Remove** (a second click) takes out only Conduit's. The card names the files and
+  what Conduit keeps there before the click, shows **Not connected**, **Connected** or
+  **Connected, changed since** with why, and after a click what was written and where the copies
+  are. The state is read again when a client is picked and when the window comes back to the
+  front. Claude Desktop's entry is a command, Conduit's own stdio bridge (`conduit-app stdio`).
+- **Or set it up by hand**: each client's entry, with the token hidden until shown; one click to
+  copy.
+- **What it gets**: a table per client (tools, notice at session start, after a compact, after a
+  clear, end recorded, each chat kept apart, start prompts) with what to do instead; on a phone
+  each row is a block. The start hint is in the client's words: `/mcp__conduit__start` in Claude
+  Code, the + menu in Claude Desktop, else "ask it to call Conduit's briefing".
+- **Rules file**: for a project folder (the MCP & plugins page's folders offered), the client's
+  file (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules/conduit.mdc`) with exactly what Add
+  writes shown first; Add and Remove of one marked block, never twice. Claude Desktop: the line to
+  paste into a Claude Project's instructions.
 - Whether an assistant is connected now, and which (one that made no call yet is counted, not
   listed).
 - Test the connection: Conduit calls its own MCP endpoint with the token.

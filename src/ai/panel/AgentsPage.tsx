@@ -3,6 +3,7 @@ import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { CopyButton } from '../../components/AttemptLog';
 import { call, openAiPage, when, type Agent, type Skill, type ToolInfo, type Topic } from './api';
 import { Blank, ErrorLine, MarkdownField, useDraft, useLoad, useSaver } from './ui';
+import { skillHint } from './clients';
 
 /** Specialist agents the user names ("use the reviewer"). Skills, the procedures any of them
  *  follows, have a page of their own. */
@@ -271,7 +272,7 @@ export function Skills({ focus = null }: { focus?: string | null }) {
         </form>
         <ErrorLine error={error} />
         {value && list.length === 0 ? (
-          <Blank title="No skills yet">A skill is a procedure for a kind of work (how to roll back, how to read slow queries). The assistant reads it with skill_get; Claude Code also offers it as a slash command.</Blank>
+          <Blank title="No skills yet">A skill is a procedure for a kind of work (how to roll back, how to read slow queries). The assistant reads it with skill_get; Claude Code offers it as a slash command, Claude Desktop in its + menu.</Blank>
         ) : (
           <ul className="tasks-rows">
             {list.map((s) => (
@@ -325,8 +326,12 @@ function SkillDetail({ s, onBack }: { s: Skill; onBack: () => void }) {
         </button>
       </div>
       <textarea className="task-title-input" aria-label="Name" rows={1} {...name} onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), (e.target as HTMLTextAreaElement).blur())} />
-      <div className="hint m-0">
-        In Claude Code: <code>/mcp__conduit__{s.prompt}</code>
+      <div className="hint m-0 skill-where">
+        {skillHint(s.prompt).map((h) => (
+          <span key={h.client}>
+            {h.client}: <code>{h.how}</code>
+          </span>
+        ))}
       </div>
       <ErrorLine error={error} />
       <label htmlFor="sk-desc">When it applies</label>

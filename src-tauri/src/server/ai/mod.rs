@@ -5,6 +5,7 @@
 
 pub mod assistant;
 pub mod claude;
+pub mod clients;
 pub mod mask;
 pub mod mcp;
 pub mod panel;

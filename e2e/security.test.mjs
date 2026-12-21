@@ -60,7 +60,12 @@ const API = [
   ['POST', '/api/http/send'],
   ['GET', '/api/mcp/info'],
   ['GET', '/api/mcp/token'],
-  ['POST', '/api/mcp/claude-add'],
+  // writes the user's assistant clients' settings and a project's rules files
+  ['GET', '/api/clients'],
+  ['POST', '/api/clients/connect'],
+  ['POST', '/api/clients/remove'],
+  ['GET', '/api/clients/rules?client=codex&project=/tmp'],
+  ['POST', '/api/clients/rules'],
   ['GET', '/api/settings'],
   ['PUT', '/api/settings'],
   ['POST', '/api/settings/restart'],

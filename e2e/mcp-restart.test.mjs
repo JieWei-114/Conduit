@@ -5,22 +5,15 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { REPO, startConduit, tempDir } from './lib/conduit.mjs';
-
-// Claude Code itself, for Add to Claude Code: found on this PATH, given to Conduit's login shell;
-// and jq, which the hook script reads Claude Code's settings with
-const which = (cmd) => spawnSync('/bin/sh', ['-c', `command -v ${cmd}`], { encoding: 'utf8' }).stdout.trim();
-const CLAUDE = which('claude');
-const JQ = which('jq');
+import { readFileSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { SERVE, startConduit, tempDir } from './lib/conduit.mjs';
 
 let c;
-// a home folder of its own: Add to Claude Code writes its `~/.claude.json` there
+// a home folder of its own: Connect writes its `~/.claude.json` and `~/.claude/settings.json` there
 let home;
 before(async () => {
   home = realpathSync(tempDir('cc-home'));
-  if (CLAUDE) writeFileSync(join(home, '.zprofile'), `export PATH="${dirname(CLAUDE)}:$PATH"\n`);
   c = await startConduit({ env: { HOME: home, CLAUDE_CONFIG_DIR: '' } });
 });
 after(async () => {
@@ -217,26 +210,27 @@ describe('Conduit restarted under a connection', () => {
     }
   });
 
-  it('Add to Claude Code installs the helper script and writes the whole entry, so the hook finds its own session with nothing added by hand', { skip: !(CLAUDE && JQ) && 'needs Claude Code (`claude`) and jq on PATH' }, async () => {
-    // Arrange: a fresh home, no hooks folder yet; two Claude Codes in one folder
-    const script = join(home, '.claude', 'hooks', 'conduit-hook.sh');
-    assert.equal(existsSync(script), false);
+  it('Connect writes Claude Code\'s whole entry and its hooks, all run by Conduit\'s own helper, so the hook finds its own session with nothing added by hand', async () => {
+    // Arrange: a fresh home; two Claude Codes in one folder
     const mine = (await c.api('/api/ai-panel/tasks', { method: 'POST', body: { title: 'Added mine', topic: 'Added' } })).json.value;
     const theirs = (await c.api('/api/ai-panel/tasks', { method: 'POST', body: { title: 'Added theirs', topic: 'Added' } })).json.value;
     const folder = '/Users/someone/code/added';
     const env = { ...process.env, HOME: home };
     delete env.CLAUDE_CONFIG_DIR;
 
-    // Act: Add to Claude Code, on the real `claude`
-    const added = await c.api('/api/mcp/claude-add', { method: 'POST' });
+    // Act: Connect Claude Code
+    const added = await c.api('/api/clients/connect', { method: 'POST', body: { client: 'claude-code' } });
 
-    // Assert: the script Conduit ships is in place, runnable; the entry is whole, its headers
-    // helper the script's whole path
+    // Assert: the entry is whole, its headers helper Conduit's own program; the hooks run it too
     assert.equal(added.json.ok, true, JSON.stringify(added.json));
-    assert.equal(readFileSync(script, 'utf8'), readFileSync(join(REPO, 'scripts', 'claude-code', 'conduit-hook.sh'), 'utf8'));
-    assert.equal(statSync(script).mode & 0o777, 0o755);
+    assert.equal(added.json.value.state.state, 'on', JSON.stringify(added.json.value.state));
+    const helper = realpathSync(SERVE);
     const entry = JSON.parse(readFileSync(join(home, '.claude.json'), 'utf8')).mcpServers.conduit;
-    assert.deepEqual(entry, { type: 'http', url: `http://localhost:${c.port}/mcp`, headers: { Authorization: `Bearer ${await c.token()}` }, headersHelper: `${script} headers` });
+    assert.deepEqual(entry, { type: 'http', url: `http://localhost:${c.port}/mcp`, headers: { Authorization: `Bearer ${await c.token()}` }, headersHelper: `${helper} headers` });
+    const hooks = JSON.parse(readFileSync(join(home, '.claude', 'settings.json'), 'utf8')).hooks;
+    const hook = hooks.PreCompact[0].hooks[0].command;
+    assert.equal(hook, `${helper} hook --client claude-code`);
+    assert.deepEqual(Object.keys(hooks).sort(), ['PreCompact', 'SessionEnd', 'SessionStart']);
     // Claude Code runs the helper through a shell: it names Claude Code (here, this process)
     const helped = spawnSync('/bin/sh', ['-c', entry.headersHelper], { env, encoding: 'utf8' });
     const named = JSON.parse(helped.stdout)['X-Conduit-Client-Pid'];
@@ -250,8 +244,9 @@ describe('Conduit restarted under a connection', () => {
       await b.call('briefing', { task: theirs.ref });
       await b.call('task_update', { change: { status: 'in_progress', handoffAdd: 'Next: B goes on' } });
       const before = (await lines(theirs)).length;
-      // the hook as Claude Code runs it: URL and token from the entry Add wrote, its pid from CLAUDE_PID
-      const ran = spawnSync(script, [], { env: { ...env, CLAUDE_PID: named }, input: JSON.stringify({ hook_event_name: 'PreCompact', trigger: 'manual', cwd: folder }), encoding: 'utf8' });
+      // the hook as Claude Code runs it, through a shell: URL and token from the entry Connect
+      // wrote, its pid from CLAUDE_PID
+      const ran = spawnSync('/bin/sh', ['-c', hook], { env: { ...env, CLAUDE_PID: named }, input: JSON.stringify({ hook_event_name: 'PreCompact', trigger: 'manual', cwd: folder }), encoding: 'utf8' });
       assert.equal(ran.status, 0, ran.stderr);
       const m = await lines(mine);
       assert.equal(m.filter((l) => l.kind === 'compact').length, 1, JSON.stringify(m));

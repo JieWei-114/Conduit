@@ -160,18 +160,26 @@ masked as it saw it.
   reported, not followed, so the definition's headers (an API key) never go there. Like the
   rest of the API, the route answers only Conduit's own window, and the assistant has no tool for
   it.
-- **The token is in your MCP client's config.** `claude mcp add-json` stores it in Claude Code's
-  configuration (for example `~/.claude.json`) in plain text.
-- **Add to Claude Code writes one script into Claude Code's folder.** Before it adds the entry, it
-  puts the headers helper's script (`scripts/claude-code/conduit-hook.sh`, built into Conduit) at
-  `~/.claude/hooks/conduit-hook.sh` (or under `$CLAUDE_CONFIG_DIR`), mode 755, and names it in the
-  entry by its whole path; Claude Code runs it on each request of the connection. It writes it
-  only when it is missing or differs from the shipped one, whole (a temporary file renamed over
-  it), keeping a differing one first as a `.bak` beside it; it never writes through a symbolic
-  link (a `hooks` folder that is one is refused, a script that is one is kept as the backup).
-  Nothing is added to `settings.json`: the hooks that run the script are yours to set up
-  (docs/AI.md, "Claude Code hooks"). The script prints only a process id in that mode; as a hook
-  it reads the token from Claude Code's own entry and never prints it or puts it on a command line.
+- **The token is in your MCP clients' configs.** Connect writes it, in plain text, into each
+  client's own user-level file (`~/.claude.json`, `~/.codex/config.toml`, `~/.cursor/mcp.json`,
+  Claude Desktop's `claude_desktop_config.json`, `~/.gemini/config/mcp_config.json`): a file
+  Conduit makes is owner-only (mode 600), and one that is there keeps its mode. Its copies before
+  each change (`client-backups/` in the data folder) are owner-only too, the newest 20 per file.
+- **What Connect writes, and where.** Only when you click it, in Conduit's own window (the
+  `/api/clients` routes answer that window alone; no assistant tool reaches them): one entry named
+  `conduit` and Conduit's own hooks, merged into what is there; every other byte of the file is
+  kept, other tools' hooks (a security tool's) stay. A file that does not parse, or that is a
+  symbolic link or in a folder that is one, is refused with nothing written (Conduit does not
+  write through links). `~/.claude.json` is changed under Claude Code's own lock. The hooks and
+  Claude Desktop's server run Conduit's own program by its whole path; Connect refuses while
+  Conduit runs from its disk image or a quarantined copy, so an entry never names a program that
+  will move. For Codex, Connect also marks Conduit's three hooks trusted in `config.toml`, with the
+  hashes Codex itself gives (`codex app-server` › `hooks/list`), as its `/hooks` review would: you
+  asked for them by clicking Connect, which names them first. **Remove** takes out only these.
+- **Rules files** (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules/conduit.mdc` in a project
+  you name) get one marked block, shown before, only when you click; never written through a link.
+- **Claude Desktop's bridge** (`conduit-app stdio`) sends its token only to a loopback address
+  (any other `CONDUIT_MCP_URL` is refused) and never through a proxy.
 - **The hook helper and its token.** Conduit's own hook helper (`conduit-app hook`, docs/AI.md,
   "The hook helper") reads the token from the client's own MCP setting, else from
   `conduit-hook.json`, which the running Conduit writes beside its settings, owner-only (mode 600
@@ -185,8 +193,8 @@ masked as it saw it.
   it there; the old secret stops working at once and the sessions made with it end. Deleting the agent
   revokes its tokens, and a token whose agent cannot be found is refused every tool.
 - **Revoking access:** **AI panel → Connect → Make a new token**: the old token stops working at
-  once, for every client set up with it, and the sessions made with it end. Remove it from Claude Code too (`claude mcp remove
-  conduit -s user`), or add Conduit again with the new one.
+  once, for every client set up with it, and the sessions made with it end. **Remove** takes Conduit
+  out of a client, or **Connect again** gives it the new one.
 
 ## Checklist
 

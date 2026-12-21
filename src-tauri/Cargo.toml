@@ -27,6 +27,7 @@ regex = "1"
 # the Config panel's files: YAML (and JSON, read the same way, numbers kept as written), TOML
 yaml-rust2 = "0.10"
 toml = "0.8"
+toml_edit = "0.25"
 aho-corasick = "1"
 # the AI panel's store (tasks, memory, inbox, agents, sessions): SQLite built in, with FTS5 search
 rusqlite = { version = "0.43", features = ["bundled", "functions"] }
