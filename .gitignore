@@ -9,20 +9,27 @@ release/
 .DS_Store
 *.log
 
-# UI settings store, to-do list and MCP token (local data, not for git)
+# the data folder's files, which a dev server run from here writes (local data, not for git)
 conduit-data.json
 conduit-data.json.*
+conduit-settings.json
+conduit-settings.json.*
 conduit-todo.json
 conduit-todo.json.*
 conduit-mcp-token
 conduit-keychain-dev.json
+conduit-ai.db
+conduit-ai.db-*
+conduit-hook.json
+claude-code-checks.json
+backups/
+client-backups/
+claude-code-backups/
+.conduit-*.tmp
 
 # tauri
 src-tauri/target/
 src-tauri/gen/
-.conduit-*.tmp
-conduit-settings.json
-conduit-settings.json.*
 
 # the sandbox cluster's kubeconfig (a client key)
 sandbox/k3s/

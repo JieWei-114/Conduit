@@ -790,7 +790,9 @@ Compiles the Rust backend + UI into a single native binary and wraps it in a
 `.app` / `.dmg` — no Node runtime, no external `protoc` (proto handling is pure
 Rust). Bump `version` in `package.json`, `src-tauri/tauri.conf.json` and
 `src-tauri/Cargo.toml` first; the
-app icon comes from `src-tauri/icons/` (regenerate with `pnpm tauri icon <png>`).
+app icon comes from `src-tauri/icons/`: `icon.icns` for the bundle, `icon.png` for the window
+(regenerate with `pnpm tauri icon <png>` and keep only those two; the rest it writes are for
+other platforms).
 
 The `.dmg` is universal: one app for Apple Silicon and Intel Macs, macOS 13 (Ventura) or later.
 Releases ship it on the [Releases page](https://github.com/JieWei-114/Conduit/releases).
