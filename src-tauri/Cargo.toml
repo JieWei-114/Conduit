@@ -69,7 +69,7 @@ rdkafka = { version = "0.36", features = ["cmake-build", "ssl-vendored", "zstd"]
 tauri = { version = "2", optional = true , features = [] }
 # the codecs producers compress with (Java clients often LZ4). zstd is the `zstd` crate, already
 # here through mysql_async, at 0.13.6 / zstd-safe 7.4.2: past the fixes for RUSTSEC-2026-0391..0406
-pulsar = { version = "6.9.0", default-features = false, features = ["tokio-runtime", "auth-oauth2", "lz4", "flate2", "snap", "zstd"] }
+pulsar = { version = "6.9.1", default-features = false, features = ["tokio-runtime", "auth-oauth2", "lz4", "flate2", "snap", "zstd"] }
 tonic = { version = "0.12", features = ["tls", "tls-roots"] }
 # gRPC "Skip certificate check": Conduit's own TLS connector hands tonic a hyper IO
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -99,14 +99,17 @@ flate2 = "1"
 brotli-decompressor = "6"
 zstd = "0.13"
 hex = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 jsonwebtoken = "9"
-md-5 = "0.10"
+md-5 = "0.11"
 percent-encoding = "2"
 rand = "0.8"
-rsa = { version = "0.9", features = ["sha2"] }
-sha1 = { version = "0.10", features = ["oid"] }
-sha2 = { version = "0.10", features = ["oid"] }
+# 0.10: constant-time decryption (RUSTSEC-2023-0071). Its hashes are the digest 0.11 line, hence
+# sha1, sha2, md-5 and hmac on that line too; it takes a rand_core 0.10 RNG: the OS one from getrandom
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+sha1 = { version = "0.11", features = ["oid"] }
+sha2 = { version = "0.11", features = ["oid"] }
 rmcp = { version = "3.11.0", features = ["server", "macros", "transport-streamable-http-server"] }
 # rmcp's session store trait is an async_trait one
 async-trait = "0.1"

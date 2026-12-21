@@ -6,14 +6,15 @@ use aes::cipher::{
     BlockDecryptMut, BlockEncryptMut, KeyInit, KeyIvInit, StreamCipher,
 };
 use aes_gcm::aead::{Aead, Payload};
+use getrandom::SysRng;
 use hmac::{Hmac, Mac};
 use rsa::{
     pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey},
     pkcs1v15,
     pkcs8::{DecodePrivateKey, DecodePublicKey},
     pss,
-    signature::{RandomizedSigner, SignatureEncoding, Signer, Verifier},
-    Oaep, Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey,
+    signature::{SignatureEncoding, Signer, Verifier},
+    Oaep, Pkcs1v15Encrypt, PrivateKey, PublicKey,
 };
 use sha2::Digest;
 
@@ -33,8 +34,9 @@ pub fn digest(alg: &str, data: &[u8]) -> Result<Vec<u8>, String> {
 
 /// HMAC-`alg` of `data` under `key`.
 pub fn hmac(alg: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
-    fn mac<M: Mac + KeyInit>(key: &[u8], data: &[u8]) -> Vec<u8> {
-        let mut m = <M as KeyInit>::new_from_slice(key).expect("HMAC accepts a key of any length");
+    fn mac<M: Mac + hmac::KeyInit>(key: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut m =
+            <M as hmac::KeyInit>::new_from_slice(key).expect("HMAC accepts a key of any length");
         m.update(data);
         m.finalize().into_bytes().to_vec()
     }
@@ -195,19 +197,19 @@ fn iv_len(mode: &str, want: usize, iv: &[u8]) -> String {
 // ── RSA ───────────────────────────────────────────────────────────────────────
 
 /// A private key from PEM, PKCS#8 (`BEGIN PRIVATE KEY`) or PKCS#1 (`BEGIN RSA PRIVATE KEY`).
-pub fn private_key(pem: &str) -> Result<RsaPrivateKey, String> {
+pub fn private_key(pem: &str) -> Result<PrivateKey, String> {
     let pem = pem.trim();
-    RsaPrivateKey::from_pkcs8_pem(pem)
-        .or_else(|_| RsaPrivateKey::from_pkcs1_pem(pem))
+    PrivateKey::from_pkcs8_pem(pem)
+        .or_else(|_| PrivateKey::from_pkcs1_pem(pem))
         .map_err(|_| "not an RSA private key in PEM (PKCS#8 or PKCS#1)".to_string())
 }
 
 /// A public key from PEM (`BEGIN PUBLIC KEY` or `BEGIN RSA PUBLIC KEY`), or the public half of
 /// a private key.
-fn public_key(pem: &str) -> Result<RsaPublicKey, String> {
+fn public_key(pem: &str) -> Result<PublicKey, String> {
     let pem = pem.trim();
-    RsaPublicKey::from_public_key_pem(pem)
-        .or_else(|_| RsaPublicKey::from_pkcs1_pem(pem))
+    PublicKey::from_public_key_pem(pem)
+        .or_else(|_| PublicKey::from_pkcs1_pem(pem))
         .or_else(|_| private_key(pem).map(|k| k.to_public_key()))
         .map_err(|_| "not an RSA public (or private) key in PEM".to_string())
 }
@@ -215,14 +217,12 @@ fn public_key(pem: &str) -> Result<RsaPublicKey, String> {
 /// Sign `data`: `scheme` is `pkcs1v15` or `pss`, `hash` is `sha1`, `sha256` or `sha512`.
 pub fn rsa_sign(pem: &str, scheme: &str, hash: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     let key = private_key(pem)?;
-    let mut rng = rand::thread_rng();
+    // PSS takes a random salt as long as the hash (and blinds the key) from the OS RNG
     macro_rules! sign {
         ($H:ty) => {
             match scheme {
                 "pkcs1v15" => Ok(pkcs1v15::SigningKey::<$H>::new(key).sign(data).to_vec()),
-                "pss" => Ok(pss::BlindedSigningKey::<$H>::new(key)
-                    .sign_with_rng(&mut rng, data)
-                    .to_vec()),
+                "pss" => Ok(pss::SigningKey::<$H>::new(key).sign(data).to_vec()),
                 other => Err(format!("unknown RSA signature scheme `{other}`")),
             }
         };
@@ -276,10 +276,10 @@ pub fn rsa_verify(
 /// Encrypt with the public key: `padding` is `oaep-sha256`, `oaep-sha1` or `pkcs1v15`.
 pub fn rsa_encrypt(pem: &str, padding: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     let key = public_key(pem)?;
-    let mut rng = rand::thread_rng();
+    let mut rng = SysRng;
     let out = match padding {
-        "oaep-sha256" => key.encrypt(&mut rng, Oaep::new::<sha2::Sha256>(), data),
-        "oaep-sha1" => key.encrypt(&mut rng, Oaep::new::<sha1::Sha1>(), data),
+        "oaep-sha256" => key.encrypt(&mut rng, Oaep::<sha2::Sha256>::new(), data),
+        "oaep-sha1" => key.encrypt(&mut rng, Oaep::<sha1::Sha1>::new(), data),
         "pkcs1v15" => key.encrypt(&mut rng, Pkcs1v15Encrypt, data),
         other => return Err(format!("unknown RSA padding `{other}`")),
     };
@@ -290,8 +290,8 @@ pub fn rsa_encrypt(pem: &str, padding: &str, data: &[u8]) -> Result<Vec<u8>, Str
 pub fn rsa_decrypt(pem: &str, padding: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     let key = private_key(pem)?;
     let out = match padding {
-        "oaep-sha256" => key.decrypt(Oaep::new::<sha2::Sha256>(), data),
-        "oaep-sha1" => key.decrypt(Oaep::new::<sha1::Sha1>(), data),
+        "oaep-sha256" => key.decrypt(Oaep::<sha2::Sha256>::new(), data),
+        "oaep-sha1" => key.decrypt(Oaep::<sha1::Sha1>::new(), data),
         "pkcs1v15" => key.decrypt(Pkcs1v15Encrypt, data),
         other => return Err(format!("unknown RSA padding `{other}`")),
     };
@@ -306,7 +306,7 @@ pub fn rsa_generate(bits: usize) -> Result<(String, String), String> {
             "key size is 1024, 2048, 3072 or 4096 bits, not {bits}"
         ));
     }
-    let key = RsaPrivateKey::new(&mut rand::thread_rng(), bits).map_err(|e| e.to_string())?;
+    let key = PrivateKey::new(&mut SysRng, bits).map_err(|e| e.to_string())?;
     let private = key
         .to_pkcs8_pem(LineEnding::LF)
         .map_err(|e| e.to_string())?
@@ -452,5 +452,60 @@ mod tests {
             "a private key yields its public half"
         );
         assert!(private_key("nope").is_err());
+    }
+
+    /// Keys, signatures and ciphertexts made by this module on rsa 0.9 (testdata/), so a crate
+    /// upgrade cannot change what an existing key, signature or ciphertext means.
+    #[test]
+    fn rsa_reads_and_matches_what_the_previous_rsa_crate_produced() {
+        let f: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/rsa-0.9-fixture.json")).unwrap();
+        let s = |k: &str| f[k].as_str().unwrap();
+        let data = s("data").as_bytes();
+        let privates = [s("pkcs8_private"), s("pkcs1_private")];
+        let publics = [s("spki_public"), s("pkcs1_public"), s("pkcs8_private")];
+        for hash in ["sha1", "sha256", "sha512"] {
+            let old = h(f["signatures"][format!("pkcs1v15-{hash}")]
+                .as_str()
+                .unwrap());
+            for private in privates {
+                // PKCS#1 v1.5 signing is deterministic: the same bytes as before
+                assert_eq!(rsa_sign(private, "pkcs1v15", hash, data).unwrap(), old);
+            }
+            let old_pss = h(f["signatures"][format!("pss-{hash}")].as_str().unwrap());
+            for public in publics {
+                assert!(rsa_verify(public, "pkcs1v15", hash, data, &old).unwrap());
+                assert!(rsa_verify(public, "pss", hash, data, &old_pss).unwrap());
+                assert!(!rsa_verify(public, "pss", hash, b"other", &old_pss).unwrap());
+            }
+            // a new PSS signature is still verifiable by the old one's rules (salt = hash length)
+            let new_pss = rsa_sign(privates[0], "pss", hash, data).unwrap();
+            assert_eq!(new_pss.len(), old_pss.len());
+            assert!(rsa_verify(publics[0], "pss", hash, data, &new_pss).unwrap());
+        }
+        for padding in ["oaep-sha256", "oaep-sha1", "pkcs1v15"] {
+            let old = h(f["ciphertexts"][padding].as_str().unwrap());
+            for private in privates {
+                assert_eq!(rsa_decrypt(private, padding, &old).unwrap(), data);
+            }
+        }
+        // PEM round trip: the key re-encodes to the very same PKCS#8 / SPKI text
+        use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
+        let key = private_key(s("pkcs1_private")).unwrap();
+        assert_eq!(
+            key.to_pkcs8_pem(LineEnding::LF).unwrap().as_str(),
+            s("pkcs8_private")
+        );
+        assert_eq!(
+            public_key(s("pkcs1_public"))
+                .unwrap()
+                .to_public_key_pem(LineEnding::LF)
+                .unwrap(),
+            s("spki_public")
+        );
+        // and a freshly generated pair still comes out as PKCS#8 / SPKI PEM
+        let (private, public) = rsa_generate(1024).unwrap();
+        assert!(private.starts_with("-----BEGIN PRIVATE KEY-----\n"));
+        assert!(public.starts_with("-----BEGIN PUBLIC KEY-----\n"));
     }
 }
