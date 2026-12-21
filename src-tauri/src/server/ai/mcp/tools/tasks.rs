@@ -152,10 +152,22 @@ pub(crate) fn my_session() -> Option<String> {
     }
 }
 
+/// The session whose own task and topic a call may default to: none when the call named no
+/// conversation on a connection that carries several (it may be another conversation's).
+pub(crate) fn picked_session() -> Option<String> {
+    if crate::server::ai::mcp::this_call().unnamed {
+        return None;
+    }
+    my_session()
+}
+
 /// The task a call names, else the one its session is on.
 pub(crate) fn task_or_picked(id: Option<&str>) -> Result<String, String> {
     match id.map(str::trim).filter(|i| !i.is_empty()) {
         Some(i) => Ok(i.to_string()),
+        None if crate::server::ai::mcp::this_call().unnamed => Err(
+            "name the task (T12): this connection carries several conversations and this call named none (pass `chat`), so the task yours is on is not known".into(),
+        ),
         None => my_session()
             .and_then(|s| panel::sessions::picked(&s).0)
             .ok_or_else(|| {
@@ -291,7 +303,7 @@ fn add_task(a: TaskAddOne) -> Result<Value, String> {
     }
     // no topic and no task it is part of: the topic this session is on
     let topic = match (&a.topic, &a.parent) {
-        (None, None) => my_session().and_then(|s| panel::sessions::picked(&s).1),
+        (None, None) => picked_session().and_then(|s| panel::sessions::picked(&s).1),
         _ => a.topic,
     };
     let ch = tasks::Change {
@@ -340,7 +352,7 @@ fn update_task(id: &str, change: &Value) -> Result<Value, String> {
             let starts = change.get("status").and_then(Value::as_str) == Some("in_progress");
             let hands_off = change.get("handoff").is_some() || change.get("handoffAdd").is_some();
             if starts || (hands_off && !matches!(t.status.as_str(), "done" | "wont_do")) {
-                if let Some(s) = my_session() {
+                if let Some(s) = picked_session() {
                     panel::sessions::pick_task(&s, &t.id);
                 }
             }

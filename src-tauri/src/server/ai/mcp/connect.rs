@@ -354,6 +354,8 @@ async fn new_token_route() -> Json<Value> {
         Ok(()) => {
             // the sessions made with the old one are refused from now on: ended, not shown working
             panel::sessions::end_of_token(None);
+            // and the hook token, which acts as the default token, is replaced with it
+            super::hook::new_hook_token();
             Json(json!({ "ok": true }))
         }
         Err(e) => Json(

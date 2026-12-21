@@ -5,6 +5,7 @@
 pub mod agents;
 pub mod alike;
 pub mod continuity;
+pub mod conversations;
 pub mod db;
 pub mod inbox;
 pub mod notes;
@@ -194,6 +195,10 @@ pub fn trim_to_rules() {
     let days = |k: &str, default: i64| rules::value(k).as_i64().unwrap_or(default);
     if let Err(e) = sessions::trim(days("keep.sessionsDays", 30)) {
         eprintln!("ai panel: old sessions were not trimmed ({e})");
+    }
+    // one whose session ended a while ago is named by no hook again (a resumed chat is, soon)
+    if let Err(e) = conversations::trim(30) {
+        eprintln!("ai panel: old conversations were not trimmed ({e})");
     }
     tasks::remind_daily();
     let closed = days("keep.closedTasksDays", 30);

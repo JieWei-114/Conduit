@@ -126,10 +126,12 @@ describe('Conduit restarted under a connection', () => {
     assert.equal((await open()).filter((x) => x.project === 'restart-check').length, 2, 'left open for their clients to come back');
     // the next Claude Code session in that folder starts
     const shown = await hook({ hook_event_name: 'SessionStart', source: 'startup', cwd: folder, session_id: 'cc-2' }, process.pid);
-    assert.match(shown, new RegExp(`^Conduit: on ${t.ref} "Restart carry-on" \\(in progress · Carry on\\)`));
+    // first what to do (the briefing, with this conversation's key), then where the work stands
+    assert.match(shown, /^Conduit: call briefing first, with chat: "C\d+"/);
+    assert.match(shown, new RegExp(`\nConduit: on ${t.ref} "Restart carry-on" \\(in progress · Carry on\\)`));
     assert.match(shown, /- Next: run the migration/);
     assert.match(shown, /- Interrupted at .* \(its client had exited\) while task_update/);
-    assert.ok(shown.trim().split('\n').length <= 5 && shown.length < 700, shown);
+    assert.ok(shown.trim().split('\n').length <= 6 && shown.length < 800, shown);
     const left = (await open()).filter((x) => x.project === 'restart-check');
     assert.equal(left.length, 1, 'the quiet one stays');
     const again = await quiet.call('task_list', {});
@@ -180,7 +182,10 @@ describe('Conduit restarted under a connection', () => {
       // A compacts: A's task, once (PreCompact, then the SessionStart after it)
       await hook({ hook_event_name: 'PreCompact', trigger: 'manual', cwd: folder }, pa);
       const after = await hook({ hook_event_name: 'SessionStart', source: 'compact', cwd: folder }, pa);
-      assert.match(after, /Your context was compacted: re-read its handoff/);
+      // told to call briefing again for the rules it lost, and A's own task to re-read, not B's
+      assert.match(after, /^Conduit: your context was compacted: call briefing with again: true/);
+      assert.match(after, new RegExp(`Conduit: on ${mine.ref} "Mine"`));
+      assert.match(after, /Re-read its handoff \(get /);
       const m = await lines(mine);
       assert.equal(m.filter((l) => l.kind === 'compact').length, 1, JSON.stringify(m));
       assert.match(m[0].text, /^Context compacted at .* \(\/compact\) while task_update/);

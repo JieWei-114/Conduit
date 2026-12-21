@@ -842,8 +842,10 @@ describe('Lean answers', () => {
       assert.match(first.rules, /deploy_prepare/);
       assert.ok(first.notes.knowledge >= 1, JSON.stringify(first.notes));
       assert.doesNotMatch(JSON.stringify(first), /Lean check knowledge/, 'counted, not given');
-      // once a session; a later briefing leaves out what says nothing, and each `how` it gave
-      const later = (await s.call('briefing', {})).json;
+      // once a conversation (its key, passed back); a later briefing leaves out what says
+      // nothing, and each `how` it gave
+      assert.match(first.chat, /^C\d+$/);
+      const later = (await s.call('briefing', { chat: first.chat })).json;
       assert.equal(later.rules, undefined, 'once a session');
       assert.doesNotMatch(JSON.stringify(later), /null|\[\]|"how"/, JSON.stringify(later));
       const t = (await s.call('task_add', { title: 'Lean check task', details: 'a long text '.repeat(40) })).json.task;
@@ -1279,7 +1281,10 @@ describe('Sessions, activity and connecting', () => {
     const before = (await c.api('/api/ai-panel/sessions')).json.value.length;
     const s = await c.mcpSession({ client: 'both' });
     try {
-      for (let i = 0; i < 3; i++) assert.equal((await s.call('briefing', {})).error, false);
+      // the assistant passes back its conversation's key: one conversation, one session
+      const first = await s.call('briefing', {});
+      assert.equal(first.error, false);
+      for (let i = 0; i < 2; i++) assert.equal((await s.call('briefing', { chat: first.json.chat })).error, false);
     } finally {
       await s.close();
     }

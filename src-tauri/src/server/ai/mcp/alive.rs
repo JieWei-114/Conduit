@@ -3,8 +3,9 @@
 //! session would wait out the idle limit (hours) before ending. So each connection's stream is
 //! watched: once it has dropped and nothing came from the client for [`GRACE`] (a live client
 //! opens it again within seconds), the connection is closed, and its session ends as gone,
-//! leaving a line on the task it was on. A connection that never opened a stream is left to the
-//! idle limit, as before.
+//! leaving a line on the task it was on. A connection that never opened a stream (a client that
+//! only posts) cannot be told gone that way: its sessions end once it has been quiet for a while
+//! (`sessions::QUIET`), and are taken back if it calls again.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -109,6 +110,16 @@ impl Watched {
             .collect()
     }
 
+    /// The connections that never opened a stream and from which nothing came for `quiet` at
+    /// `now`: a client that only posts, gone quiet (see `end_quiet_connections`).
+    pub(super) fn quiet_at(&self, now: Instant, quiet: Duration) -> Vec<String> {
+        let l = self.lives.lock().unwrap_or_else(|e| e.into_inner());
+        l.iter()
+            .filter(|(_, x)| !x.streamed && now.saturating_duration_since(x.heard) >= quiet)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// The connections with a stream open now, by MCP session id: their clients are there.
     pub(super) fn streaming(&self) -> Vec<String> {
         let l = self.lives.lock().unwrap_or_else(|e| e.into_inner());
@@ -138,8 +149,8 @@ impl Watched {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(id);
             let mcp = id.clone();
-            let session = tokio::task::spawn_blocking(move || {
-                let s = crate::server::ai::panel::sessions::of_connection(&mcp);
+            let sessions = tokio::task::spawn_blocking(move || {
+                let s = super::sessions_of_connection(&mcp);
                 // gone, it resumes nothing
                 let _ = crate::server::ai::panel::db::with(|c| {
                     c.execute("DELETE FROM mcp_sessions WHERE id = ?1", [&mcp])
@@ -147,17 +158,17 @@ impl Watched {
                 s
             })
             .await
-            .ok()
-            .flatten();
-            if let Some(s) = &session {
+            .unwrap_or_default();
+            for s in &sessions {
                 super::mark_gone(s);
             }
             eprintln!(
                 "ai panel: connection {id} went away without closing{}; closed",
-                session
-                    .as_deref()
-                    .map(|s| format!(" (session {s})"))
-                    .unwrap_or_default()
+                if sessions.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (session {})", sessions.join(", "))
+                }
             );
             let sid: SessionId = Arc::from(id.as_str());
             if let Err(e) = self.inner.close_session(&sid).await {
@@ -316,5 +327,28 @@ mod tests {
         drop(third);
         let at = Instant::now();
         assert_eq!(w.gone_at(at + GRACE * 2).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_a_connection_that_never_streamed_counts_as_quiet_and_only_once_it_was() {
+        let quiet = Duration::from_secs(1800);
+        let w = Watched::new(LocalSessionManager::default());
+        let posts: SessionId = Arc::from("posts-only");
+        let streams: SessionId = Arc::from("streams");
+        w.heard(&posts);
+        w.heard(&streams);
+        let s = w.tracked(&streams, futures_util::stream::empty());
+        let now = Instant::now();
+        // a client that only posts, heard from just now: not yet
+        assert!(w.quiet_at(now + quiet / 2, quiet).is_empty());
+        // past the limit: the one that only posts, never one with a stream (open or dropped:
+        // its stream tells, see `gone_at`)
+        assert_eq!(w.quiet_at(now + quiet * 2, quiet), vec!["posts-only".to_string()]);
+        drop(s);
+        assert_eq!(w.quiet_at(now + quiet * 2, quiet), vec!["posts-only".to_string()]);
+        // it called again: there
+        std::thread::sleep(Duration::from_millis(5));
+        w.heard(&posts);
+        assert!(w.quiet_at(Instant::now() + quiet / 2, quiet).is_empty());
     }
 }

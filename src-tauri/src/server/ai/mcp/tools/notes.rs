@@ -178,7 +178,7 @@ fn add_note(a: NoteAddOne) -> Result<Value, String> {
     // no topic: the topic this session is on
     let topic = a
         .topic
-        .or_else(|| super::tasks::my_session().and_then(|s| panel::sessions::picked(&s).1));
+        .or_else(|| super::tasks::picked_session().and_then(|s| panel::sessions::picked(&s).1));
     let ch = panel::notes::Change {
         kind: Some(kind.clone()),
         title: Some(a.title.clone()),

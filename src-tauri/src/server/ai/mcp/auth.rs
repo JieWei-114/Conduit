@@ -196,6 +196,32 @@ pub(super) async fn require_token(mut request: Request, next: Next) -> Response 
     }
 }
 
+/// The token Conduit's own hook helper uses (see `hook::publish`): good for the hooks' two
+/// routes (`/api/ai/now`, `/api/ai/event`) only, as the default token's, never for `/mcp`.
+static HOOK_TOKEN: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+pub(super) fn set_hook_token(t: &str) {
+    *HOOK_TOKEN.write().unwrap_or_else(|e| e.into_inner()) = Some(t.to_string());
+}
+
+/// What the hooks' routes take: the hook token, or any token `/mcp` takes (a hook set up with
+/// the client's own token, an agent's included, touches that token's sessions).
+pub(super) async fn require_hook_token(mut request: Request, next: Next) -> Response {
+    let hook = HOOK_TOKEN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let (Some(given), Some(hook)) = (bearer(request.headers()), hook.as_deref()) {
+        if same(given.as_bytes(), hook.as_bytes()) {
+            request
+                .extensions_mut()
+                .insert(panel::rules::TokenIdentity::default());
+            return next.run(request).await;
+        }
+    }
+    require_token(request, next).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

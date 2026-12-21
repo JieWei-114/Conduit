@@ -246,6 +246,14 @@ struct BriefingArgs {
     /// true once your context was summarized or cleared: the rules and each explanation come
     /// again (otherwise once a session).
     again: Option<bool>,
+    /// Your conversation's key (C12), as Conduit's hook or your last briefing gave it; left out on
+    /// your first briefing (it gives one).
+    // read where every call is routed to its conversation (`mcp::call_tool`); declared here so
+    // the assistant is told of it
+    #[allow(dead_code)]
+    chat: Option<String>,
+    /// The folder you work in (its absolute path), when Conduit does not know it: this session then reads as that project.
+    folder: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
@@ -333,6 +341,14 @@ fn elsewhere(ctx: &Here, summaries: &[panel::overview::Summary]) -> Vec<Value> {
             Value::Object(o)
         })
         .collect()
+}
+
+/// A folder as the assistant names it: an absolute path, without a trailing `/`, of a sane
+/// length and no control characters; none otherwise.
+fn folder_of(given: &str) -> Option<String> {
+    let f = given.trim().trim_end_matches('/');
+    (f.starts_with('/') && f.len() > 1 && f.len() <= 1024 && !f.chars().any(char::is_control))
+        .then(|| f.to_string())
 }
 
 /// The explanations (`how`) each session was given already: one is said once a session, with
@@ -460,6 +476,11 @@ impl Conduit {
             .as_deref()
             .and_then(|n| panel::agents::agent(n).ok().flatten())
             .and_then(|g| g.tools);
+        let this = crate::server::ai::mcp::this_call();
+        // a client that tells Conduit no folder (no MCP roots): the one the assistant names
+        if let (Some(s), Some(f)) = (session.as_deref(), a.folder.as_deref().and_then(folder_of)) {
+            panel::sessions::give_project(s, &f);
+        }
         let again = a.again == Some(true);
         if again {
             if let Some(s) = session.as_deref() {
@@ -569,11 +590,27 @@ impl Conduit {
         let tidy = how_untold(session.as_deref(), "tidy")
             .then(tidy_hint)
             .flatten();
+        // the conversation's key, and (once) what to do with it; on a connection that carries
+        // several, with every call
+        let chat_how = this.chat.as_ref().and_then(|k| {
+            if this.conversations > 1 {
+                Some(format!("this connection carries {} conversations: pass chat: \"{k}\" with every call, so each lands on yours", this.conversations))
+            } else {
+                how_untold(session.as_deref(), "chat").then(|| format!("pass chat: \"{k}\" with each later briefing (and with every call if Conduit says this connection carries several conversations)"))
+            }
+        });
+        let chat_unknown = this
+            .unknown
+            .as_ref()
+            .map(|k| format!("{k} is no conversation Conduit gave; yours is the key above"));
         let look_how = (needs_look.as_ref().is_some_and(|v| !v.is_empty())
             && how_untold(session.as_deref(), "needsALook"))
         .then_some("ask the user once, in a line: still on it (task_update snoozeUntil a few days on), close it with how it went, or wont_do with why");
         result(notes.map(|notes| {
             let mut v = json!({
+                "chat": this.chat,
+                "chatHow": chat_how,
+                "chatUnknown": chat_unknown,
                 "rules": rules,
                 "instructions": panel::rules::instructions_for(a.topic.as_deref(), agent.as_deref()),
                 "agent": agent_def,
@@ -618,6 +655,8 @@ impl Conduit {
     async fn get(&self, Parameters(a): Parameters<GetArgs>) -> Result<CallToolResult, McpError> {
         let r = match task_or_picked(a.id.as_deref()) {
             Ok(r) => r.trim_start_matches('#').to_string(),
+            // on a connection that carries several conversations, which one's task is not known
+            Err(e) if crate::server::ai::mcp::this_call().unnamed => return result(Err(e)),
             Err(_) => {
                 return result(Err(
                     "give its number (T12, N3): this session is on no task yet".into(),
@@ -778,6 +817,8 @@ mod tests {
                             task: None,
                             agent: None,
                             again,
+                            chat: None,
+                            folder: None,
                         }))
                         .await
                         .unwrap();

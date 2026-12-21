@@ -124,11 +124,19 @@ pub(super) fn continue_prompt(task: Option<&str>, session: Option<&str>) -> Resu
     };
     match tasks::get(t) {
         Ok(Some(found)) => {
-            // picked up: the session is on it from now on
-            if let Some(s) = session {
-                panel::sessions::pick_task(s, &found.id);
-            }
-            Ok(CONTINUE_TASK.replace("{task}", &found.short))
+            // picked up: the session is on it from now on. Without one known for sure (a
+            // connection that carries several conversations), the assistant picks it itself
+            let text = match session {
+                Some(s) => {
+                    panel::sessions::pick_task(s, &found.id);
+                    CONTINUE_TASK.to_string()
+                }
+                None => CONTINUE_TASK.replace(
+                    "(this session is on it now: task_update and get default to it)",
+                    "(first call briefing with task: {task}, and your conversation's chat key, so this conversation is on it)",
+                ),
+            };
+            Ok(text.replace("{task}", &found.short))
         }
         _ => Err(format!(
             "there is no task {t}: give a task's number (T12), or leave it out to choose among the tasks in progress"

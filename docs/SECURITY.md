@@ -20,7 +20,7 @@ directly (see [Your data on disk](#your-data-on-disk)).
 | Protection | What it stops |
 |---|---|
 | Every API call needs this launch's session key, held only by Conduit's own window | Any other program using Conduit's API: a script, a browser tab, a shell an AI assistant runs, a caller through a tunnel |
-| Two routes for Claude Code's hooks, `GET /api/ai/now` and `POST /api/ai/event` (exactly these paths), take the MCP bearer token instead, under the same host, origin and tunnel checks; they give what `get` would give that token (nothing while `get` is switched off, nothing to an agent's token without it), masked like a tool's answer, and the event only notes a line on a task (what `task_update` may) or ends a session of that project whose client process is gone; it touches only that token's sessions and none the user paused, and the line is in Conduit's words (what a hook sends as its reason is never written) | A program without the token reading tasks or writing to them through the hooks' way in; a web page reaching them (the origin and `Sec-Fetch-Site` checks refuse it before the token is looked at) |
+| Two routes for the assistants' hooks, `GET /api/ai/now` and `POST /api/ai/event` (exactly these paths), take the MCP bearer token instead (or the hook token below, good for these two routes alone, as the default token: never for `/mcp`), under the same host, origin and tunnel checks; they give what `get` would give that token (nothing while `get` is switched off, nothing to an agent's token without it), masked like a tool's answer, and the event only notes a line on a task (what `task_update` may), ends a session of that project whose client process is gone, keeps the conversation the hook names (its key, the folder it named) and, for that conversation's own session, gives it the folder as its project when it has none and ends it when its client says the conversation ended; it touches only that token's sessions and none the user paused or that ended, and the line is in Conduit's words (what a hook sends as its reason is never written; a conversation id is kept only when short and printable, a folder only as an absolute path) | A program without the token reading tasks or writing to them through the hooks' way in; a web page reaching them (the origin and `Sec-Fetch-Site` checks refuse it before the token is looked at) |
 | Listens on `127.0.0.1` / `::1` only | Other machines on your network |
 | Every request must be addressed to `localhost` / `127.0.0.1` / `[::1]` (`Host` check), read strictly: a name and digits, nothing after | A web page that rebinds its own domain to your machine (DNS rebinding) |
 | A request from a page must come from Conduit's own page: its own port (in a development build, also the Vite dev server's), and the browser must not mark it as from another site (`Origin`, `Sec-Fetch-Site`) | A web page you have open sending requests to Conduit in the background (CSRF), including another program's page on another local port, which a browser counts as the same site |
@@ -172,6 +172,13 @@ masked as it saw it.
   Nothing is added to `settings.json`: the hooks that run the script are yours to set up
   (docs/AI.md, "Claude Code hooks"). The script prints only a process id in that mode; as a hook
   it reads the token from Claude Code's own entry and never prints it or puts it on a command line.
+- **The hook helper and its token.** Conduit's own hook helper (`conduit-app hook`, docs/AI.md,
+  "The hook helper") reads the token from the client's own MCP setting, else from
+  `conduit-hook.json`, which the running Conduit writes beside its settings, owner-only (mode 600
+  from the moment it exists): its port and a hook token made once, which opens only the hooks'
+  two routes (what `get` gives and a line on a task, for the default token's sessions), never
+  `/mcp`; **Make a new token** replaces it too. The helper calls only a loopback address (a setting that names another host is
+  skipped), never prints the token, and never puts it on a command line.
 - **Tokens for agents.** A token made in **Rules → Tokens** is shown once; Conduit keeps only its
   hash. A connection with one acts as its agent: only that agent's tools, and only its own
   session's inbox items. Replace (a new secret on the same token, after a second click) or revoke

@@ -78,12 +78,28 @@ fn sessions_of(c: &rusqlite::Connection, p: &Project) -> rusqlite::Result<Vec<Mi
     .collect()
 }
 
-/// Who sent a hook: the token it came with (`None`: the default token) and the client process
-/// it runs in (Claude Code's pid), when the hook named it.
+/// Who sent a hook: the token it came with (`None`: the default token), the client process it
+/// runs in (Claude Code's pid), when the hook named it, and the client with its own id for the
+/// conversation (see `conversations`), when it gave one.
 #[derive(Debug, Default, Clone)]
 pub struct Sender {
     pub token: Option<String>,
     pub pid: Option<u32>,
+    /// claude-code, codex, cursor, antigravity
+    pub client: String,
+    pub conversation: Option<String>,
+}
+
+/// What a hook says: `kind` (start, compact, cleared, ended), `why` (said in the line it leaves:
+/// `auto`, `/clear`, `Claude Code exited`), how the conversation started (`source`: startup,
+/// resume, clear, compact; empty for a hook that is no start) and whether it ended (`ends`:
+/// `clear`, the conversation goes on under a new key; `end`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Said<'a> {
+    pub kind: &'a str,
+    pub why: &'a str,
+    pub source: &'a str,
+    pub ends: Option<&'a str>,
 }
 
 /// What a hook told Conduit, and what came of it.
@@ -95,51 +111,97 @@ pub struct Noted {
     pub tasks: Vec<String>,
     /// The sessions ended (their client's process had exited)
     pub ended: Vec<String>,
+    /// The sessions of conversations the hook said ended: their connection lets go of them
+    pub closed: Vec<String>,
     /// Why nothing was noted when the session could not be told (several in the project)
     pub unsure: Option<String>,
+    /// The conversation's key, for the assistant to pass with its briefing
+    pub chat: Option<String>,
+    /// The session the conversation is, when a briefing tied it to its key
+    pub own: Option<String>,
 }
 
-/// A hook says a session of `project` started, compacted, cleared or ended (`kind`: start,
-/// compact, cleared, ended); `why` is said in the line it leaves (`auto`, `/clear`, `Claude Code
-/// exited`). `from`: who sent it. `live`: the sessions whose client is there now. Only the
-/// sender's token's sessions are touched, and none the user paused.
+/// A hook says a session of `project` started, compacted, cleared or ended (see [`Said`]).
+/// `from`: who sent it. `live`: the sessions whose client is there now. Only the sender's token's
+/// sessions are touched, and none the user paused.
 ///
+/// - The conversation the hook names by its client's own id gets its key (made the first time),
+///   which the hook's answer gives the assistant for its briefing; the folder the hook named is
+///   kept with it, for a session whose client tells Conduit none.
 /// - start: a new session in the project. The project's open sessions whose client process is
 ///   gone for good (the pid their connection named no longer runs) end now, each leaving its
 ///   line, rather than waiting out the idle limit. Nothing else is taken as gone here: a client
 ///   not connected yet (Conduit restarted, it has not called since) or one that keeps no stream
 ///   open is still there as far as anything can tell. Those whose connection dropped are ended
 ///   by the connections' sweep (`mcp::alive`), which the hook runs first.
-/// - compact, cleared, ended: the sender's session gets a line on the task it is on: the one
-///   whose connection named the same client process. When none did (no headers helper, or a
-///   hook that names no process), only when it can be no other: one session of the project
+/// - compact, cleared, ended: the sender's session gets a line on the task it is on: the session
+///   of the conversation the hook names (a briefing with its key tied them). Without one, the
+///   session whose connection named the same client process. When none did (no headers helper,
+///   or a hook that names no process), only when it can be no other: one session of the project
 ///   still going that may be the sender's (one tied to another process is not). Several: nothing
 ///   is noted, never the latest guessed, and `unsure` says why.
-/// - ended: as compact, unless it wrapped up; the session itself ends when its connection goes.
+/// - ended: as compact, unless it wrapped up. A conversation's own session ends with it (its
+///   client said so; a connection that carries other conversations goes on); one told by its
+///   process or project ends when its connection goes.
 pub fn event(
-    kind: &str,
+    said: &Said,
     project: &Project,
-    why: &str,
     from: &Sender,
     live: &HashSet<String>,
 ) -> Result<Noted, String> {
+    let kind = said.kind;
     if !matches!(kind, "start" | "compact" | "cleared" | "ended") {
         return Err(format!(
             "{kind} is not something a hook says: start, compact, cleared or ended"
         ));
     }
     // the line is written where every later session reads it: no secret in it, whatever sent it
-    let why = if crate::server::ai::mask::secret_in_writing(why).is_some() {
+    let why = if crate::server::ai::mask::secret_in_writing(said.why).is_some() {
         "other"
     } else {
-        why
+        said.why
     };
     let why = super::clip(why, 40);
+    let mut out = Noted::default();
+    // the conversation, by the client's own id: one a hook names first is made, unless it is
+    // already over (an end names one Conduit may never have seen)
+    let conv = match from.conversation.as_deref() {
+        Some(c) if kind != "ended" => Some(super::conversations::from_hook(
+            from.token.as_deref(),
+            &from.client,
+            c,
+            project.path.as_deref(),
+            said.source,
+        )?),
+        Some(c) => super::conversations::find(from.token.as_deref(), &from.client, c),
+        None => None,
+    };
+    out.chat = conv.as_ref().map(|c| c.key.clone());
+    // the conversation's own session, when the hook may touch it: the sender's token's, going,
+    // not paused. One it may not is never touched, nor another guessed in its place
+    let bound: Option<String> = conv.as_ref().and_then(|c| c.session.clone());
+    let own: Option<String> = match &bound {
+        Some(s) => {
+            let ok = db::with(|c| {
+                c.query_row(
+                    "SELECT ended_at IS NULL AND paused = 0 AND token_id IS ?2 FROM sessions WHERE id = ?1",
+                    params![s, from.token],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()
+            })?;
+            (ok == Some(true)).then(|| s.clone())
+        }
+        None => None,
+    };
+    out.own = own.clone();
+    if let (Some(s), Some(f)) = (&own, project.path.as_deref()) {
+        sessions::give_project(s, f);
+    }
     let mine: Vec<Mine> = db::with(|c| sessions_of(c, project))?
         .into_iter()
         .filter(|m| m.open && !m.paused && m.token == from.token)
         .collect();
-    let mut out = Noted::default();
     if kind == "start" {
         for m in &mine {
             let exited = m
@@ -151,30 +213,34 @@ pub fn event(
         }
         return Ok(out);
     }
-    let targets: Vec<String> = match from.pid {
-        Some(p) if mine.iter().any(|m| m.pid == Some(p)) => mine
-            .iter()
-            .filter(|m| m.pid == Some(p))
-            .map(|m| m.id.clone())
-            .collect(),
-        // no session tied to its process: only when it can be no other. A session tied to
-        // another process is not the sender's; one tied to none may be
-        _ => {
-            let going: Vec<&Mine> = mine
+    let targets: Vec<String> = match (&bound, &own) {
+        (Some(_), Some(s)) => vec![s.clone()],
+        (Some(_), None) => vec![],
+        (None, _) => match from.pid {
+            Some(p) if mine.iter().any(|m| m.pid == Some(p)) => mine
                 .iter()
-                .filter(|m| live.contains(&m.id) && (from.pid.is_none() || m.pid.is_none()))
-                .collect();
-            if going.len() > 1 {
-                out.unsure = Some(format!(
-                    "{} sessions of the project are going and the hook names none of them (see the headers helper in docs/AI.md)",
-                    going.len()
-                ));
+                .filter(|m| m.pid == Some(p))
+                .map(|m| m.id.clone())
+                .collect(),
+            // no session tied to its process: only when it can be no other. A session tied to
+            // another process is not the sender's; one tied to none may be
+            _ => {
+                let going: Vec<&Mine> = mine
+                    .iter()
+                    .filter(|m| live.contains(&m.id) && (from.pid.is_none() || m.pid.is_none()))
+                    .collect();
+                if going.len() > 1 {
+                    out.unsure = Some(format!(
+                        "{} sessions of the project are going and the hook names none of them (see the headers helper in docs/AI.md)",
+                        going.len()
+                    ));
+                }
+                match going.as_slice() {
+                    [one] => vec![one.id.clone()],
+                    _ => vec![],
+                }
             }
-            match going.as_slice() {
-                [one] => vec![one.id.clone()],
-                _ => vec![],
-            }
-        }
+        },
     };
     for s in &targets {
         let tasks = db::with(|c| {
@@ -189,6 +255,19 @@ pub fn event(
             }
         }
     }
+    // what the conversation became, only when its session may be touched (or it has none yet)
+    if let (Some(c), Some(how)) = (&conv, said.ends.filter(|_| bound.is_none() || own.is_some())) {
+        super::conversations::set_ended(&c.key, how);
+        // over: its session ends with it (a /clear goes on in the same session, under the key
+        // the next start gives)
+        if how == "end" {
+            for s in &targets {
+                if Some(s) == own.as_ref() && sessions::end_as(s, Ended::ClientEnded)? {
+                    out.closed.push(s.clone());
+                }
+            }
+        }
+    }
     if !out.tasks.is_empty() {
         super::changed("tasks");
     }
@@ -196,43 +275,65 @@ pub fn event(
     Ok(out)
 }
 
-/// The task a project's assistant is on now: the one its latest session picked, else the last
-/// one that session wrote that is still in progress. Of the latest session that has one.
-fn current_task(c: &rusqlite::Connection, p: &Project) -> rusqlite::Result<Option<String>> {
-    for id in sessions_of(c, p)?.into_iter().take(10).map(|m| m.id) {
-        let (picked, wrote): (Option<String>, Option<String>) = c.query_row(
+/// The task session `id` is on: the one it picked, else the last one it wrote that is still in
+/// progress.
+fn task_of(c: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<String>> {
+    let Some((picked, wrote)): Option<(Option<String>, Option<String>)> = c
+        .query_row(
             "SELECT task_id, tasks FROM sessions WHERE id = ?1",
-            [&id],
+            [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let open = |t: &str| -> rusqlite::Result<bool> {
-            Ok(c.query_row(
-                "SELECT status IN ('open','in_progress','blocked') FROM tasks WHERE id = ?1",
-                [t],
-                |r| r.get::<_, bool>(0),
-            )
-            .optional()?
-            .unwrap_or(false))
-        };
-        if let Some(t) = picked {
-            if open(&t)? {
-                return Ok(Some(t));
-            }
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let open = |t: &str| -> rusqlite::Result<bool> {
+        Ok(c.query_row(
+            "SELECT status IN ('open','in_progress','blocked') FROM tasks WHERE id = ?1",
+            [t],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+    };
+    if let Some(t) = picked {
+        if open(&t)? {
+            return Ok(Some(t));
         }
-        for r in wrote.unwrap_or_default().split(',').rev() {
-            let Some(n) = super::ref_digits(r.trim(), 'T') else {
-                continue;
-            };
-            let found: Option<String> = c
-                .query_row(
-                    "SELECT id FROM tasks WHERE ref = ?1 AND status = 'in_progress'",
-                    [n],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if found.is_some() {
-                return Ok(found);
-            }
+    }
+    for r in wrote.unwrap_or_default().split(',').rev() {
+        let Some(n) = super::ref_digits(r.trim(), 'T') else {
+            continue;
+        };
+        let found: Option<String> = c
+            .query_row(
+                "SELECT id FROM tasks WHERE ref = ?1 AND status = 'in_progress'",
+                [n],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+/// The task a project's assistant is on now: the one session `own` is on, when the hook is
+/// about one (never another conversation's in its place); else the one the project's latest
+/// session is on, of the latest that has one.
+fn current_task(
+    c: &rusqlite::Connection,
+    p: &Project,
+    own: Option<&str>,
+) -> rusqlite::Result<Option<String>> {
+    if let Some(s) = own {
+        return task_of(c, s);
+    }
+    for id in sessions_of(c, p)?.into_iter().take(10).map(|m| m.id) {
+        if let Some(t) = task_of(c, &id)? {
+            return Ok(Some(t));
         }
     }
     Ok(None)
@@ -251,9 +352,17 @@ fn last_line(t: &Task) -> Option<&tasks::HandoffEntry> {
 
 /// What a project's assistant is on now, compact enough for a hook to print as a session
 /// starts: the task (its next step, its last line), and the others in progress (of its topic,
-/// or of `topic`), a few. `source`: why the hook asks (startup, resume, clear, compact).
-pub fn now(project: &Project, topic: Option<&str>, source: Option<&str>) -> Result<Value, String> {
-    let current = db::with(|c| current_task(c, project))?
+/// or of `topic`), a few. `source`: why the hook asks (startup, resume, clear, compact); `chat`:
+/// the conversation's key, for the briefing; `own`: the session the hook is about, when it is
+/// known (its task, not the project's latest).
+pub fn now(
+    project: &Project,
+    topic: Option<&str>,
+    source: Option<&str>,
+    chat: Option<&str>,
+    own: Option<&str>,
+) -> Result<Value, String> {
+    let current = db::with(|c| current_task(c, project, own))?
         .map(|id| tasks::get(&id))
         .transpose()?
         .flatten();
@@ -307,14 +416,38 @@ pub fn now(project: &Project, topic: Option<&str>, source: Option<&str>) -> Resu
     if let Some(t) = &topic {
         out["topic"] = json!(t);
     }
-    out["text"] = json!(text(&out, current.as_ref(), source));
+    out["text"] = json!(text(&out, current.as_ref(), source, chat));
+    if let Some(k) = chat {
+        out["chat"] = json!(k);
+    }
     Ok(out)
 }
 
-/// [`now`] in a few lines, for a hook to print into the assistant's context: nothing when
-/// nothing is in progress.
-fn text(v: &Value, current: Option<&Task>, source: Option<&str>) -> String {
-    let mut out: Vec<String> = vec![];
+/// The line a hook prints first, after which the assistant calls `briefing` (with its
+/// conversation's key, when the hook named the conversation): at the start, for the rules and
+/// where things stand; after its context was compacted or cleared, again, for the rules it lost.
+fn briefing_line(source: Option<&str>, chat: Option<&str>) -> String {
+    let key = chat
+        .map(|k| format!(" and chat: \"{k}\""))
+        .unwrap_or_default();
+    match source {
+        Some(s @ ("compact" | "clear")) => format!(
+            "Conduit: your context was {}: call briefing with again: true{key} to get its rules back.",
+            if s == "compact" { "compacted" } else { "cleared" }
+        ),
+        _ => match chat {
+            Some(k) => format!(
+                "Conduit: call briefing first, with chat: \"{k}\" (this conversation's key: pass it with each later briefing)."
+            ),
+            None => "Conduit: call briefing first.".into(),
+        },
+    }
+}
+
+/// [`now`] in a few lines, for a hook to print into the assistant's context: the briefing line,
+/// then the task the project's assistant is on and the others in progress, if any.
+fn text(v: &Value, current: Option<&Task>, source: Option<&str>, chat: Option<&str>) -> String {
+    let mut out: Vec<String> = vec![briefing_line(source, chat)];
     let clip = |s: &str, n: usize| super::clip(s, n);
     if let Some(t) = current {
         out.push(format!(
@@ -333,15 +466,9 @@ fn text(v: &Value, current: Option<&Task>, source: Option<&str>) -> String {
         if let Some(e) = last_line(t) {
             out.push(format!("- {}", clip(&e.text, 200)));
         }
-        let reread = match source {
-            Some("compact") => Some("Your context was compacted"),
-            Some("clear") => Some("Your context was cleared"),
-            Some("resume") => Some("Resumed"),
-            _ => None,
-        };
-        if let Some(r) = reread {
+        if matches!(source, Some("compact" | "clear" | "resume")) {
             out.push(format!(
-                "- {r}: re-read its handoff (get {} with section \"handoff\") before going on, and keep adding to it (handoffAdd).",
+                "- Re-read its handoff (get {} with section \"handoff\") before going on, and keep adding to it (handoffAdd).",
                 t.short
             ));
         }
@@ -405,7 +532,31 @@ mod tests {
     }
 
     fn from(pid: Option<u32>) -> Sender {
-        Sender { token: None, pid }
+        Sender {
+            pid,
+            client: "claude-code".into(),
+            ..Default::default()
+        }
+    }
+
+    /// A hook that says `kind` and `why` alone (no conversation id: told by process or project).
+    fn ev(
+        kind: &str,
+        p: &Project,
+        why: &str,
+        from: &Sender,
+        live: &HashSet<String>,
+    ) -> Result<Noted, String> {
+        event(
+            &Said {
+                kind,
+                why,
+                ..Default::default()
+            },
+            p,
+            from,
+            live,
+        )
     }
 
     /// A process that ran and is gone: its pid runs nothing now.
@@ -467,7 +618,7 @@ mod tests {
         sessions::pick_task(&s, &t.id);
         call(&s, "task_update", "Changed the handoff");
         sessions::end_as(&s, Ended::Gone).unwrap();
-        let v = now(&Project::of(Some("/w/app"), None), None, Some("startup")).unwrap();
+        let v = now(&Project::of(Some("/w/app"), None), None, Some("startup"), None, None).unwrap();
         assert_eq!(v["task"]["ref"], json!(t.short), "{v}");
         assert_eq!(v["task"]["next"], json!("b"));
         assert_eq!(v["task"]["last"]["kind"], json!("interrupted"));
@@ -481,8 +632,11 @@ mod tests {
         assert_eq!(others, vec![other.short.as_str()]);
         assert!(!others.contains(&elsewhere.short.as_str()));
         let text = v["text"].as_str().unwrap();
+        // first what to do (the briefing), then where the work stands
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("Conduit: call briefing first."), "{text}");
         assert!(
-            text.starts_with(&format!(
+            lines.next().unwrap().starts_with(&format!(
                 "Conduit: on {} \"Make work carry on\" (in progress · Conduit)",
                 t.short
             )),
@@ -492,20 +646,32 @@ mod tests {
             text.contains("- Next: b") && text.contains("Interrupted at "),
             "{text}"
         );
-        assert!(text.lines().count() <= 4 && text.len() < 600, "{text}");
-        // after a compact: told to read the handoff again
-        let after = now(&Project::of(Some("/w/app"), None), None, Some("compact")).unwrap();
+        assert!(text.lines().count() <= 5 && text.len() < 700, "{text}");
+        // with the conversation's key, for the briefing
+        let keyed = now(&Project::of(Some("/w/app"), None), None, Some("startup"), Some("C3"), None)
+            .unwrap();
         assert!(
-            after["text"]
+            keyed["text"]
                 .as_str()
                 .unwrap()
-                .contains("re-read its handoff (get"),
-            "{after}"
+                .starts_with("Conduit: call briefing first, with chat: \"C3\""),
+            "{keyed}"
         );
+        // after a compact or a clear: told to call briefing again for the rules it lost, and to
+        // read the handoff again
+        for (source, said) in [("compact", "compacted"), ("clear", "cleared")] {
+            let after =
+                now(&Project::of(Some("/w/app"), None), None, Some(source), Some("C3"), None).unwrap();
+            let text = after["text"].as_str().unwrap();
+            assert!(
+                text.starts_with(&format!("Conduit: your context was {said}: call briefing with again: true and chat: \"C3\"")),
+                "{text}"
+            );
+            assert!(text.contains("Re-read its handoff (get"), "{text}");
+        }
         // another folder of the same name is another project
-        let none = now(&Project::of(Some("/x/app"), None), None, None).unwrap();
+        let none = now(&Project::of(Some("/x/app"), None), None, None, None, None).unwrap();
         assert!(none["task"].is_null(), "{none}");
-        // nothing in progress anywhere: nothing to print
         for x in [&t, &other, &elsewhere] {
             tasks::update(
                 &x.id,
@@ -514,8 +680,9 @@ mod tests {
             )
             .unwrap();
         }
-        let quiet = now(&Project::of(Some("/w/app"), None), None, None).unwrap();
-        assert_eq!(quiet["text"], json!(""), "{quiet}");
+        // nothing in progress anywhere: the briefing line alone
+        let quiet = now(&Project::of(Some("/w/app"), None), None, None, None, None).unwrap();
+        assert_eq!(quiet["text"], json!("Conduit: call briefing first."), "{quiet}");
     }
 
     #[test]
@@ -527,10 +694,10 @@ mod tests {
         call(&s, "get", "Read T1");
         let live: HashSet<String> = [s.clone()].into();
         let p = Project::of(Some("/w/app"), None);
-        let n = event("compact", &p, "auto", &from(None), &live).unwrap();
+        let n = ev("compact", &p, "auto", &from(None), &live).unwrap();
         assert_eq!(n.tasks, vec![t.short.clone()]);
         // nothing called since: the end adds nothing, nor does the connection closing
-        assert!(event("ended", &p, "Claude Code exited", &from(None), &live)
+        assert!(ev("ended", &p, "Claude Code exited", &from(None), &live)
             .unwrap()
             .tasks
             .is_empty());
@@ -615,7 +782,7 @@ mod tests {
         sessions::set_client_pid(&away, gone_pid());
         call(&away, "get", "Read");
 
-        let n = event("start", &p, "", &from(Some(std::process::id() + 1)), &none).unwrap();
+        let n = ev("start", &p, "", &from(Some(std::process::id() + 1)), &none).unwrap();
         assert_eq!(n.ended, vec![exited.clone()]);
         assert!(sessions::ended(&exited));
         for s in [&not_back, &running, &theirs, &paused, &away] {
@@ -630,7 +797,7 @@ mod tests {
             "{}",
             log[0].text
         );
-        assert!(event("nonsense", &Project::default(), "", &from(None), &none).is_err());
+        assert!(ev("nonsense", &Project::default(), "", &from(None), &none).is_err());
     }
 
     #[test]
@@ -691,12 +858,12 @@ mod tests {
         let p = Project::of(Some("/w/app"), None);
         let live: HashSet<String> = [a.clone(), b.clone()].into();
         // A exits: the line goes on A's task, not on B's
-        let n = event("ended", &p, "Claude Code exited", &from(Some(pa)), &live).unwrap();
+        let n = ev("ended", &p, "Claude Code exited", &from(Some(pa)), &live).unwrap();
         assert_eq!(n.sessions, vec![a.clone()]);
         assert_eq!(n.tasks, vec![mine.short.clone()]);
         assert_eq!(tasks::handoff_log(&theirs.id, 10).unwrap().1, 0);
         // B compacts: only B is told again what it was told once
-        let n = event("compact", &p, "auto", &from(Some(pb)), &live).unwrap();
+        let n = ev("compact", &p, "auto", &from(Some(pb)), &live).unwrap();
         assert_eq!(n.sessions, vec![b.clone()]);
         assert_eq!(n.tasks, vec![theirs.short.clone()]);
         // A's own interruption later is still noted (its mark was not used up by another's hook)
@@ -721,7 +888,7 @@ mod tests {
         call(&b, "task_update", "y");
         let both: HashSet<String> = [a.clone(), b.clone()].into();
         // two going, neither named: nothing noted, and why
-        let n = event("compact", &p, "auto", &from(Some(4242)), &both).unwrap();
+        let n = ev("compact", &p, "auto", &from(Some(4242)), &both).unwrap();
         assert!(n.sessions.is_empty() && n.tasks.is_empty(), "{n:?}");
         assert!(
             n.unsure.as_deref().unwrap().starts_with("2 sessions"),
@@ -731,11 +898,11 @@ mod tests {
         assert_eq!(tasks::handoff_log(&t2.id, 10).unwrap().1, 0);
         // B's connection names another process: A is the only one that can be the sender
         sessions::set_client_pid(&b, 4343);
-        let n = event("compact", &p, "auto", &from(Some(4242)), &both).unwrap();
+        let n = ev("compact", &p, "auto", &from(Some(4242)), &both).unwrap();
         assert_eq!(n.sessions, vec![a.clone()]);
         // a hook that names no process cannot rule B out
         call(&a, "get", "z");
-        let n = event("compact", &p, "auto", &from(None), &both).unwrap();
+        let n = ev("compact", &p, "auto", &from(None), &both).unwrap();
         assert!(n.sessions.is_empty() && n.unsure.is_some(), "{n:?}");
     }
 
@@ -749,20 +916,21 @@ mod tests {
         let other = Sender {
             token: Some("tok-2".into()),
             pid: Some(4242),
+            ..Default::default()
         };
-        assert!(event("ended", &p, "Claude Code exited", &other, &live)
+        assert!(ev("ended", &p, "Claude Code exited", &other, &live)
             .unwrap()
             .sessions
             .is_empty());
         sessions::pause(&s, true).unwrap();
-        assert!(event("compact", &p, "auto", &from(Some(4242)), &live)
+        assert!(ev("compact", &p, "auto", &from(Some(4242)), &live)
             .unwrap()
             .sessions
             .is_empty());
         sessions::pause(&s, false).unwrap();
         assert_eq!(tasks::handoff_log(&t.id, 10).unwrap().1, 0);
         // a reason holding a secret is not written; a long one is cut
-        let n = event(
+        let n = ev(
             "ended",
             &p,
             "Login for UAT: user admin, password: hunter2x",
@@ -775,7 +943,7 @@ mod tests {
         assert!(log[0].text.contains("(other) while"), "{}", log[0].text);
         assert!(!log[0].text.contains("hunter2x"));
         call(&s, "get", "Read");
-        event("compact", &p, &"y".repeat(500), &from(Some(4242)), &live).unwrap();
+        ev("compact", &p, &"y".repeat(500), &from(Some(4242)), &live).unwrap();
         let (log, _) = tasks::handoff_log(&t.id, 10).unwrap();
         assert!(log[0].text.len() < 200, "{}", log[0].text);
     }

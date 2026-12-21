@@ -59,8 +59,8 @@ start and renamed `conduit-todo.json.imported`.
   latest 100 kept). Each session adds its own (`handoffAdd`), so two on one task never overwrite
   each other; Conduit adds one itself, marked **Cut off**, **Compacted**, **Cleared** or **Ended**,
   when a session stops without wrapping up: when, why (the connection closed, its client went
-  away, Conduit restarted and it did not come back, idle, its Claude Code process had exited,
-  you ended it) and what it was doing. The next step on a task's row is the newest "Next:" among
+  away, Conduit restarted and it did not come back, idle, it kept no stream open and went quiet,
+  its Claude Code process had exited, its client ended the conversation, you ended it) and what it was doing. The next step on a task's row is the newest "Next:" among
   the lines added since the handoff was written, else the handoff's.
 - Closed tasks are deleted after the days set in Rules (30 by default): what outlives them goes to
   Notes first. The store is copied once a day (the last 7 kept), and Conduit can open at login so
@@ -220,14 +220,19 @@ many times.
   and what needs a look is told once a session, of its topic. Sessions shows it under each
   session's name (**On T12 …**) and in its detail, opening the task. A client that goes away without
   closing its connection (killed, cut off) ends its session about a minute later: its stream to
-  Conduit dropped and nothing came back. A new Claude Code session in a project (with the hooks
+  Conduit dropped and nothing came back. One that keeps no stream open (a client that only posts)
+  ends after 30 minutes with nothing from it, and is taken back if it calls again. A new Claude
+  Code session in a project (with the hooks
   and the headers helper set up, docs/AI.md) ends at once that project's sessions whose Claude
   Code process has exited; one merely not connected yet (Conduit restarted, it has not called
   since) stays. A session Conduit ended on its own whose client calls again is taken back, its
   connection still kept so it outlives the next restart of Conduit; one you ended (or whose token
   you replaced) refuses.
 
-- A session is one MCP connection: client name, token, agent, start and end. It is named by what it
+- A session is one conversation of an assistant: client name, token, agent, start and end. Most
+  clients run one per MCP connection; Claude Desktop, Cursor and Antigravity keep one connection
+  for every chat, and each chat is a session of its own, told apart by its key (`chat`, C12) that
+  its first briefing or its client's hook gave (docs/AI.md, "Conversations"). It is named by what it
   worked on: the tasks it wrote and their topic ("T39 · claim"), else the topic of its first call
   (or the one it took up), else its project, else its client without the version; numbered (2,
   3…) only when several share a name, counted over every session kept so a name does not change as

@@ -1606,7 +1606,8 @@
         "briefing, get, ask, read_result, task_*, note_*, inbox_*, skill_*, agent_*, summary_*, session_review: each tool says what it does.",
         "task_update / get: a task's Where it stands (Tasks) is its handoff and, under it, its handoff log, the lines sessions add (handoffAdd) and those Conduit adds when a session is cut off, compacted, cleared or ends (Cut off, Compacted…); get T12 gives the latest lines, section handoff up to 20.",
         "note_delete: notes that repeat, no longer hold, went into another or were answered, proposed for deletion several at once, each with its reason; the user approves them in the Inbox in one go (or leaves some out), and they go to the Recycle bin for 30 days. task_delete waits the same way.",
-        "briefing / task_update: the task a session is on (picked with briefing task or continue, else the last it started or handed off) shows under it in Sessions (On T12 …) and in its detail (On task)."
+        "briefing / task_update: the task a session is on (picked with briefing task or continue, else the last it started or handed off) shows under it in Sessions (On T12 …) and in its detail (On task).",
+        "briefing chat: each conversation is a session of its own in Sessions, also when several share one connection (Claude Desktop, Cursor, Antigravity); its key (chat, C12) comes with its first briefing or a Conduit hook's lines; pass it with later briefings, and with every call when the briefing says the connection carries several. briefing folder: the folder you work in, when your client gives Conduit none (the session's project)."
       ],
       "user_only": [
         "Approving proposals",

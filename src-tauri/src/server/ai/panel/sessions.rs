@@ -159,7 +159,7 @@ impl Drop for CallRunning {
     }
 }
 
-fn has_running_call(id: &str) -> bool {
+pub(crate) fn has_running_call(id: &str) -> bool {
     RUNNING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -187,6 +187,12 @@ pub enum Ended {
     /// Its client's process is gone (a hook from a new session in its project found that the
     /// process its connection named no longer runs).
     Exited,
+    /// Its connection kept no stream open (a client that only posts) and nothing came from it
+    /// for [`QUIET`]: killed, as far as anything can tell. Taken back if it calls again.
+    Quiet,
+    /// Its client's hook said the conversation ended (its key names it: see `conversations`).
+    /// Taken back only by that key (a resumed conversation), never by a call without it.
+    ClientEnded,
 }
 
 impl Ended {
@@ -201,6 +207,8 @@ impl Ended {
             Ended::Idle => "idle for 8 hours",
             Ended::LeftOpen => "Conduit had stopped and it did not come back",
             Ended::Exited => "its client had exited",
+            Ended::Quiet => "its client kept no stream open and went quiet for 30 minutes",
+            Ended::ClientEnded => "its client ended the conversation",
         }
     }
 
@@ -215,13 +223,21 @@ impl Ended {
             Ended::Idle => "idle",
             Ended::LeftOpen => "left_open",
             Ended::Exited => "exited",
+            Ended::Quiet => "quiet",
+            Ended::ClientEnded => "client_ended",
         }
     }
 }
 
 /// The ends Conduit decided on its own (the user did not end it, nor did its token go): a client
 /// that calls again in such a session is taken back (see [`reopen`]) rather than refused.
-const CONDUIT_ENDED: &str = "'closed','gone','idle','left_open','exited'";
+const CONDUIT_ENDED: &str = "'closed','gone','idle','left_open','exited','quiet'";
+
+/// How long a connection that keeps no stream open may stay quiet before its sessions end as
+/// [`Ended::Quiet`]: such a client cannot be told gone any other way. Short of the idle limit, so
+/// one that was killed is not shown connected for hours; long enough for an assistant waiting on
+/// its user.
+pub const QUIET: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// End a session (its connection went): see [`end_as`].
 pub fn end(id: &str) -> Result<bool, String> {
@@ -705,6 +721,7 @@ pub fn refusal(id: &str) -> Option<String> {
         {
             Some("Conduit ended this session (its client looked gone): start a new one to go on".into())
         }
+        Ok(Some((true, _))) if ended_why(id).as_deref() == Some("client_ended") => Some("this conversation ended (its client said so): start a new one, with a briefing, to go on".into()),
         Ok(_) => Some("the user ended this session in Conduit (AI panel, Sessions): start a new one to go on".into()),
         Err(e) => Some(format!("Conduit could not read its AI panel store to check this session ({e}); try again in a moment")),
     }
@@ -712,7 +729,7 @@ pub fn refusal(id: &str) -> Option<String> {
 
 /// Why session `id` ended, as kept (`Ended::code`); none while it runs, or for one ended before
 /// the reason was kept.
-fn ended_why(id: &str) -> Option<String> {
+pub(crate) fn ended_why(id: &str) -> Option<String> {
     db::with(|c| {
         c.query_row("SELECT ended_why FROM sessions WHERE id = ?1", [id], |r| {
             r.get::<_, Option<String>>(0)
@@ -747,6 +764,52 @@ pub fn reopen(id: &str) -> bool {
     n > 0
 }
 
+/// Session `id`, whose client's hook said its conversation ended, running again: the
+/// conversation was resumed and named by its key. Only that: a call without the key never takes
+/// it back (see `mcp`). Whether it was.
+pub fn reopen_resumed(id: &str) -> bool {
+    let n = db::with(|c| {
+        c.execute(
+            "UPDATE sessions SET ended_at = NULL, ended_why = NULL, owner_pid = ?2, owner_seen = ?3 \
+             WHERE id = ?1 AND ended_why = 'client_ended'",
+            params![id, std::process::id(), now()],
+        )
+    })
+    .unwrap_or(0);
+    if n > 0 {
+        eprintln!("ai panel: session {id} was resumed by its conversation's key; taken back");
+        changed("sessions");
+    }
+    n > 0 || reopen(id)
+}
+
+/// Session `id` reads as the project in `folder` (a hook's, or what its briefing said), unless it
+/// has one already (its client's roots said it).
+pub fn give_project(id: &str, folder: &str) {
+    if project_of(id).0.is_some() {
+        return;
+    }
+    let p = super::continuity::Project::of(Some(folder), None);
+    if let (Some(name), Some(path)) = (p.name, p.path) {
+        set_project(id, &name, Some(&path));
+    }
+}
+
+/// The project session `id` reads as: its name and folder, as its client or a hook said.
+pub fn project_of(id: &str) -> (Option<String>, Option<String>) {
+    db::with(|c| {
+        c.query_row(
+            "SELECT nullif(trim(project), ''), project_path FROM sessions WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+    })
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
 /// The client process (its pid, as its connection named it) session `id` runs in.
 pub fn set_client_pid(id: &str, pid: u32) {
     if let Err(e) = db::with(|c| {
@@ -778,6 +841,31 @@ pub fn of_client(
     })
     .unwrap_or_default();
     ids.into_iter().find(|id| !held.contains(id))
+}
+
+/// When session `id` was last in use: its last call, or its start.
+pub fn last_active_at(id: &str) -> Option<String> {
+    db::with(|c| last_active(c, id).optional()).ok().flatten()
+}
+
+/// How many calls session `id` made.
+pub fn call_count(id: &str) -> i64 {
+    db::with(|c| {
+        c.query_row("SELECT calls FROM sessions WHERE id = ?1", [id], |r| r.get(0))
+            .optional()
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+/// Whether session `id` is kept (one that ended with no call is not).
+pub fn exists(id: &str) -> bool {
+    db::with(|c| {
+        c.query_row("SELECT 1 FROM sessions WHERE id = ?1", [id], |_| Ok(()))
+            .optional()
+    })
+    .is_ok_and(|r| r.is_some())
 }
 
 /// Whether the user ended this session (its connection may still be there).

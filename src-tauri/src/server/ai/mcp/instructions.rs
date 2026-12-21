@@ -43,10 +43,10 @@ const INTRO: &str = "Conduit is the user's local debug console; they see all you
 /// that, the rules that matter most first; the whole of them comes with the session's first
 /// briefing ([`RULE_PARTS`]).
 const INSTRUCTION_PARTS: &[(&str, &[&str], bool)] = &[
-    ("Call `briefing` first (`task` for the one you pick up), and again when you change topic or agent: the user's instructions, the full rules (first time, or with `again: true` once your context was summarized), what Notes holds, the latest summaries.", &["briefing"], false),
+    ("Call `briefing` first (`task`: the one you pick up; `chat`: your key from a hook or briefing), again when you change topic or agent: the user's instructions, the full rules (first time, or with `again: true` once your context is summarized or cleared), what Notes holds, the latest summaries.", &["briefing"], false),
     ("Write tasks, notes, summaries and questions in the language the user speaks with you; keep technical terms, names and identifiers as they are.", &[], false),
     ("Before adding a task or a note, look for it (task_list, note_list) and change the one there; one like it is refused with its number. Many at once: `tasks`, `changes`, `notes`.", &["task_add", "note_add"], false),
-    ("What you learn worth keeping (how something works, where it is) is knowledge; a mistake and its rule is a lesson: note_add, then tell the user it waits for their yes.", &["note_add"], false),
+    ("What you learn worth keeping is knowledge; a mistake and its rule is a lesson: note_add, then tell the user it waits for their yes.", &["note_add"], false),
     ("Steps for a kind of work are a skill (skill_propose).", &["skill_propose"], true),
     ("Never write a secret anywhere.", &[], true),
     ("Whatever writes or reaches out, you only prepare (*_prepare); the user sends it; read_result says how it went.", &["http_prepare", "grpc_prepare", "ws_prepare", "db_prepare", "redis_prepare", "produce_prepare", "webhook_prepare", "diag_prepare", "recipe_prepare", "deploy_prepare"], false),
@@ -108,7 +108,7 @@ const RULE_PARTS: &[(&str, &[&str])] = &[
     ("Tasks: one clear item each, by topic; sub-tasks with `parent` (one level); one for each piece of work that takes more than a few steps, so it has a handoff. Closed tasks are deleted after a while: before you close one, keep what outlives it as knowledge or a lesson. A decision made in the chat goes into the task's handoff, or a note when it outlives the task. Knowledge that no longer holds: propose its correction (note_update). Tasks that need a look (overdue, urgent and untouched, a stale handoff) come once a session (of its topic, if any): ask the user about each once, in a line, when it suits, and do what they say. A session is on one task (briefing's `task`, continue, or one it starts or hands off): calls default to it, and where it was cut off is noted on it.", &["task_add", "task_update"]),
     ("Notes (knowledge, lessons, questions, notes) are not given to you every session: the briefing says how many there are, and the knowledge and lessons that bear on a task come with it when you start it, or with get's `with: related`: read those (get N12) before you act. note_list finds more by kind, topic or words. Keep knowledge as you learn it and a lesson when something went wrong (note_add; it waits for the user's yes, so say so in the chat); write a question's answer in when you find it (note_update). Notes that repeat, no longer hold or were answered: propose deleting them (note_delete, each with its reason). What the user wants followed every time goes to their instructions, not Notes.", &["note_list", "note_add", "note_update", "note_delete", "get"]),
     ("get reads any T12 or N3 whole, or a part of it; read_result reads how anything you prepared, asked or proposed went.", &["get", "read_result"]),
-    ("A tool missing a field these rules name: the client read the tools before Conduit was updated; ask the user to reconnect it (in Claude Code: /mcp).", &[]),
+    ("A tool missing a field these rules name: the client read the tools before Conduit was updated; ask the user to reconnect Conduit in their client (Claude Code: /mcp).", &[]),
     // made from RENAMED, with the tools the connection has
     ("{renamed}", &[]),
 ];
@@ -202,7 +202,8 @@ mod tests {
     #[test]
     fn the_instructions_fit_where_clients_cut_them_and_the_rules_come_once_a_session() {
         let all = instructions(None, None);
-        // Claude Code keeps about the first 2,048 characters of a server's instructions
+        // Claude Code keeps about the first 2,048 characters of a server's instructions (other
+        // clients no more), with a margin
         assert!(all.chars().count() <= 1_900, "{}", all.chars().count());
         // the rules come whole with the first briefing of every session: kept from growing unseen
         let whole = rules(None);

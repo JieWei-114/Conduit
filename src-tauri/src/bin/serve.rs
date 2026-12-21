@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use conduit_tauri::server::settings;
 
 const USAGE: &str = "usage: serve [--port N] [--data DIR] [--print-session]
+       serve hook [--client claude-code|codex|cursor|antigravity] | serve headers
 
   --port N          the port to listen on, 1024 to 65535 (default: the saved settings', else 7788)
   --data DIR        the data folder (default: the current folder)
@@ -93,6 +94,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
 #[tokio::main]
 async fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    // Conduit's hook helper, as the app runs it (`serve hook --client cursor`): for tests
+    if let Some(code) = conduit_tauri::hook_cli::dispatch(&raw) {
+        std::process::exit(code);
+    }
     let args = parse(&raw).unwrap_or_else(|e| fail(&e));
     if args.help {
         println!("{USAGE}");

@@ -491,6 +491,12 @@ pub async fn serve(port: u16) -> std::io::Result<()> {
         loop {
             every.tick().await;
             ai::mcp::close_gone_connections().await;
+            // and one that keeps no stream open, once it has been quiet a while
+            ai::mcp::end_quiet_connections().await;
+            // a connection's other conversations that went quiet are let go
+            tokio::task::spawn_blocking(|| {
+                ai::mcp::let_go_idle_conversations(ai::panel::sessions::QUIET)
+            });
         }
     });
     tokio::spawn(async {
@@ -511,6 +517,8 @@ pub async fn serve(port: u16) -> std::io::Result<()> {
     let l4 = tokio::net::TcpListener::bind(v4).await?;
     let l6 = tokio::net::TcpListener::bind(v6).await?;
     let _ = PORT.set(port);
+    // where the hook helper finds this Conduit, now that it listens
+    ai::mcp::publish_hook_file(port);
     let receiver = settings::running().webhook_port;
     tokio::spawn(serve_receiver(receiver));
     println!(

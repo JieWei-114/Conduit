@@ -572,6 +572,34 @@ const MIGRATIONS: &[&str] = &[
     -- the purge after 30 days, and the page's order (latest deleted first)
     CREATE INDEX recycle_bin_by_time ON recycle_bin(deleted_at);
     "#,
+    // 21: conversations. Several conversations of an assistant may share one connection (Claude
+    // Desktop, Cursor, Antigravity): each is a session of its own, told apart by a short key
+    // (`chat`, C12) that its first briefing gives or its client's hook named. A hook finds its
+    // conversation by the client's own id; the folder the hook named gives the session its
+    // project when the client tells Conduit none (no MCP roots); how it started (a /clear) and
+    // ended say whether a later key carries on in the same session
+    r#"
+    CREATE TABLE conversations (
+        key           TEXT PRIMARY KEY,
+        token_id      TEXT,
+        client        TEXT NOT NULL DEFAULT '',
+        conversation  TEXT,
+        folder        TEXT,
+        started_by    TEXT NOT NULL DEFAULT '',
+        ended         TEXT,
+        session_id    TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+        created_at    TEXT NOT NULL
+    );
+    -- a hook finds its conversation by the client's own id: one per token and client
+    CREATE UNIQUE INDEX conversations_by_client_id
+        ON conversations(coalesce(token_id, ''), client, conversation) WHERE conversation IS NOT NULL;
+    -- a session's conversations (one deleted lets go of them), and the trim by age
+    CREATE INDEX conversations_by_session ON conversations(session_id);
+    CREATE INDEX conversations_by_time ON conversations(created_at);
+    -- the key of the conversation the session is now
+    ALTER TABLE sessions ADD COLUMN chat TEXT;
+    INSERT INTO refs (kind, next) VALUES ('chat', 1);
+    "#,
 ];
 
 /// The open store, and the file it is.

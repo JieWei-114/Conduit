@@ -1,11 +1,17 @@
-//! What Claude Code's hooks call (see `docs/AI.md`, Hooks): `GET /api/ai/now`, what a project's
+//! What the assistants' hooks call (see `docs/AI.md`, Hooks): `GET /api/ai/now`, what a project's
 //! assistant is on now, in a few lines to print as a session starts; `POST /api/ai/event`, a
-//! session starting, compacting, clearing or ending, noted on the task it was on, answered with
-//! what to print. Loopback only, like every route (the guard), with the MCP bearer token instead
-//! of the window's session key: a hook is a script on this machine, set up with the same token
-//! as the assistant's connection. A hook touches only its token's sessions, none the user paused,
-//! and lands on the session of the client process it names (`X-Conduit-Client-Pid`, as the
-//! connection named it). What they answer reaches the assistant, so it is masked as a tool's
+//! conversation starting, compacting, clearing or ending, noted on the task its session was on,
+//! answered with what to print. Every client's hook input is read here, in one place: Claude
+//! Code's and Codex's (`hook_event_name`, snake_case), Cursor's (`sessionStart`, `conversation_id`,
+//! `workspace_roots`) and Antigravity's (`hookEventName`, camelCase); Conduit's hook helper
+//! (`hook_cli`) prints the answer in the form each client takes.
+//!
+//! Loopback only, like every route (the guard), with the MCP bearer token (or the hook token
+//! Conduit's own helper reads, good for these two routes alone) instead of the window's session
+//! key: a hook is a program on this machine. A hook touches only its token's sessions, none the
+//! user paused, and lands on the session of the conversation it names (its client's own id, tied
+//! to a session by the briefing that passed its key), else of the client process it names
+//! (`X-Conduit-Client-Pid`). What they answer reaches the assistant, so it is masked as a tool's
 //! answer is.
 
 use axum::{
@@ -18,16 +24,90 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::auth::require_token;
+use super::auth::{require_hook_token, set_hook_token};
 use super::{agent_tools, client_pid, instructions, tools};
 use crate::server::ai::{mask, panel};
-use panel::continuity::{self, Project, Sender};
+use panel::continuity::{self, Project, Said, Sender};
 
 pub fn routes() -> Router {
     Router::new()
         .route("/now", routing::get(now_route))
         .route("/event", routing::post(event_route))
-        .route_layer(middleware::from_fn(require_token))
+        .route_layer(middleware::from_fn(require_hook_token))
+}
+
+/// The file Conduit's hook helper reads to find the running Conduit: its port, and the hook token
+/// (made once, kept across starts). Beside the settings, owner-only.
+pub const HOOK_FILE: &str = "conduit-hook.json";
+
+/// The port the hook file names, once this Conduit serves (see [`publish`]).
+static PUBLISHED: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+
+/// Say where this Conduit listens, for the hook helper: written once it serves on `port`. A
+/// failure is said and leaves the hooks to the client's own setting of the token.
+pub fn publish(port: u16) {
+    let _ = PUBLISHED.set(port);
+    write_hook_file(port, true);
+}
+
+/// A new hook token, when the default token was replaced (a leak suspected): the old one is
+/// refused from now on, as the old default token is.
+pub(super) fn new_hook_token() {
+    if let Some(port) = PUBLISHED.get() {
+        write_hook_file(*port, false);
+    }
+}
+
+/// The hook file: the port, and the hook token (the one there, when `keep`, else a new one).
+fn write_hook_file(port: u16, keep: bool) {
+    let dir = match crate::server::settings::running().file.parent() {
+        Some(d) => d.to_path_buf(),
+        None => return,
+    };
+    let path = dir.join(HOOK_FILE);
+    let kept = std::fs::read_to_string(&path)
+        .ok()
+        .filter(|_| keep)
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["token"].as_str().map(str::to_string))
+        .filter(|t| t.len() >= 32 && t.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let token = kept.unwrap_or_else(|| {
+        format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        )
+    });
+    set_hook_token(&token);
+    let body = json!({
+        "url": format!("http://127.0.0.1:{port}"),
+        "token": token,
+        "pid": std::process::id(),
+    });
+    // owner-only from the moment it exists: a new file beside it, moved over it
+    let tmp = dir.join(format!(".{HOOK_FILE}.{}.tmp", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = o.open(&tmp)?;
+        f.write_all(body.to_string().as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!(
+            "ai panel: {} could not be written ({e}); hooks find Conduit by their client's own setting only",
+            path.display()
+        );
+    }
 }
 
 /// What a hook may be told: what `get` would give the token's assistant (none while that tool
@@ -52,6 +132,10 @@ struct Format {
     /// `text`: the lines alone, as a hook prints them
     #[serde(default)]
     format: String,
+    /// Whose hook it is: claude-code, codex, cursor, antigravity (left out, or another word: told
+    /// by the input's shape)
+    #[serde(default)]
+    client: String,
 }
 
 /// The answer as JSON, or (`format=text`) its `text` alone: what a hook prints.
@@ -90,7 +174,7 @@ async fn now_route(
     }
     let project = Project::of(a.cwd.as_deref(), a.project.as_deref());
     let r = tokio::task::spawn_blocking(move || {
-        continuity::now(&project, a.topic.as_deref(), a.source.as_deref())
+        continuity::now(&project, a.topic.as_deref(), a.source.as_deref(), None, None)
     })
     .await;
     match r {
@@ -100,58 +184,196 @@ async fn now_route(
     }
 }
 
-/// What a hook sends: Claude Code's hook input as it comes (`hook_event_name`, `cwd`, and
-/// `source`, `trigger` or `reason`), passed on unread by the script. Unknown fields are
-/// Claude Code's own (`session_id`, `transcript_path`): not kept. Which session sent it is the
-/// client process the script names in a header (see [`client_pid`]).
-#[derive(Debug, Default, Deserialize)]
-struct HookInput {
-    hook_event_name: Option<String>,
-    cwd: Option<String>,
-    /// SessionStart: startup, resume, clear, compact
-    source: Option<String>,
-    /// PreCompact: manual, auto
-    trigger: Option<String>,
-    /// SessionEnd: clear, logout, prompt_input_exit, other…
-    reason: Option<String>,
+/// The clients whose hooks Conduit reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Client {
+    ClaudeCode,
+    Codex,
+    Cursor,
+    Antigravity,
 }
 
-/// One hook's input, as what Conduit notes (kind, why) and whether it answers with `now`. The
-/// `why` is Conduit's own words for the values Claude Code sends: anything else is `other`, so
+impl Client {
+    pub(crate) fn named(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "claude-code" | "claude" => Client::ClaudeCode,
+            "codex" => Client::Codex,
+            "cursor" | "cursor-agent" => Client::Cursor,
+            "antigravity" | "agy" => Client::Antigravity,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Client::ClaudeCode => "claude-code",
+            Client::Codex => "codex",
+            Client::Cursor => "cursor",
+            Client::Antigravity => "antigravity",
+        }
+    }
+
+    /// As a line on a task names it
+    fn name(self) -> &'static str {
+        match self {
+            Client::ClaudeCode => "Claude Code",
+            Client::Codex => "Codex",
+            Client::Cursor => "Cursor",
+            Client::Antigravity => "Antigravity",
+        }
+    }
+
+    /// Told by the input's shape, when the hook did not say: Antigravity's keys are camelCase;
+    /// Cursor's name its version and the conversation; the rest is Claude Code's (an older
+    /// `conduit-hook.sh` sends it as it is). Codex's input is Claude Code's shape: its hook says
+    /// `client=codex`.
+    pub(crate) fn of_input(v: &serde_json::Map<String, Value>) -> Self {
+        if v.contains_key("hookEventName") || v.contains_key("conversationId") {
+            Client::Antigravity
+        } else if v.contains_key("cursor_version")
+            || v.contains_key("conversation_id")
+            || v.contains_key("workspace_roots")
+        {
+            Client::Cursor
+        } else {
+            Client::ClaudeCode
+        }
+    }
+}
+
+/// One hook's input, as Conduit reads it whatever client sent it. What a line on a task says
+/// (`why`) is Conduit's own words for the values the clients send: anything else is `other`, so
 /// what a caller writes never reaches a task's handoff.
-fn read_hook(h: &HookInput) -> Result<(&'static str, &'static str, bool), String> {
-    let event = h.hook_event_name.as_deref().unwrap_or("");
-    Ok(match event {
-        "SessionStart" => match h.source.as_deref().unwrap_or("startup") {
-            "clear" => ("cleared", "/clear", true),
-            // PreCompact noted it already, when that hook is set up; the line is not made twice
-            "compact" => ("compact", "compacted", true),
-            _ => ("start", "", true),
-        },
-        "PreCompact" => (
-            "compact",
-            match h.trigger.as_deref() {
-                Some("manual") => "/compact",
-                Some("auto") | None => "auto",
-                Some(_) => "other",
+#[derive(Debug, PartialEq)]
+struct Hook {
+    client: Client,
+    /// start, compact, cleared, ended
+    kind: &'static str,
+    why: String,
+    /// whether it is answered with `now` (a start, or a start after a compact or a clear)
+    answers: bool,
+    /// how the conversation started: startup, resume, clear, compact (empty: no start)
+    source: &'static str,
+    /// the conversation ended: clear (it goes on under a new key), end
+    ends: Option<&'static str>,
+    /// the client's own id for the conversation
+    conversation: Option<String>,
+    /// the folder it runs in: its workspace's root, else its working folder
+    folder: Option<String>,
+}
+
+/// A string field of the input, the first of `keys` there is.
+fn field<'a>(v: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str))
+}
+
+/// The first of a list field of folders (Cursor's `workspace_roots`, Antigravity's
+/// `workspacePaths`).
+fn first_of<'a>(v: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    v.get(key)?.as_array()?.first()?.as_str()
+}
+
+/// A conversation id as a client gives it: short, printable; anything else is none.
+fn conversation_id(s: &str) -> Option<String> {
+    let s = s.trim();
+    (!s.is_empty() && s.chars().count() <= 200 && !s.chars().any(char::is_control))
+        .then(|| s.to_string())
+}
+
+/// A folder as a hook names it: an absolute path, of a sane length.
+fn folder_of(s: &str) -> Option<String> {
+    let s = s.trim();
+    (s.starts_with('/') && s.len() <= 1024 && !s.chars().any(char::is_control))
+        .then(|| s.to_string())
+}
+
+fn read_hook(v: &Value, client: Option<Client>) -> Result<Hook, String> {
+    let Some(o) = v.as_object() else {
+        return Err("a hook's input is a JSON object".into());
+    };
+    let client = client.unwrap_or_else(|| Client::of_input(o));
+    let c = client.name();
+    let event = field(o, &["hook_event_name", "hookEventName"]).unwrap_or("");
+    let (kind, why, answers, source, ends): (&str, String, bool, &str, Option<&str>) =
+        match event.to_ascii_lowercase().as_str() {
+            "sessionstart" => match field(o, &["source"]).unwrap_or("startup") {
+                "clear" => ("cleared", "/clear".into(), true, "clear", None),
+                // PreCompact noted it already, when that hook is set up; the line is not made twice
+                "compact" => ("compact", "compacted".into(), true, "compact", None),
+                "resume" => ("start", String::new(), true, "resume", None),
+                _ => ("start", String::new(), true, "startup", None),
             },
-            false,
-        ),
-        "SessionEnd" => match h.reason.as_deref().unwrap_or("other") {
-            // SessionStart (clear) notes it, on the session that goes on
-            "clear" => ("none", "", false),
-            "logout" => ("ended", "Claude Code logged out", false),
-            "prompt_input_exit" => ("ended", "Claude Code exited", false),
-            _ => ("ended", "Claude Code ended the session: other", false),
-        },
-        "" => {
-            return Err("hook_event_name is missing: send Claude Code's hook input as it is".into())
-        }
-        e => {
-            return Err(format!(
-                "{e} is not a hook Conduit takes: SessionStart, PreCompact or SessionEnd"
-            ))
-        }
+            // Codex has both; one noted, the other finds nothing new to note
+            "precompact" | "postcompact" => (
+                "compact",
+                match field(o, &["trigger"]) {
+                    Some("manual") => "/compact",
+                    Some("auto") | None => "auto",
+                    Some(_) => "other",
+                }
+                .into(),
+                false,
+                "",
+                None,
+            ),
+            "sessionend" => match field(o, &["reason"]).unwrap_or("other") {
+                // the conversation goes on under the key the next start gives
+                "clear" => ("cleared", "/clear".into(), false, "", Some("clear")),
+                "logout" => ("ended", format!("{c} logged out"), false, "", Some("end")),
+                "prompt_input_exit" | "exit" => {
+                    ("ended", format!("{c} exited"), false, "", Some("end"))
+                }
+                "resume" => (
+                    "ended",
+                    format!("{c} went to another conversation"),
+                    false,
+                    "",
+                    Some("end"),
+                ),
+                "completed" => ("ended", format!("{c} ended the session"), false, "", Some("end")),
+                r @ ("aborted" | "error") => (
+                    "ended",
+                    format!("{c} ended the session: {r}"),
+                    false,
+                    "",
+                    Some("end"),
+                ),
+                _ => (
+                    "ended",
+                    format!("{c} ended the session: other"),
+                    false,
+                    "",
+                    Some("end"),
+                ),
+            },
+            "" => {
+                return Err(
+                    "the hook's event is missing (hook_event_name, or hookEventName): send the hook's input as the client gave it".into(),
+                )
+            }
+            _ => {
+                return Err(format!(
+                    "{} is not a hook Conduit takes: SessionStart, PreCompact, PostCompact or SessionEnd (Cursor: sessionStart, preCompact, sessionEnd)",
+                    panel::clip(event, 40)
+                ))
+            }
+        };
+    let conversation =
+        field(o, &["conversation_id", "conversationId", "session_id"]).and_then(conversation_id);
+    // a workspace's root before the working folder, which may be a folder inside it
+    let folder = first_of(o, "workspace_roots")
+        .or_else(|| first_of(o, "workspacePaths"))
+        .or_else(|| field(o, &["cwd"]))
+        .and_then(folder_of);
+    Ok(Hook {
+        client,
+        kind,
+        why,
+        answers,
+        source,
+        ends,
+        conversation,
+        folder,
     })
 }
 
@@ -160,10 +382,7 @@ async fn event_route(
     Query(f): Query<Format>,
     request: Request,
 ) -> Response {
-    let from = Sender {
-        token: who.token_id.clone(),
-        pid: client_pid(request.headers()),
-    };
+    let pid = client_pid(request.headers());
     // it writes on tasks: what task_update may, as the token's assistant
     if let Some(r) = refused(&who, "task_update", &f) {
         return r;
@@ -171,41 +390,55 @@ async fn event_route(
     let Ok(body) = axum::body::to_bytes(request.into_body(), 64 * 1024).await else {
         return (StatusCode::PAYLOAD_TOO_LARGE, "a hook's input is small").into_response();
     };
-    let h: HookInput = match serde_json::from_slice(&body) {
-        Ok(h) => h,
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
         Err(e) => {
             return (StatusCode::BAD_REQUEST, format!("not a hook's input ({e})")).into_response()
         }
     };
-    let (kind, why, answers) = match read_hook(&h) {
-        Ok(x) => x,
+    let h = match read_hook(&v, Client::named(&f.client)) {
+        Ok(h) => h,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
-    let project = Project::of(h.cwd.as_deref(), None);
-    let source = h.source.clone();
-    let event = h.hook_event_name.clone().unwrap_or_default();
+    let from = Sender {
+        token: who.token_id.clone(),
+        pid,
+        client: h.client.id().into(),
+        conversation: h.conversation.clone(),
+    };
+    let project = Project::of(h.folder.as_deref(), None);
     // a new session: the connections whose client went away (the sweep's own rule) are closed
     // now rather than at its next round, so their sessions end before the project is looked at
-    if kind == "start" {
+    if h.kind == "start" {
         super::close_gone_connections().await;
     }
     let live = super::live_sessions();
-    type Done = (Value, Vec<String>, &'static str);
+    let kind = h.kind;
+    type Done = (Value, Vec<String>, Vec<String>);
     let r = tokio::task::spawn_blocking(move || -> Result<Done, String> {
-        let noted = if kind == "none" {
-            Default::default()
-        } else {
-            continuity::event(kind, &project, why, &from, &live)?
+        let said = Said {
+            kind: h.kind,
+            why: &h.why,
+            source: h.source,
+            ends: h.ends,
         };
+        let noted = continuity::event(&said, &project, &from, &live)?;
+        let named = project.name.as_deref().unwrap_or("no project");
         if let Some(u) = &noted.unsure {
             eprintln!(
-                "ai panel: warning: hook {event} ({}) noted nothing: {u}",
-                project.name.as_deref().unwrap_or("no project")
+                "ai panel: warning: {} hook {} ({named}) noted nothing: {u}",
+                from.client, h.kind
             );
         }
         eprintln!(
-            "ai panel: hook {event} ({}){}{}",
-            project.name.as_deref().unwrap_or("no project"),
+            "ai panel: {} hook {} ({named}){}{}{}",
+            from.client,
+            h.kind,
+            noted
+                .chat
+                .as_deref()
+                .map(|k| format!(", conversation {k}"))
+                .unwrap_or_default(),
             if noted.tasks.is_empty() {
                 String::new()
             } else {
@@ -217,21 +450,35 @@ async fn event_route(
                 format!("; ended {} left open", noted.ended.len())
             }
         );
-        let mut v = if answers {
-            continuity::now(&project, None, source.as_deref())?
+        let mut v = if h.answers {
+            // the start, else what it started after: a compact or a clear
+            let source = match h.kind {
+                "compact" => "compact",
+                "cleared" => "clear",
+                _ => h.source,
+            };
+            // the task of the session it is about, when that one is known for sure
+            let own = match noted.sessions.as_slice() {
+                [one] => Some(one.as_str()),
+                _ => noted.own.as_deref(),
+            };
+            continuity::now(&project, None, Some(source), noted.chat.as_deref(), own)?
         } else {
             json!({ "text": "" })
         };
         v["noted"] = json!(noted.tasks);
         v["ended"] = json!(noted.ended.len());
+        if let Some(k) = &noted.chat {
+            v["chat"] = json!(k);
+        }
         if let Some(u) = &noted.unsure {
             v["unsure"] = json!(u);
         }
-        Ok((v, noted.sessions, kind))
+        Ok((v, noted.sessions, noted.closed))
     })
     .await;
     match r {
-        Ok(Ok((v, sessions, kind))) => {
+        Ok(Ok((v, sessions, closed))) => {
             // compacted or cleared, the assistant lost what it was told once: its next briefing
             // gives the rules and each explanation again
             if matches!(kind, "compact" | "cleared") {
@@ -239,6 +486,12 @@ async fn event_route(
                     instructions::forget(s);
                     tools::briefing::forget(s);
                 }
+            }
+            // a conversation its client ended: its connection (which may carry others) lets go
+            for s in &closed {
+                super::let_go(s);
+                instructions::forget(s);
+                tools::briefing::forget(s);
             }
             say(&f, v)
         }
@@ -251,66 +504,101 @@ async fn event_route(
 mod tests {
     use super::*;
 
-    fn hook(v: Value) -> Result<(&'static str, &'static str, bool), String> {
-        read_hook(&serde_json::from_value(v).unwrap())
+    fn hook(v: Value) -> Result<Hook, String> {
+        read_hook(&v, None)
+    }
+
+    fn said(h: &Hook) -> (&'static str, &str, bool) {
+        (h.kind, h.why.as_str(), h.answers)
     }
 
     #[test]
-    fn each_hook_is_read_as_what_conduit_notes() {
+    fn claude_code_s_hooks_are_read_as_before() {
+        let h = hook(json!({ "hook_event_name": "SessionStart", "source": "startup", "cwd": "/w", "session_id": "s-1" })).unwrap();
+        assert_eq!(said(&h), ("start", "", true));
+        assert_eq!(h.client, Client::ClaudeCode);
+        assert_eq!(h.conversation.as_deref(), Some("s-1"));
+        assert_eq!(h.folder.as_deref(), Some("/w"));
+        let h = hook(json!({ "hook_event_name": "SessionStart", "source": "clear" })).unwrap();
+        assert_eq!((h.kind, h.source), ("cleared", "clear"));
+        let h = hook(json!({ "hook_event_name": "SessionStart", "source": "compact" })).unwrap();
+        assert_eq!((h.kind, h.source), ("compact", "compact"));
         assert_eq!(
-            hook(json!({ "hook_event_name": "SessionStart", "source": "startup", "cwd": "/w" }))
-                .unwrap(),
-            ("start", "", true)
-        );
-        assert_eq!(
-            hook(json!({ "hook_event_name": "SessionStart", "source": "clear" }))
-                .unwrap()
-                .0,
-            "cleared"
-        );
-        assert_eq!(
-            hook(json!({ "hook_event_name": "SessionStart", "source": "compact" }))
-                .unwrap()
-                .0,
-            "compact"
-        );
-        assert_eq!(
-            hook(json!({ "hook_event_name": "PreCompact", "trigger": "manual" })).unwrap(),
+            said(&hook(json!({ "hook_event_name": "PreCompact", "trigger": "manual" })).unwrap()),
             ("compact", "/compact", false)
         );
-        assert_eq!(
-            hook(json!({ "hook_event_name": "PreCompact" })).unwrap().1,
-            "auto"
-        );
-        assert_eq!(
-            hook(json!({ "hook_event_name": "SessionEnd", "reason": "clear" }))
-                .unwrap()
-                .0,
-            "none"
-        );
-        assert_eq!(
-            hook(json!({ "hook_event_name": "SessionEnd", "reason": "prompt_input_exit" }))
-                .unwrap(),
-            ("ended", "Claude Code exited", false)
-        );
-        // Claude Code's own fields are taken and left
-        assert!(hook(
-            json!({ "hook_event_name": "SessionEnd", "session_id": "x", "transcript_path": "/t" })
-        )
-        .is_ok());
+        assert_eq!(hook(json!({ "hook_event_name": "PreCompact" })).unwrap().why, "auto");
+        // a /clear ends the conversation, which goes on under the key the next start gives
+        let h = hook(json!({ "hook_event_name": "SessionEnd", "reason": "clear" })).unwrap();
+        assert_eq!((h.kind, h.ends), ("cleared", Some("clear")));
+        let h = hook(json!({ "hook_event_name": "SessionEnd", "reason": "prompt_input_exit" }))
+            .unwrap();
+        assert_eq!(said(&h), ("ended", "Claude Code exited", false));
+        assert_eq!(h.ends, Some("end"));
         assert!(hook(json!({ "hook_event_name": "Stop" })).is_err());
-        // what a caller writes is never what the line says: Conduit's words, else `other`
-        let long = "x".repeat(60_000);
-        assert_eq!(
-            hook(json!({ "hook_event_name": "PreCompact", "trigger": long }))
-                .unwrap()
-                .1,
-            "other"
-        );
-        assert_eq!(
-            hook(json!({ "hook_event_name": "SessionEnd", "reason": "password=hunter2" })).unwrap(),
-            ("ended", "Claude Code ended the session: other", false)
-        );
         assert!(hook(json!({})).is_err());
+        assert!(hook(json!([1])).is_err());
+    }
+
+    // before: Codex's PostCompact, Cursor's and Antigravity's hooks were all refused (400)
+    #[test]
+    fn every_client_s_hooks_are_read_in_one_place() {
+        // Codex: Claude Code's shape, with PostCompact besides; its hook says it is Codex
+        let codex = |v: Value| read_hook(&v, Some(Client::Codex)).unwrap();
+        let h = codex(json!({ "hook_event_name": "PostCompact", "trigger": "auto", "session_id": "th-9", "cwd": "/w/app", "model": "gpt" }));
+        assert_eq!((h.kind, h.why.as_str(), h.client), ("compact", "auto", Client::Codex));
+        assert_eq!(h.conversation.as_deref(), Some("th-9"));
+        let h = codex(json!({ "hook_event_name": "SessionEnd", "reason": "other" }));
+        assert_eq!(h.why, "Codex ended the session: other");
+        // Cursor: camelCase events, the conversation and the workspace's root
+        let cursor = json!({ "hook_event_name": "sessionStart", "conversation_id": "cv-1", "session_id": "cv-1", "cursor_version": "1.0", "workspace_roots": ["/w/app"], "model": "x" });
+        let h = hook(cursor).unwrap();
+        assert_eq!((h.kind, h.answers, h.client), ("start", true, Client::Cursor));
+        assert_eq!(h.conversation.as_deref(), Some("cv-1"));
+        assert_eq!(h.folder.as_deref(), Some("/w/app"));
+        let h = hook(json!({ "hook_event_name": "preCompact", "conversation_id": "cv-1", "trigger": "manual" })).unwrap();
+        assert_eq!((h.kind, h.why.as_str()), ("compact", "/compact"));
+        for (reason, why) in [
+            ("completed", "Cursor ended the session"),
+            ("aborted", "Cursor ended the session: aborted"),
+            ("error", "Cursor ended the session: error"),
+        ] {
+            let h = hook(json!({ "hook_event_name": "sessionEnd", "conversation_id": "cv-1", "reason": reason })).unwrap();
+            assert_eq!((h.kind, h.why.as_str(), h.ends), ("ended", why, Some("end")));
+        }
+        // Antigravity: camelCase keys; its workspace before its working folder (a folder inside)
+        let h = hook(json!({ "hookEventName": "SessionStart", "conversationId": "ag-1", "workspacePaths": ["/w/app"], "cwd": "/w/app/sub", "modelName": "g" })).unwrap();
+        assert_eq!((h.kind, h.client), ("start", Client::Antigravity));
+        assert_eq!(h.conversation.as_deref(), Some("ag-1"));
+        assert_eq!(h.folder.as_deref(), Some("/w/app"));
+        // the client named by the hook wins over the shape
+        assert_eq!(
+            read_hook(&json!({ "hook_event_name": "SessionStart" }), Client::named("codex"))
+                .unwrap()
+                .client,
+            Client::Codex
+        );
+        assert_eq!(Client::named("emacs"), None);
+    }
+
+    #[test]
+    fn what_a_caller_writes_never_reaches_a_line_nor_a_conversation_id_unchecked() {
+        // Conduit's words, else `other`
+        let long = "x".repeat(60_000);
+        assert_eq!(hook(json!({ "hook_event_name": "PreCompact", "trigger": long })).unwrap().why, "other");
+        assert_eq!(
+            hook(json!({ "hook_event_name": "SessionEnd", "reason": "password=hunter2" }))
+                .unwrap()
+                .why,
+            "Claude Code ended the session: other"
+        );
+        // an id too long or with control characters, a folder that is no absolute path: none
+        let h = hook(json!({ "hook_event_name": "SessionStart", "session_id": "a".repeat(201), "cwd": "relative/dir" })).unwrap();
+        assert_eq!((h.conversation, h.folder), (None, None));
+        let h = hook(json!({ "hook_event_name": "SessionStart", "session_id": "a\nb" })).unwrap();
+        assert_eq!(h.conversation, None);
+        // an unknown event is named back cut short
+        let e = hook(json!({ "hook_event_name": "y".repeat(500) })).unwrap_err();
+        assert!(e.len() < 300, "{e}");
     }
 }

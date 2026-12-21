@@ -18,6 +18,8 @@ mod alive;
 mod answer;
 mod args;
 mod auth;
+#[cfg(test)]
+mod conversation_tests;
 mod connect;
 mod hook;
 mod instructions;
@@ -26,7 +28,9 @@ mod prompts;
 mod tools;
 
 pub use connect::info_routes;
+pub use hook::publish as publish_hook_file;
 pub use hook::routes as hook_routes;
+pub(crate) use hook::{Client as HookClient, HOOK_FILE};
 
 /// Whether a tool's answer is masked as notes (see `news::answers_notes`), for the masking tests.
 #[cfg(test)]
@@ -130,25 +134,164 @@ pub fn tools_changed() {
 #[derive(Clone)]
 pub struct Conduit {
     tool_router: ToolRouter<Self>,
-    /// This connection's session in the AI panel, made with its first call; shared by every
-    /// copy of the handler, and ended when the last goes (the connection closed).
+    /// This connection's conversations, each a session in the AI panel, made with its first
+    /// call; shared by every copy of the handler, and ended when the last goes (the connection
+    /// closed).
     session: Arc<SessionSlot>,
 }
 
+/// A connection's conversations. Most clients run one conversation per connection (Claude Code,
+/// Codex, cursor-agent); some keep one connection for every chat (Claude Desktop, Cursor,
+/// Antigravity). Each conversation is a session of its own, named by its key (`chat`, see
+/// `panel::conversations`): a call that passes the key lands on it, one that passes none on the
+/// latest the connection switched to.
 #[derive(Default)]
 struct SessionSlot {
-    id: std::sync::Mutex<Option<String>>,
+    state: std::sync::Mutex<Slot>,
     /// Whether the client was asked which folder it works in (once per connection).
     asked_project: std::sync::atomic::AtomicBool,
 }
 
-/// The sessions a connection holds now: the rest, idle long enough, are ended (see
-/// `sessions::end_idle`).
-static HELD: Lazy<std::sync::Mutex<std::collections::HashSet<String>>> =
+#[derive(Default)]
+struct Slot {
+    /// Its conversations' sessions, in the order they came
+    held: Vec<String>,
+    /// The one a call without a key lands on: the latest named or started
+    current: Option<String>,
+    /// Its MCP session id and its client's process (the pid header), from its first call
+    mcp: Option<String>,
+    pid: Option<u32>,
+}
+
+/// How many connections hold each session now: one, but a resumed conversation may be named on
+/// a new connection while the old one is still closing. The rest, idle long enough, are ended
+/// (see `sessions::end_idle`).
+static HELD: Lazy<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
     Lazy::new(Default::default);
 
 pub fn held_sessions() -> std::collections::HashSet<String> {
-    HELD.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    HELD.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// Each connection's sessions, by its MCP session id: what the sweeps end when it goes.
+static OF_CONNECTION: Lazy<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>> =
+    Lazy::new(Default::default);
+
+/// The sessions connection `mcp` holds: every conversation on it, else (a connection kept from
+/// before Conduit restarted, not calling yet) the one it was tied to.
+pub(crate) fn sessions_of_connection(mcp: &str) -> Vec<String> {
+    let held = OF_CONNECTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(mcp)
+        .cloned()
+        .unwrap_or_default();
+    if !held.is_empty() {
+        return held;
+    }
+    panel::sessions::of_connection(mcp).into_iter().collect()
+}
+
+/// Sessions a connection is to let go of at its next call: the conversation ended (its client's
+/// hook said so), or Conduit ended an empty one and deleted it. A call without a key then lands
+/// on another of its conversations, or a new one, rather than being refused as if the user had
+/// ended it.
+static LET_GO: Lazy<std::sync::Mutex<std::collections::HashSet<String>>> =
+    Lazy::new(Default::default);
+
+pub(crate) fn let_go(session: &str) {
+    if HELD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(session)
+    {
+        LET_GO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session.to_string());
+    }
+}
+
+impl Slot {
+    /// `id` is one of this connection's conversations.
+    fn hold(&mut self, id: &str) {
+        if self.held.iter().any(|h| h == id) {
+            return;
+        }
+        self.held.push(id.to_string());
+        *HELD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.to_string())
+            .or_default() += 1;
+        if let Some(m) = &self.mcp {
+            OF_CONNECTION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(m.clone())
+                .or_default()
+                .push(id.to_string());
+        }
+    }
+
+    /// `id` is no longer this connection's; whether no connection holds it now.
+    fn release(&mut self, id: &str) -> bool {
+        self.held.retain(|h| h != id);
+        if let Some(m) = &self.mcp {
+            if let Some(v) = OF_CONNECTION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(m)
+            {
+                v.retain(|h| h != id);
+            }
+        }
+        if self.current.as_deref() == Some(id) {
+            self.current = self.held.last().cloned();
+        }
+        unhold(id)
+    }
+
+    /// Calls without a key land on `id` from now on; the connection is tied to it, so it carries
+    /// on in it after Conduit restarts.
+    fn switch(&mut self, id: &str) {
+        if self.current.as_deref() == Some(id) {
+            return;
+        }
+        self.current = Some(id.to_string());
+        if let Some(m) = &self.mcp {
+            panel::sessions::link_connection(m, id);
+            // the latest last (see `idle_conversations`)
+            if let Some(v) = OF_CONNECTION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(m)
+            {
+                v.retain(|h| h != id);
+                v.push(id.to_string());
+            }
+        }
+    }
+}
+
+/// One connection fewer holds `id`; whether none does now.
+fn unhold(id: &str) -> bool {
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    match held.get_mut(id) {
+        Some(n) if *n > 1 => {
+            *n -= 1;
+            false
+        }
+        Some(_) => {
+            held.remove(id);
+            true
+        }
+        None => true,
+    }
 }
 
 /// The sessions whose client is there now: held by a connection that made a call (unless its
@@ -157,14 +300,12 @@ pub fn held_sessions() -> std::collections::HashSet<String> {
 pub(crate) fn live_sessions() -> std::collections::HashSet<String> {
     let mut live = held_sessions();
     for mcp in alive::WATCHED.dropped() {
-        if let Some(s) = panel::sessions::of_connection(&mcp) {
+        for s in sessions_of_connection(&mcp) {
             live.remove(&s);
         }
     }
     for mcp in alive::WATCHED.streaming() {
-        if let Some(s) = panel::sessions::of_connection(&mcp) {
-            live.insert(s);
-        }
+        live.extend(sessions_of_connection(&mcp));
     }
     live
 }
@@ -172,6 +313,81 @@ pub(crate) fn live_sessions() -> std::collections::HashSet<String> {
 /// Close the connections whose client went away without closing them (see `alive`).
 pub async fn close_gone_connections() -> usize {
     alive::WATCHED.close_gone().await
+}
+
+/// End the sessions of the connections that keep no stream open and went quiet for
+/// `sessions::QUIET`: a client that only posts, killed, says nothing else. Each ends as quiet,
+/// leaving its line; one whose client calls again after all is taken back (`sessions::reopen`).
+/// The connection itself stays: a client that comes back finds it.
+pub async fn end_quiet_connections() -> usize {
+    let quiet = alive::WATCHED.quiet_at(std::time::Instant::now(), panel::sessions::QUIET);
+    if quiet.is_empty() {
+        return 0;
+    }
+    let sessions: Vec<String> = quiet
+        .iter()
+        .flat_map(|m| sessions_of_connection(m))
+        .collect();
+    tokio::task::spawn_blocking(move || end_quiet(&sessions))
+        .await
+        .unwrap_or(0)
+}
+
+/// End `sessions` as quiet (see [`end_quiet_connections`]): how many ended.
+fn end_quiet(sessions: &[String]) -> usize {
+    let mut ended = 0;
+    for s in sessions {
+        // a call still running (a long wait) is no quiet client; one another connection holds
+        // too (a conversation resumed elsewhere) is that one's to end
+        let shared = HELD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(s)
+            .is_some_and(|n| *n > 1);
+        if shared || panel::sessions::has_running_call(s) || panel::sessions::ended(s) {
+            continue;
+        }
+        match panel::sessions::end_as(s, panel::sessions::Ended::Quiet) {
+            Ok(true) => {
+                ended += 1;
+                // one that made no call is not kept: its connection starts anew if it calls
+                if !panel::sessions::exists(s) {
+                    let_go(s);
+                }
+            }
+            Ok(false) => {}
+            Err(e) => eprintln!("ai panel: quiet session {s} was not ended ({e})"),
+        }
+    }
+    ended
+}
+
+/// The conversations a connection carries besides its latest that made no call for `quiet`:
+/// let go (not ended), so a connection whose other chats went quiet is not taken for one that
+/// carries several (its calls without a key are its latest's again). One that calls again with
+/// its key is held again; one that never does ends at the idle limit, as any session no
+/// connection holds (`sessions::end_idle`).
+pub fn let_go_idle_conversations(quiet: std::time::Duration) -> usize {
+    let since = (chrono::Utc::now() - chrono::Duration::from_std(quiet).unwrap_or_default())
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let others: Vec<String> = OF_CONNECTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|v| v.len() > 1)
+        .flat_map(|v| v[..v.len() - 1].to_vec())
+        .collect();
+    let mut n = 0;
+    for s in others {
+        if panel::sessions::has_running_call(&s) {
+            continue;
+        }
+        if panel::sessions::last_active_at(&s).is_none_or(|at| at < since) {
+            let_go(&s);
+            n += 1;
+        }
+    }
+    n
 }
 
 /// The sessions whose connection Conduit is closing because their client went away: they end
@@ -185,18 +401,29 @@ fn mark_gone(session: &str) {
         .insert(session.to_string());
 }
 
-/// The connection went: its session ends, unless Conduit is
+/// The connection went: each of its sessions no other connection holds ends, unless Conduit is
 /// quitting, when it waits for its assistant to come back.
 impl Drop for SessionSlot {
     fn drop(&mut self) {
-        if let Some(s) = self.id.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            HELD.lock().unwrap_or_else(|e| e.into_inner()).remove(&s);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let held = std::mem::take(&mut st.held);
+        if let Some(m) = &st.mcp {
+            OF_CONNECTION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(m);
+        }
+        for s in held {
+            let gone = GONE.lock().unwrap_or_else(|e| e.into_inner()).remove(&s);
+            if !unhold(&s) {
+                continue;
+            }
+            LET_GO.lock().unwrap_or_else(|e| e.into_inner()).remove(&s);
             // what it was told once is told again to whatever comes back, and not kept meanwhile
             instructions::forget(&s);
             tools::briefing::forget(&s);
-            let gone = GONE.lock().unwrap_or_else(|e| e.into_inner()).remove(&s);
             if panel::sessions::quitting() {
-                return;
+                continue;
             }
             let why = if gone {
                 panel::sessions::Ended::Gone
@@ -208,6 +435,38 @@ impl Drop for SessionSlot {
             }
         }
     }
+}
+
+/// What a call says of the conversation it is in: the key it names (`chat`), and whether it is
+/// a briefing (one without a key may start a conversation), asking again (`again`).
+#[derive(Debug, Default)]
+struct Route {
+    chat: Option<String>,
+    briefing: bool,
+    again: bool,
+}
+
+/// What a tool may know of the conversation its call is in (see [`this_call`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ThisCall {
+    /// The conversation's key
+    pub chat: Option<String>,
+    /// How many conversations the connection carries
+    pub conversations: usize,
+    /// The call named no conversation on a connection that carries several: it was made in the
+    /// latest one, and nothing of a conversation's own (its task, its news) is assumed
+    pub unnamed: bool,
+    /// A key it named that is no conversation of its token's
+    pub unknown: Option<String>,
+}
+
+tokio::task_local! {
+    static CALL: ThisCall;
+}
+
+/// The conversation the running call is in, as its connection told it apart.
+pub(crate) fn this_call() -> ThisCall {
+    CALL.try_with(Clone::clone).unwrap_or_default()
 }
 
 /// What each connection said when it connected, kept in the AI panel's store: after Conduit
@@ -282,63 +541,240 @@ impl rmcp::transport::streamable_http_server::session::store::SessionStore for K
 }
 
 impl Conduit {
-    /// This connection's session: made with its first call, named after the client; the one it
-    /// was before, when it comes back after Conduit restarted (`mcp`: its connection's id), or
-    /// when its client process (`pid`, see [`client_pid`]) connects anew while its session is
-    /// held by no connection: the same process, so the same session. One Conduit ended on its own
-    /// while this connection still holds it is taken back (see `sessions::reopen`).
-    fn session(
+    /// The session a call lands on, and what the tool may know of its conversation.
+    ///
+    /// A connection's first call makes its first session, named after the client: the one it was
+    /// before, when it comes back after Conduit restarted (`mcp`: its connection's id), or when
+    /// its client process (`pid`, see [`client_pid`]) connects anew while its session is held by
+    /// no connection: the same process, so the same session. Then:
+    /// - a call naming a conversation's key (`chat`) lands on that conversation's session; a key a
+    ///   hook gave and no session took yet goes to the latest session when it has no key (or its
+    ///   conversation was cleared, and this key is what came after), else to a new one;
+    /// - a briefing naming none is a new conversation when the latest already has a key (a chat
+    ///   of an app that keeps one connection for all), unless it asks again (`again`) or the
+    ///   connection is one process's (`pid`: one conversation at a time); never one conversation's
+    ///   rules, task or news handed to another;
+    /// - any other call lands on the latest.
+    ///
+    /// One Conduit ended on its own while this connection holds it is taken back (see
+    /// `sessions::reopen`).
+    fn resolve(
         &self,
         client: &str,
         who: &panel::rules::TokenIdentity,
         mcp: Option<&str>,
         pid: Option<u32>,
-    ) -> Option<String> {
-        let mut s = self.session.id.lock().unwrap_or_else(|e| e.into_inner());
-        if s.is_none() {
-            let before = mcp.and_then(panel::sessions::of_connection).or_else(|| {
-                pid.and_then(|p| {
-                    panel::sessions::of_client(p, who.token_id.as_deref(), &held_sessions())
+        route: &Route,
+    ) -> (Option<String>, ThisCall) {
+        let token = who.token_id.as_deref();
+        let mut st = self.session.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.mcp.is_none() {
+            st.mcp = mcp.map(str::to_string);
+        }
+        if st.pid.is_none() {
+            st.pid = pid;
+        }
+        // what this connection is to let go of: a conversation its client ended, an empty
+        // session Conduit deleted
+        let gone: Vec<String> = {
+            let mut l = LET_GO.lock().unwrap_or_else(|e| e.into_inner());
+            st.held.iter().filter(|h| l.remove(*h)).cloned().collect()
+        };
+        for g in gone {
+            if st.release(&g) {
+                instructions::forget(&g);
+                tools::briefing::forget(&g);
+            }
+        }
+        if st.current.is_none() {
+            // its first call (or each conversation it held was let go)
+            let before = if st.held.is_empty() {
+                mcp.and_then(panel::sessions::of_connection).or_else(|| {
+                    pid.and_then(|p| panel::sessions::of_client(p, token, &held_sessions()))
                 })
-            });
+            } else {
+                None
+            };
             let id = match before {
                 Some(id) => {
                     eprintln!("ai panel: session {id} carries on");
                     Ok(id)
                 }
-                None => {
-                    panel::sessions::start(client, who.token_id.as_deref(), who.agent.as_deref())
-                }
+                None => panel::sessions::start(client, token, who.agent.as_deref()),
             };
             match id {
                 Ok(id) => {
-                    if let Some(m) = mcp {
-                        panel::sessions::link_connection(m, &id);
-                    }
                     if let Some(p) = pid {
                         panel::sessions::set_client_pid(&id, p);
                     }
-                    HELD.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(id.clone());
-                    *s = Some(id);
+                    st.hold(&id);
+                    st.current = Some(id.clone());
+                    if let Some(m) = mcp {
+                        panel::sessions::link_connection(m, &id);
+                    }
                 }
-                Err(e) => eprintln!("ai panel: a session could not be started ({e})"),
+                Err(e) => {
+                    eprintln!("ai panel: a session could not be started ({e})");
+                    return (None, ThisCall::default());
+                }
             }
-        } else if let Some(id) = s.as_deref() {
+        } else if let Some(id) = st.current.as_deref() {
             if !client.is_empty() {
                 panel::sessions::set_client(id, client);
             }
-            panel::sessions::reopen(id);
         }
-        s.clone()
+        let mut call = ThisCall::default();
+        let named = route.chat.as_deref().and_then(|k| {
+            let c = panel::conversations::by_key(k, token);
+            if c.is_none() {
+                call.unknown = Some(panel::clip(k, 20));
+            }
+            c
+        });
+        if let Some(conv) = &named {
+            let target = match &conv.session {
+                Some(s) => {
+                    st.hold(s);
+                    // a conversation its client ended, resumed: taken back by its key
+                    panel::sessions::reopen_resumed(s);
+                    Some(s.clone())
+                }
+                None => self.bind(&mut st, conv, client, who),
+            };
+            if let Some(t) = target {
+                if let Some(f) = &conv.folder {
+                    panel::sessions::give_project(&t, f);
+                }
+                let before = st.current.clone();
+                st.switch(&t);
+                // the session this call's connection made before naming its conversation (a
+                // resumed one, named on a new connection): empty, it is no conversation of its own
+                if let Some(b) = before.filter(|b| *b != t) {
+                    if panel::conversations::chat_of(&b).is_none()
+                        && panel::sessions::call_count(&b) == 0
+                        && !panel::sessions::has_running_call(&b)
+                        && st.release(&b)
+                    {
+                        instructions::forget(&b);
+                        tools::briefing::forget(&b);
+                        let _ = panel::sessions::end_as(&b, panel::sessions::Ended::Closed);
+                    }
+                }
+            }
+        } else if route.briefing {
+            if let Some(cur) = st.current.clone() {
+                match panel::conversations::chat_of(&cur) {
+                    None => {
+                        if let Err(e) = panel::conversations::start_for(&cur, token) {
+                            eprintln!("ai panel: session {cur} got no conversation key ({e})");
+                        }
+                    }
+                    // one process (the pid header), or Claude Code: one conversation at a time;
+                    // `again` from the one conversation there is (with several, which one asks
+                    // is not known: a new one, told everything again)
+                    Some(_)
+                        if st.pid.is_some()
+                            || panel::sessions::client_name(client) == "Claude Code"
+                            || (route.again && st.held.len() == 1) => {}
+                    Some(_) => {
+                        if let Some(n) = self.new_conversation(&mut st, client, who) {
+                            if let Err(e) = panel::conversations::start_for(&n, token) {
+                                eprintln!("ai panel: session {n} got no conversation key ({e})");
+                            }
+                            st.switch(&n);
+                        }
+                    }
+                }
+            }
+        }
+        let session = st.current.clone();
+        if let Some(s) = session.as_deref() {
+            panel::sessions::reopen(s);
+            call.chat = panel::conversations::chat_of(s);
+        }
+        call.conversations = st.held.len();
+        call.unnamed = st.held.len() > 1 && named.is_none() && !route.briefing;
+        (session, call)
     }
 
-    /// Who is calling: the token's identity (its agent) and this connection's session.
+    /// The session conversation `conv` (a key its hook gave, no session took yet) is from now on:
+    /// the latest one, when it has no key yet, or when this conversation is what came after a
+    /// /clear of it (one client process: the same session goes on, told its rules again); else a
+    /// new one.
+    fn bind(
+        &self,
+        st: &mut Slot,
+        conv: &panel::conversations::Conversation,
+        client: &str,
+        who: &panel::rules::TokenIdentity,
+    ) -> Option<String> {
+        let cur = st.current.clone()?;
+        let had = panel::conversations::chat_of(&cur);
+        let cleared = had
+            .as_deref()
+            .and_then(|k| panel::conversations::by_key(k, who.token_id.as_deref()))
+            .is_some_and(|c| c.ended.as_deref() == Some("clear"));
+        // what came after a /clear: of the latest when it said so, or when it is the only one
+        let target = if had.is_none()
+            || cleared
+            || (conv.started_by == "clear" && st.held.len() == 1)
+        {
+            if had.is_some() {
+                instructions::forget(&cur);
+                tools::briefing::forget(&cur);
+            }
+            cur
+        } else {
+            self.new_conversation(st, client, who)?
+        };
+        if let Err(e) = panel::conversations::bind(&conv.key, &target) {
+            eprintln!(
+                "ai panel: conversation {} was not tied to session {target} ({e})",
+                conv.key
+            );
+        }
+        Some(target)
+    }
+
+    /// A new session on this connection, for a conversation that joins it: in the project of the
+    /// latest (the folder is the connection's), of the same client process.
+    fn new_conversation(
+        &self,
+        st: &mut Slot,
+        client: &str,
+        who: &panel::rules::TokenIdentity,
+    ) -> Option<String> {
+        let id = match panel::sessions::start(client, who.token_id.as_deref(), who.agent.as_deref())
+        {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("ai panel: a session for a new conversation could not be started ({e})");
+                return None;
+            }
+        };
+        if let Some(cur) = st.current.as_deref() {
+            if let (Some(name), path) = panel::sessions::project_of(cur) {
+                panel::sessions::set_project(&id, &name, path.as_deref());
+            }
+        }
+        if let Some(p) = st.pid {
+            panel::sessions::set_client_pid(&id, p);
+        }
+        st.hold(&id);
+        eprintln!(
+            "ai panel: session {id} is a new conversation on a connection that carries {}",
+            st.held.len()
+        );
+        Some(id)
+    }
+
+    /// Who is calling: the token's identity (its agent), the session the call lands on, and what
+    /// the tool may know of its conversation.
     fn caller(
         &self,
         context: &rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> (panel::rules::TokenIdentity, Option<String>) {
+        route: &Route,
+    ) -> (panel::rules::TokenIdentity, Option<String>, ThisCall) {
         let who = context
             .extensions
             .get::<axum::http::request::Parts>()
@@ -359,8 +795,8 @@ impl Conduit {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         let pid = parts.and_then(|p| client_pid(&p.headers));
-        let session = self.session(client.trim(), &who, mcp.as_deref(), pid);
-        (who, session)
+        let (session, call) = self.resolve(client.trim(), &who, mcp.as_deref(), pid, route);
+        (who, session, call)
     }
 
     /// The identity, and the session if this connection has one already: for what is no call of
@@ -376,9 +812,10 @@ impl Conduit {
             .unwrap_or_default();
         let session = self
             .session
-            .id
+            .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .current
             .clone();
         (who, session)
     }
@@ -428,6 +865,18 @@ impl Conduit {
             }
         }
     }
+}
+
+/// What a call that named no conversation is told on a connection that carries several.
+fn unnamed_note(this: &ThisCall) -> String {
+    let mut note = format!(
+        "Conduit: this connection carries {} conversations and this call named none, so it went to the latest one, and nothing of a conversation's own (its task, its news) was assumed. Pass `chat` (the key your briefing gave you, C12) with each call.",
+        this.conversations
+    );
+    if let Some(k) = &this.unknown {
+        note.push_str(&format!(" {k} is no conversation Conduit gave: call briefing without chat for one."));
+    }
+    note
 }
 
 /// A client as it calls itself, with its version (`Claude Code 2.1.283`): the version once,
@@ -567,7 +1016,7 @@ impl ServerHandler for Conduit {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, McpError> {
-        let (who, session) = self.caller(&context);
+        let (who, session, _) = self.caller(&context, &Route::default());
         if let Some(s) = session {
             LISTENERS
                 .lock()
@@ -590,9 +1039,30 @@ impl ServerHandler for Conduit {
         mut request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
-        let (who, session) = self.caller(&context);
-        self.note_project(&context, session.as_deref()).await;
         let tool = request.name.to_string();
+        // the conversation the call names by its key: briefing takes `chat` as its own field;
+        // any other tool has it taken out before its arguments are checked
+        let briefing = tool == "briefing";
+        let chat = request.arguments.as_mut().and_then(|a| {
+            let v = if briefing {
+                a.get("chat").cloned()
+            } else {
+                a.remove("chat")
+            };
+            v.and_then(|v| v.as_str().map(str::to_string))
+        });
+        let again = briefing
+            && request
+                .arguments
+                .as_ref()
+                .is_some_and(|a| a.get("again") == Some(&Value::Bool(true)));
+        let route = Route {
+            chat,
+            briefing,
+            again,
+        };
+        let (who, session, this) = self.caller(&context, &route);
+        self.note_project(&context, session.as_deref()).await;
         // what clients add that is no parameter (`_meta`, a dummy): out before the record, the
         // check and the tool alike
         if let (Some(t), Some(a)) = (self.tool_router.get(&tool), request.arguments.as_mut()) {
@@ -639,13 +1109,16 @@ impl ServerHandler for Conduit {
         };
         let started = std::time::Instant::now();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let (mut out, said) = panel::CURRENT
+        let (mut out, said) = CALL
             .scope(
-                actor,
-                panel::SUMMARY.scope(std::cell::RefCell::new(None), async {
-                    let out = self.tool_router.call(tcc).await;
-                    (out, panel::SUMMARY.with(|s| s.borrow().clone()))
-                }),
+                this.clone(),
+                panel::CURRENT.scope(
+                    actor,
+                    panel::SUMMARY.scope(std::cell::RefCell::new(None), async {
+                        let out = self.tool_router.call(tcc).await;
+                        (out, panel::SUMMARY.with(|s| s.borrow().clone()))
+                    }),
+                ),
             )
             .await;
         let ms = started.elapsed().as_millis();
@@ -668,16 +1141,22 @@ impl ServerHandler for Conduit {
                     mask::mask_for_ai(v)
                 });
             }
-            // what the user answered in the inbox meanwhile comes with this answer, so the
-            // assistant need not sit waiting for it
-            if let Some(news) = session.as_deref().and_then(|s| inbox_news(s, &tool)) {
-                r.content
-                    .push(ContentBlock::text(mask::mask_notes_text_for_ai(&news)));
-            }
-            // tasks that need a look: told once a session, for the assistant to ask about
-            if let Some(news) = session.as_deref().and_then(|s| attention_news(s, &tool)) {
-                r.content
-                    .push(ContentBlock::text(mask::mask_notes_text_for_ai(&news)));
+            // a call that named no conversation on a connection that carries several: what is
+            // a conversation's own (its news) is not told, and the assistant is asked for its key
+            if this.unnamed {
+                r.content.push(ContentBlock::text(unnamed_note(&this)));
+            } else {
+                // what the user answered in the inbox meanwhile comes with this answer, so the
+                // assistant need not sit waiting for it
+                if let Some(news) = session.as_deref().and_then(|s| inbox_news(s, &tool)) {
+                    r.content
+                        .push(ContentBlock::text(mask::mask_notes_text_for_ai(&news)));
+                }
+                // tasks that need a look: told once a session, for the assistant to ask about
+                if let Some(news) = session.as_deref().and_then(|s| attention_news(s, &tool)) {
+                    r.content
+                        .push(ContentBlock::text(mask::mask_notes_text_for_ai(&news)));
+                }
             }
         }
         match &out {
@@ -812,7 +1291,7 @@ impl ServerHandler for Conduit {
         request: rmcp::model::GetPromptRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::GetPromptResponse, McpError> {
-        let (who, session) = self.caller(&context);
+        let (who, session, this) = self.caller(&context, &Route::default());
         self.note_project(&context, session.as_deref()).await;
         let what = format!("prompt {}", request.name);
         let record = |ok: bool, summary: &str, text: &str| {
@@ -862,7 +1341,8 @@ impl ServerHandler for Conduit {
                 .and_then(|t| t.as_str())
                 .map(str::trim)
                 .filter(|t| !t.is_empty());
-            match continue_prompt(task, session.as_deref()) {
+            // on a connection that carries several conversations, which one asked is not known
+            match continue_prompt(task, session.as_deref().filter(|_| this.conversations < 2)) {
                 Ok(text) => text,
                 Err(why) => {
                     record(false, &why, &why);

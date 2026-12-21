@@ -31,13 +31,14 @@ Conduit's MCP endpoint, on the same machine.
 2. Conduit must be open for the tools to answer. When it is closed, the MCP server shows as
    unreachable; nothing needs to be set up again.
 3. If a `conduit` server was added before, run `claude mcp remove conduit` first.
-   Conduit speaks MCP with sessions (protocol versions before 2026-07-28): one connection is one
-   session, which tasks and Activity are kept by. A client that offers the newer,
+   Conduit speaks MCP with sessions (protocol versions before 2026-07-28): a connection carries one
+   conversation of the assistant's, or several (see "Conversations" below), each a session, which
+   tasks and Activity are kept by. A client that offers the newer,
    session-less protocol first (Claude Code does) falls back to it on its own; one that speaks only
    the newer protocol cannot connect yet.
 4. A token made in **Rules → Tokens** can be for one agent: a connection with it acts as that
    agent and may use only that agent's tools. Conduit keeps only its hash; it is shown once.
-5. After Conduit is updated, reconnect the client (in Claude Code: `/mcp`). A client reads the
+5. After Conduit is updated, reconnect Conduit in the client (in Claude Code: `/mcp`). A client reads the
    tools when it connects, so until then it does not know the fields a new version added.
 
 **What a session is given.** The server instructions are kept under 1,900 characters (Claude Code
@@ -72,10 +73,12 @@ an object its last fields, a text its end), `truncated: true` says so, and `shor
 part cut with what is left (`"rows": "40 of 900 items"`). Ask for less, or page on where a tool
 can. Tools with their own limit (`logs_read`, `config_read`, `db_read`) keep it.
 
-Each connection is a **session** (AI panel → Sessions): every call it makes, and every prompt it
+Each conversation is a **session** (AI panel → Sessions): every call it makes, and every prompt it
 takes, is recorded there, as the assistant saw it (masked). It ends when the client closes the
-connection, after 8 hours with no call, when Conduit quits, or when the user ends or deletes it,
-or replaces or revokes the token it was made with; after that its tools refuse. With no call for
+connection, when its client's hook says the conversation ended, after 8 hours with no call (30
+minutes for a client that keeps no stream open, see "What counts as gone"), when Conduit quits, or
+when the user ends or deletes it, or replaces or revokes the token it was made with; after that
+its tools refuse. With no call for
 30 minutes it shows as idle. A connection that made no call (a client looking at the tools beside
 the one it works in) is not listed, and not kept once it ends. A session is named by what it
 worked on: the tasks it wrote and their topic (`T39 · claim`), else its topic, else its project or
@@ -278,39 +281,112 @@ a `briefing` with another topic lets it go. From then on `task_update` and `get`
 mean that task, `task_add` and `note_add` without a topic go in its topic, and what needs a look
 is that topic's. Sessions shows it.
 
+**Conversations.** Most clients run one conversation per connection (Claude Code, Codex,
+cursor-agent); some keep one connection for every chat (Claude Desktop, Cursor, Antigravity).
+Each conversation is a session of its own, named by a short key, `chat` (`C12`): its first
+`briefing` gives one (`chat`, and once how to use it, `chatHow`), or its client's hook named the
+conversation first (by the client's own id) and the hook's lines give the key. The assistant
+passes the key with its later briefings, and, on a connection that carries several conversations,
+with every call (any tool takes `chat`; the briefing says when). So each conversation gets the
+rules with its first briefing, its own task and its own inbox news.
+
+- A briefing without a key, when the connection's latest conversation already has one, is a new
+  conversation (with the rules again), unless the connection is one process's (the pid header)
+  or Claude Code's (one conversation at a time), or it asks `again` and the connection carries
+  only that one. Nothing of one conversation is handed to another.
+- A conversation of a connection that carries several, other than its latest, that made no call
+  for 30 minutes is let go (not ended): the connection's calls without a key are its latest's
+  again. It comes back with its key; one that never does ends at the 8-hour idle limit.
+- A call without a key on a connection that carries several lands on the latest; nothing of a
+  conversation's own is assumed for it (`get` and `task_update` without a number ask for one, its
+  news waits), and the answer says to pass `chat`.
+- A key a hook gave that no session took yet goes to the latest session when it has none, or when
+  it is what came after a `/clear` of that conversation (its hook said it was cleared, or it is the
+  connection's only one: the same session goes on, told its rules again); else to a new session. A conversation its client ended is taken back by its key (a
+  resumed chat), never by a call without it.
+- A client with no MCP roots (Codex, cursor-agent) gets its project from the folder its hook named
+  (Cursor's workspace root, Antigravity's workspace, else the working folder), or from `briefing`'s
+  `folder`.
+
 **What a hook can ask.** Two routes take the MCP token (`Authorization: Bearer …`, as the
-assistant's connection does) instead of the window's session key; like every route, loopback only
-and never from a web page:
+assistant's connection does, an agent's included: the hook then touches that token's sessions), or
+the hook token Conduit writes for its hook helper (below, good for these two routes alone, as the
+default token), instead of the window's session key; like every route, loopback only and never
+from a web page:
 
 - `GET /api/ai/now?cwd=<folder>` (or `project=<name>`; `topic=` narrows the others; `source=`
   startup, resume, clear or compact; `format=text` for the lines alone): what the project's
   assistant is on now. The task its latest session was on (picked, else the last it wrote that is
   still in progress), its next step, its latest log line (where a session was cut off), and up to
-  four other tasks in progress of its topic, in a few lines. Nothing when nothing is in progress.
-- `POST /api/ai/event?format=text` with Claude Code's hook input as it comes
-  (`hook_event_name`, `cwd`, `source` / `trigger` / `reason`) and the header
-  `X-Conduit-Client-Pid` (Claude Code's pid): **SessionStart** ends the project's open sessions
-  whose client is gone for good, each with its line, and answers with `now`; with `source:
-  compact` or `clear` the session going on gets a line and its next briefing gives the rules
-  again. **PreCompact** notes the compact on the session's task. **SessionEnd** notes that Claude
-  Code exited, unless the session wrapped up. The line says why in Conduit's words (`/compact`,
-  `auto`, `Claude Code exited`…; any other value is `other`).
+  four other tasks in progress of its topic, in a few lines, after a first line saying to call
+  `briefing`.
+- `POST /api/ai/event` (`format=text` for the lines alone; `client=` claude-code, codex, cursor
+  or antigravity, else told by the input's shape) with the client's hook input as it comes, read
+  in one place whatever the client: Claude Code's and Codex's (`hook_event_name`, `session_id`,
+  `cwd`, `source` / `trigger` / `reason`), Cursor's (`sessionStart`, `preCompact`, `sessionEnd`;
+  `conversation_id`, `workspace_roots`) and Antigravity's (`hookEventName`, `conversationId`,
+  `workspacePaths`), and the header `X-Conduit-Client-Pid` when the client names its process
+  (Claude Code's `CLAUDE_PID`; the hook helper names its parent process otherwise, past a
+`sh -c`). **SessionStart** (`sessionStart`) names the conversation (its
+  key, `chat`), ends the project's open sessions whose client is gone for good, each with its
+  line, and answers with `now`: first `Conduit: call briefing first, with chat: "C12"`; after a
+  compact or a clear (`source: compact`, `clear`), `Conduit: your context was compacted: call
+  briefing with again: true and chat: "C12" to get its rules back`, the session going on gets a
+  line, and its next briefing gives the rules again. **PreCompact** and **PostCompact** note the
+  compact on the session's task (once). **SessionEnd** notes that the client exited, unless the
+  session wrapped up, and ends the conversation's session (a `/clear` instead: the conversation
+  goes on under the key the next start gives). The line says why in Conduit's words (`/compact`,
+  `auto`, `Codex exited`, `Cursor ended the session: aborted`…; any other value is `other`).
 
-**Which session a hook is about.** A hook names Claude Code's process (its pid); the connection
-names the same process when the `conduit` MCP server has the script as its headers helper (below),
-on every request. A hook goes to the sessions of its own token in its project's folder (the root
-the client gave), never one the user paused, and lands on the one of that process. With no
-process to go by (no headers helper), it lands only on the one session of the folder still going;
-with several, it notes nothing (the server log says why) rather than guess.
+**Which session a hook is about.** A hook goes to the sessions of its own token, never one the
+user paused. First the conversation it names: the session that conversation's briefing tied to
+its key, that one and no other. Else the process: a hook names Claude Code's process (its pid),
+and the connection names the same process when the `conduit` MCP server has a headers helper
+(below), on every request; it lands on the session of that process in its project's folder. With
+neither to go by, it lands only on the one session of the folder still going; with several, it
+notes nothing (the server log says why) rather than guess.
 
 **What counts as gone.** A session ends without its client saying so only when that is certain:
 the Claude Code process its connection named no longer runs (checked when a new session starts in
 the project), or its stream to Conduit dropped and 45 seconds passed with nothing heard (the
-connection is closed, the session ends as gone). A client that keeps no stream open, or has not
-called since Conduit restarted, is left to the 8-hour idle limit. The same process connecting
+connection is closed, the session ends as gone). A client that keeps no stream open (one that
+only posts) cannot be told gone that way: once nothing came from it for 30 minutes and no call of
+it is running, its sessions end as quiet (each with its line) and are no longer shown connected;
+the connection stays, and a client that calls again after all is taken back in the same session.
+A client that has not called since Conduit restarted is left to the 8-hour idle limit. The same
+process connecting
 anew (after a restart, a reconnect) carries on in its session. A session Conduit ended on its own
 whose client calls again is taken back, and carries on after the next restart of Conduit as any
 other; one the user ended refuses.
+
+**The hook helper.** Conduit carries its own hook helper, in the app itself (nothing to install:
+no shell, `jq` or `curl`): `/Applications/conduit.app/Contents/MacOS/conduit-app hook --client
+<claude-code|codex|cursor|antigravity>` (the development server: `serve hook …`). It reads the
+hook's input on stdin, hands it to `/api/ai/event`, and prints the answer as the client takes it:
+plain lines for Claude Code and Codex, `{"additional_context": …}` for Cursor, `{"injectSteps":
+[{"systemMessage": {"systemMessage": …}}]}` for Antigravity (a JSON object always for those two,
+`{}` when there is nothing to say). Conduit not running, or anything wrong: it prints nothing
+(or `{}`) and exits 0, within four seconds. It finds Conduit and the token, in this order:
+`CONDUIT_HOOK_URL` and `CONDUIT_HOOK_TOKEN`; the client's own setting of its `conduit` MCP server
+(`~/.claude.json`; `$CODEX_HOME/config.toml` with the token from the variable it names;
+`.cursor/mcp.json` of the workspace, then `~/.cursor/mcp.json`; `.agents/mcp_config.json` of the
+workspace, then `~/.gemini/config/mcp_config.json`); else `conduit-hook.json`, which the running
+Conduit writes beside its settings (`CONDUIT_HOME`, or the app's folder: its port and the hook
+token, owner-only). Only a loopback address is ever called; the token is never printed. `conduit-app
+headers` prints the client process as a headers helper does (`{"X-Conduit-Client-Pid": …}`).
+
+The hooks each client runs it for (user scope; merge into what is there, never replace it):
+
+| Client | File | Events |
+|---|---|---|
+| Claude Code | `~/.claude/settings.json` | `SessionStart` (matcher `startup\|resume\|clear\|compact`), `PreCompact`, `SessionEnd` |
+| Codex | `~/.codex/hooks.json` | `SessionStart`, `PreCompact`, `PostCompact`, `SessionEnd` |
+| Cursor | `~/.cursor/hooks.json` (`"version": 1`) | `sessionStart`, `preCompact`, `sessionEnd` |
+| Antigravity | `~/.gemini/config/hooks.json` (`"conduit": {…}`) | `SessionStart` (it has no compact, clear or end hook) |
+
+Each as `{"type": "command", "command": "/Applications/conduit.app/Contents/MacOS/conduit-app hook
+--client codex", "timeout": 5}` (Cursor and Antigravity: `{"command": …}`). Claude Desktop has no
+hooks: its conversations get their key from their first briefing.
 
 **Claude Code hooks.** [`scripts/claude-code/conduit-hook.sh`](../scripts/claude-code/conduit-hook.sh)
 (Conduit ships it: **Add to Claude Code** puts it at `~/.claude/hooks/conduit-hook.sh`, or
@@ -318,7 +394,9 @@ other; one the user ended refuses.
 `conduit` (`~/.claude.json`; never printed, never passed on the command line), sends the hook's
 input to `/api/ai/event` with Claude Code's pid (`CLAUDE_PID`), and prints what comes back: a
 few lines at SessionStart, nothing otherwise. Conduit not running (or the token wrong), it prints
-nothing and exits 0 at once; it never takes more than four seconds. Conduit installs only the
+nothing and exits 0 at once; it never takes more than four seconds. It keeps working as it is
+(installs from before the hook helper need nothing new); the hook helper above does the same
+without a shell script. Conduit installs only the
 script, never the hooks: they stay your choice. To use them, add them to
 `~/.claude/settings.json`:
 

@@ -224,6 +224,11 @@ fn port_taken_dialog(app: &AppHandle, port: u16) {
 }
 
 fn main() {
+    // run by an assistant client as its hook or headers helper: that, and no window
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = conduit_tauri::hook_cli::dispatch(&args) {
+        std::process::exit(code);
+    }
     let mut builder = tauri::Builder::default();
     // One Conduit at a time: a second launch brings the open window forward and exits, so two
     // windows never overwrite each other's settings. Not in development, so `tauri dev` is not
