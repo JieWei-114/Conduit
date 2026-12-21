@@ -198,9 +198,6 @@ pub struct HandoffEntry {
     pub text: String,
 }
 
-/// The kinds a handoff line is.
-pub const HANDOFF_KINDS: &[&str] = &["note", "interrupted", "compact", "cleared", "ended"];
-
 /// How many of its latest lines a task carries (the rest: `handoff_lines` says how many).
 pub const HANDOFF_SHOWN: usize = 5;
 

@@ -12,7 +12,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
-export const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 export const SERVE = join(REPO, 'src-tauri/target/debug/serve');
 
 /** Whether `port` can be listened on (loopback). */
@@ -303,7 +303,7 @@ export async function startConduit({ files = {}, env = {} } = {}) {
 
 /** Resolves once the page's stream to `path` (on the `/api/streams` WebSocket) answers 200, with
  *  the channel's number. Set up before the page opens the stream. */
-export function streamOpened(page, path) {
+function streamOpened(page, path) {
   return new Promise((resolve) => {
     page.on('websocket', (ws) => {
       if (!ws.url().endsWith('/api/streams')) return;

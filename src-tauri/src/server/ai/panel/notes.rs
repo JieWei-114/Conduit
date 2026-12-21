@@ -229,25 +229,6 @@ pub fn list(f: &Filter) -> Result<Vec<Note>, String> {
     })
 }
 
-/// How many questions are open in `topic` (every topic when None): the briefing says so, and the
-/// assistant reads them when the work calls for it.
-pub fn open_questions(topic: Option<&str>) -> Result<i64, String> {
-    db::with(|c| {
-        match topic.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(t) => c.query_row(
-            "SELECT count(*) FROM notes n JOIN topics p ON p.id = n.topic_id WHERE n.kind = 'question' AND n.answered_at IS NULL AND n.hidden = 0 AND p.name = ?1 COLLATE NOCASE",
-            [t],
-            |r| r.get(0),
-        ),
-        None => c.query_row(
-            "SELECT count(*) FROM notes WHERE kind = 'question' AND answered_at IS NULL AND hidden = 0",
-            [],
-            |r| r.get(0),
-        ),
-    }
-    })
-}
-
 /// How many of each kind there are (of `topic`, when given), and how many questions are open:
 /// what the briefing says instead of giving them.
 pub fn counts(topic: Option<&str>) -> Result<Value, String> {
@@ -1691,7 +1672,6 @@ mod tests {
             &Actor::You,
         );
         assert_eq!((q.short.as_str(), q.status.as_str()), ("N1", "open"));
-        assert_eq!(open_questions(Some("deploy")).unwrap(), 1);
         assert!(
             update(&q.short, &ch(json!({ "status": "answered" })), &Actor::You)
                 .unwrap_err()

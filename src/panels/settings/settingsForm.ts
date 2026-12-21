@@ -1,5 +1,5 @@
 /** The lowest port Settings takes: the ones below need administrator rights (as the server says). */
-export const MIN_PORT = 1024;
+const MIN_PORT = 1024;
 
 /** Why a typed port cannot be saved, or '' when it can; empty is the default. */
 export function portProblem(v: string, what: string): string {

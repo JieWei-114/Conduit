@@ -31,7 +31,7 @@ export function csvFile(rows: Record<string, unknown>[], cols: string[]): string
 }
 
 /** The times a query may be given, in seconds, as the server keeps them. */
-export const TIMEOUT_MIN_S = 1;
+const TIMEOUT_MIN_S = 1;
 export const TIMEOUT_MAX_S = 1800;
 export const TIMEOUT_DEFAULT_S = 60;
 
@@ -45,7 +45,7 @@ export function timeoutProblem(t: string): string | null {
 }
 
 /** The drivers the panel knows. */
-export const DRIVERS = ['postgres', 'mysql', 'mongodb', 'clickhouse'] as const;
+const DRIVERS = ['postgres', 'mysql', 'mongodb', 'clickhouse'] as const;
 export type Driver = (typeof DRIVERS)[number];
 
 /** A tab's form as saved in the browser, made safe to draw: a field missing or of the wrong

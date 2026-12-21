@@ -2687,7 +2687,7 @@ const MESSAGE_MARK = /^──── message (\d+)(?: of \d+)? ────$/m;
 
 /** A decoded answer as its messages: one for a unary call, each of a stream apart (its JSON
  *  parsed when it is JSON), so a stream reads as a tree per message too. */
-export function messagesOf(decoded: string): { n: number; text: string; parsed: unknown }[] {
+function messagesOf(decoded: string): { n: number; text: string; parsed: unknown }[] {
   if (!MESSAGE_MARK.test(decoded)) return [{ n: 1, text: decoded, parsed: parseBody(decoded) }];
   const parts = decoded.split(/^──── message (\d+)(?: of \d+)? ────\n?/m).slice(1);
   const out: { n: number; text: string; parsed: unknown }[] = [];

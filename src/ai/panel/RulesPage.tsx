@@ -21,7 +21,6 @@ const GRANTS: { key: string; panel: string; flag: 'aiRead' | 'aiRun' }[] = [
 ];
 const WEBHOOK = 'conduit.webhook.aiRead.v1';
 
-/** Tools by what they do, for switching them off together. */
 /** The groups tools are switched on and off by: a panel's (one you do not use costs nothing),
  *  the AI panel's own, and those every panel shares. */
 const TOOL_GROUPS: [string, RegExp][] = [

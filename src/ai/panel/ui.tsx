@@ -140,7 +140,7 @@ type MdNode = { type: string; value?: string; children?: MdNode[] };
 
 /** A single newline is a line break, as it was typed (a handoff's "Done: …" / "Next: …" lines),
  *  rather than Markdown's joining the lines into one paragraph. Code keeps its own lines. */
-export function lineBreaks() {
+function lineBreaks() {
   const walk = (n: MdNode) => {
     if (!n.children) return;
     n.children = n.children.flatMap((c) => {

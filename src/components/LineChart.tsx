@@ -26,13 +26,13 @@ function fmtClock(t: number, withDate: boolean): string {
 }
 
 /** Whether a chart from `t0` to `t1` names the day with its times. */
-export function needsDate(t0: number, t1: number): boolean {
+function needsDate(t0: number, t1: number): boolean {
   return t1 - t0 > 12 * 3600_000 || new Date(t0).toDateString() !== new Date(t1).toDateString();
 }
 
 /** A line's points as the runs to draw: split where a value is missing (NaN) or where the time to
  *  the next point is well past the usual step (a scrape that did not happen). */
-export function runsOf(points: Point[]): Point[][] {
+function runsOf(points: Point[]): Point[][] {
   const steps = points
     .slice(1)
     .map((p, i) => p.t - points[i].t)

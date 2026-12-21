@@ -354,21 +354,6 @@ pub fn withdraw(id: &str, why: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-/// Wait up to `timeout` for the user to handle `id`: the item as it then is.
-pub async fn wait(id: &str, timeout: std::time::Duration) -> Result<Item, String> {
-    let end = tokio::time::Instant::now() + timeout;
-    loop {
-        let it = get(id)?.ok_or("there is no such item")?;
-        if it.status != "open" || tokio::time::Instant::now() >= end {
-            return Ok(it);
-        }
-        tokio::time::sleep(
-            std::time::Duration::from_millis(500).min(end - tokio::time::Instant::now()),
-        )
-        .await;
-    }
-}
-
 /// A proposal from the assistant: `body.type` says what applying it does.
 pub fn propose(title: &str, body: Value, task: Option<&str>, by: &Actor) -> Result<String, String> {
     let id = new_id();
@@ -858,10 +843,8 @@ mod tests {
     use super::super::tasks::tests::fresh;
     use super::*;
 
-    // the store's test guard is held across the wait on purpose: no other test may use the store
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn a_question_is_answered_once_by_its_options_and_a_wait_sees_it() {
+    #[test]
+    fn a_question_is_answered_once_by_its_options() {
         let _g = fresh();
         let q = ask(
             "Which environment?",
@@ -880,13 +863,8 @@ mod tests {
         );
         assert!(answer_question(&q, &[5], "").is_err());
         assert!(answer_question(&q, &[], " ").is_err());
-        let waiting = tokio::spawn({
-            let q = q.clone();
-            async move { wait(&q, std::time::Duration::from_secs(5)).await }
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         answer_question(&q, &[1], "carefully").unwrap();
-        let it = waiting.await.unwrap().unwrap();
+        let it = get(&q).unwrap().unwrap();
         assert_eq!(it.status, "answered");
         assert_eq!(
             it.answer.unwrap(),

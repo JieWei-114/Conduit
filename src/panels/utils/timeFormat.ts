@@ -1,7 +1,7 @@
 // Reading and writing times for the Utils panel (Timestamp, JWT, Cron): a Unix number whatever
 // its unit, and a time shown as the team reads it, with its UTC offset and how far from now.
 
-import { plural } from '../../lib/text';
+import { pad, plural } from '../../lib/text';
 
 export type TimeUnit = 's' | 'ms' | 'us' | 'ns';
 
@@ -32,8 +32,6 @@ export function readUnix(text: string, unit: TimeUnit | 'auto' = 'auto'): { ms: 
   }
   return { ms, unit: u, guessed: unit === 'auto' };
 }
-
-const pad = (n: number, w = 2) => String(Math.abs(n)).padStart(w, '0');
 
 /** `+08:00` for a time in this machine's zone (the offset of that date, so summer time counts). */
 function offsetOf(d: Date): string {

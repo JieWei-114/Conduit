@@ -1,5 +1,6 @@
 /** The live feeds of the Kafka and Pulsar panels: what they keep, and how their times read. */
 
+import { pad } from './text';
 import type { AttemptError, AttemptLog } from './types';
 
 /** A tab's stream: idle, opening, subscribed on the broker (live), or failed with the server's detail. */
@@ -62,8 +63,6 @@ export function pushFeed<T extends object>(list: T[], item: T, max = FEED_MAX): 
   const dropped = Math.max(0, next.length - max);
   return { list: dropped ? next.slice(0, max) : next, dropped };
 }
-
-const pad = (n: number, w = 2) => String(Math.abs(n)).padStart(w, '0');
 
 /** This machine's zone as an offset from UTC: `UTC+08:00`. */
 export function zoneOf(d: Date): string {

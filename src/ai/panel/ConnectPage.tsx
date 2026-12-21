@@ -10,13 +10,13 @@ import { CAPABILITIES, CLIENTS, RULES_FILE, clientsCall, startHint, stateWords, 
 /** Claude Desktop starts its servers as commands, and takes no URL in its config file:
  *  Conduit's own program bridges stdio to Conduit's address (`conduit-app stdio`), with the
  *  address and the token in the server's environment. */
-export function desktopConfig(helper: string, url: string, token: string): string {
+function desktopConfig(helper: string, url: string, token: string): string {
   return JSON.stringify({ mcpServers: { conduit: { command: helper, args: ['stdio'], env: { CONDUIT_MCP_URL: url, CONDUIT_MCP_TOKEN: `Bearer ${token}` } } } }, null, 2);
 }
 
 /** Claude Code's `conduit` entry to add by hand: the address and the token. Connect also adds
  *  its headers helper and its hooks. */
-export function claudeEntry(url: string, token: string): string {
+function claudeEntry(url: string, token: string): string {
   return JSON.stringify({ type: 'http', url, headers: { Authorization: `Bearer ${token}` } });
 }
 

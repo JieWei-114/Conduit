@@ -67,7 +67,7 @@ export type OpenItem =
   | { kind: 'recipe'; name: string }
   | { kind: 'health-board'; name: string }
   | { kind: 'utils-tool'; name: string };
-export const OPEN_ITEM = 'conduit:open-item';
+const OPEN_ITEM = 'conduit:open-item';
 const ITEM_PANEL: Record<OpenItem['kind'], string> = { ws: 'ws', 'grpc-target': 'grpc', recipe: 'utils', 'health-board': 'diag', 'utils-tool': 'utils' };
 
 export function openItem(item: OpenItem) {

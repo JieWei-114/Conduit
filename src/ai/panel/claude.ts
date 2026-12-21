@@ -4,7 +4,7 @@
 
 export type Scope = 'local' | 'project' | 'user';
 
-export interface SourceFile {
+interface SourceFile {
   id: string;
   label: string;
   path: string;
@@ -69,7 +69,7 @@ export interface Inventory {
   home: string | null;
 }
 
-export interface Reach {
+interface Reach {
   reachable: boolean;
   needsAuth: boolean;
   tools: number | null;

@@ -5,12 +5,12 @@ import { CopyButton } from './AttemptLog';
 import { tryJson } from './ui';
 
 /** How much of a value a feed row or a Redis value shows before "Show all": a screenful. */
-export const CLIP_CHARS = 1000;
+const CLIP_CHARS = 1000;
 /** How much a table cell shows before it opens the full value, as a DB result cell does. */
-export const CELL_CHARS = 80;
+const CELL_CHARS = 80;
 
 /** A size in bytes as people read it: 820 B, 5.1 KB, 2.3 MB. */
-export function sizeOf(text: string): string {
+function sizeOf(text: string): string {
   const n = new TextEncoder().encode(text).length;
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
@@ -19,7 +19,7 @@ export function sizeOf(text: string): string {
 
 /** The first `limit` characters of `text` with an ellipsis, or null when it fits whole. Cut at a
  *  character, not inside a surrogate pair. */
-export function clipText(text: string, limit: number): string | null {
+function clipText(text: string, limit: number): string | null {
   if (text.length <= limit) return null;
   const cut = Array.from(text.slice(0, limit + 1)).slice(0, -1).join('');
   return `${cut}…`;
@@ -27,7 +27,7 @@ export function clipText(text: string, limit: number): string | null {
 
 /** The full value in a dialog, with Copy: what a DB result cell opens, shared by the panels that
  *  show values too long to show whole (Redis, Kafka, Pulsar). */
-export function ValueDialog({ title, text, copyText, onClose }: { title: string; text: string; copyText?: string; onClose: () => void }) {
+function ValueDialog({ title, text, copyText, onClose }: { title: string; text: string; copyText?: string; onClose: () => void }) {
   const ref = useDialog(true, onClose);
   // on the body, not inside the row: a scrolling or contained ancestor (a feed, a table cell)
   // would clip a fixed overlay to itself

@@ -350,11 +350,6 @@ fn set_many(pairs: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
-/// Forget the secret `id`; one already gone is fine.
-pub fn delete(id: &str) {
-    delete_many(&[id.to_owned()]);
-}
-
 /// Forget every one of `ids` with one write of the keychain; ones already gone are fine.
 fn delete_many(ids: &[String]) {
     if ids.is_empty() {

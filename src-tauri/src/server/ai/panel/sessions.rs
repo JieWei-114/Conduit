@@ -239,7 +239,8 @@ const CONDUIT_ENDED: &str = "'closed','gone','idle','left_open','exited','quiet'
 /// its user.
 pub const QUIET: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
-/// End a session (its connection went): see [`end_as`].
+/// End a session (its connection went): see [`end_as`]. The tests' shorthand.
+#[cfg(test)]
 pub fn end(id: &str) -> Result<bool, String> {
     end_as(id, Ended::Closed)
 }

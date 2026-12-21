@@ -72,7 +72,7 @@ export async function clientsCall<T>(method: 'GET' | 'POST', path: string, body?
 
 /** What a client gets from Conduit, row by row: whether it does (`yes`), only partly, or not,
  *  and what to do instead where it does not. */
-export type Has = 'yes' | 'partly' | 'no';
+type Has = 'yes' | 'partly' | 'no';
 export interface Capability {
   row: string;
   has: Has;

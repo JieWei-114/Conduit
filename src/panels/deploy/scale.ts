@@ -1,5 +1,5 @@
 /** The most pods a scale asks for: past this it is a typo, not a size. */
-export const SCALE_MAX = 10_000;
+const SCALE_MAX = 10_000;
 
 /** What a scale to `text` pods from `current` would be: refused with why (not a whole number, or
  *  out of range), or allowed with a reminder when it adds many pods at once (ten times as many, or

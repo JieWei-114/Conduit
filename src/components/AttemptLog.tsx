@@ -246,7 +246,7 @@ export function useCopy(): [string | null, (text: string | Promise<string>) => v
  * button's width: every wording is laid in the same cell and only the current one is visible, so
  * the toolbar beside it does not jump.
  */
-export function CopyLabel({ label, copied }: { label: string; copied: string | null }) {
+function CopyLabel({ label, copied }: { label: string; copied: string | null }) {
   const shown = copied ?? label;
   return (
     <span className="swap-label">
