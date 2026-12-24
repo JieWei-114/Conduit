@@ -2,7 +2,8 @@
 //! there rather than adding it again: the lists stay as long as the work, not as long as the
 //! sessions.
 
-use std::collections::BTreeSet;
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap};
 
 /// The words of a title: Latin letters and digits as words (any case), and each CJK character on
 /// its own, since Chinese and Japanese titles have no spaces.
@@ -52,33 +53,72 @@ pub fn is_cjk(ch: char) -> bool {
     )
 }
 
+/// Gives each word a number, so texts compared with many others are taken apart only once.
+#[derive(Default)]
+pub struct Vocabulary(HashMap<String, u32>);
+
+impl Vocabulary {
+    pub fn read(&mut self, s: &str) -> Words {
+        let mut ids: Vec<u32> = words(s)
+            .into_iter()
+            .map(|w| {
+                let next = self.0.len() as u32;
+                *self.0.entry(w).or_insert(next)
+            })
+            .collect();
+        ids.sort_unstable();
+        Words(ids)
+    }
+}
+
+/// The different words of a text, as numbers of one [`Vocabulary`], in order.
+pub struct Words(Vec<u32>);
+
+impl Words {
+    /// Whether at least `part` in `of` of all the words of both are shared.
+    fn share(&self, other: &Self, part: usize, of: usize) -> bool {
+        let (a, b) = (&self.0, &other.0);
+        // no more can be shared than the shorter has, nor fewer be there than the longer has
+        if a.len().min(b.len()) * of < a.len().max(b.len()) * part {
+            return false;
+        }
+        let (mut i, mut j, mut shared) = (0, 0, 0);
+        while i < a.len() && j < b.len() {
+            match a[i].cmp(&b[j]) {
+                Ordering::Less => i += 1,
+                Ordering::Greater => j += 1,
+                Ordering::Equal => (i, j, shared) = (i + 1, j + 1, shared + 1),
+            }
+        }
+        let all = a.len() + b.len() - shared;
+        // a title of one or two words is the same only as a whole
+        all >= 3 && shared * of >= all * part
+    }
+
+    /// See [`alike`].
+    pub fn alike(&self, other: &Self) -> bool {
+        !self.0.is_empty() && (self.0 == other.0 || self.share(other, 4, 5))
+    }
+
+    /// See [`similar`].
+    pub fn similar(&self, other: &Self) -> bool {
+        !self.0.is_empty() && (self.0 == other.0 || self.share(other, 2, 3))
+    }
+}
+
 /// Whether `a` and `b` are the same title in other words: the same once case, spaces and
 /// punctuation are put aside, or sharing at least four in five of their words.
 pub fn alike(a: &str, b: &str) -> bool {
-    let (wa, wb) = (words(a), words(b));
-    if wa.is_empty() || wb.is_empty() {
-        return false;
-    }
-    if wa == wb {
-        return true;
-    }
-    let shared = wa.intersection(&wb).count();
-    let all = wa.union(&wb).count();
-    // a title of one or two words is the same only as a whole
-    all >= 3 && shared * 5 >= all * 4
+    let mut v = Vocabulary::default();
+    v.read(a).alike(&v.read(b))
 }
 
 /// Whether `a` and `b` may say the same: looser than [`alike`], for what is only suggested to the
 /// user (to merge, to close as one), never refused: at least two in three of their words shared,
 /// so "Retry policy of service 1" and "… of service 2" are named together.
 pub fn similar(a: &str, b: &str) -> bool {
-    if alike(a, b) {
-        return true;
-    }
-    let (wa, wb) = (words(a), words(b));
-    let shared = wa.intersection(&wb).count();
-    let all = wa.union(&wb).count();
-    all >= 3 && shared * 3 >= all * 2
+    let mut v = Vocabulary::default();
+    v.read(a).similar(&v.read(b))
 }
 
 /// Items that may say the same, in groups where every one is like every other (`same`), in the

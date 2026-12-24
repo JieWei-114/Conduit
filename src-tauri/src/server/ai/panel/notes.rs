@@ -108,7 +108,8 @@ fn note_row(c: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Note> {
     let topic_id: Option<String> = r.get("topic_id")?;
     let topic = match topic_id {
         Some(t) => c
-            .query_row("SELECT name FROM topics WHERE id = ?1", [t], |x| x.get(0))
+            .prepare_cached("SELECT name FROM topics WHERE id = ?1")?
+            .query_row([t], |x| x.get(0))
             .optional()?,
         None => None,
     };
@@ -117,11 +118,8 @@ fn note_row(c: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Note> {
     let inbox_id: Option<String> = r.get("inbox_id")?;
     let asked = match &inbox_id {
         Some(i) => c
-            .query_row(
-                "SELECT status = 'open' FROM inbox WHERE id = ?1",
-                [i],
-                |x| x.get(0),
-            )
+            .prepare_cached("SELECT status = 'open' FROM inbox WHERE id = ?1")?
+            .query_row([i], |x| x.get(0))
             .optional()?
             .unwrap_or(false),
         None => false,
@@ -527,16 +525,8 @@ pub fn create_as(ch: &Change, by: &Actor, allow_new: bool) -> Result<Outcome, St
     }
     let kind = ch.kind.clone().unwrap_or_else(|| "note".into());
     let topic = ch.topic.as_deref().map(str::trim).filter(|t| !t.is_empty());
-    let there = list(&Filter {
-        kind: kind.clone(),
-        for_assistant: !by.is_you(),
-        ..Default::default()
-    })?;
-    let alike = there.iter().find(|n| {
-        (kind == "lesson"
-            || n.topic.as_deref().map(str::to_lowercase) == topic.map(str::to_lowercase))
-            && super::alike::alike(title, &n.title)
-    });
+    let alike = titled_alike(&kind, topic, title, !by.is_you())?;
+    let alike = alike.as_ref();
     // the same lesson again: learned once more, not kept twice
     if let (Some(n), "lesson") = (alike, kind.as_str()) {
         let id = n.id.clone();
@@ -580,6 +570,36 @@ pub fn create_as(ch: &Change, by: &Actor, allow_new: bool) -> Result<Outcome, St
     let note = db::with(|c| made_alone(c, ch, &kind, title, by.word()))??;
     changed("notes");
     Ok(Outcome::Done(note))
+}
+
+/// The newest note of a kind and topic (a lesson: of any) with this title in other words. Looks
+/// at the titles only, of all there are: it is asked with every note written.
+fn titled_alike(
+    kind: &str,
+    topic: Option<&str>,
+    title: &str,
+    for_assistant: bool,
+) -> Result<Option<Note>, String> {
+    let mut vocabulary = super::alike::Vocabulary::default();
+    let wanted = vocabulary.read(title);
+    let topic = topic.map(str::to_lowercase);
+    db::with(|c| {
+        let mut st = c.prepare_cached(
+            "SELECT n.id, n.title, t.name FROM notes n LEFT JOIN topics t ON t.id = n.topic_id \
+             WHERE n.kind = ?1 AND (n.hidden = 0 OR NOT ?2) \
+             ORDER BY n.kind = 'question' AND n.answered_at IS NULL DESC, n.ref DESC",
+        )?;
+        let mut rows = st.query(params![kind, for_assistant])?;
+        while let Some(r) = rows.next()? {
+            let there: Option<String> = r.get(2)?;
+            if (kind == "lesson" || there.map(|t| t.to_lowercase()) == topic)
+                && wanted.alike(&vocabulary.read(&r.get::<_, String>(1)?))
+            {
+                return get_in(c, &r.get::<_, String>(0)?);
+            }
+        }
+        Ok(None)
+    })
 }
 
 /// A proposal of a note like this waiting in the inbox, by its id.
@@ -941,14 +961,22 @@ pub fn duplicates(for_assistant: bool) -> Result<Vec<Vec<Note>>, String> {
         for_assistant,
         ..Default::default()
     })?;
-    // grouped, not paired: ten notes alike are one group of ten to look at, not 45 pairs
-    let notes: Vec<&Note> = all.iter().filter(|n| n.kind != "question").collect();
-    Ok(
-        super::alike::groups(&notes, |a, b| a.kind == b.kind && same_note(a, b))
-            .into_iter()
-            .map(|g| g.into_iter().map(|n| (*n).clone()).collect())
-            .collect(),
-    )
+    let notes: Vec<Note> = all.into_iter().filter(|n| n.kind != "question").collect();
+    Ok(same_notes(&notes))
+}
+
+/// Those that may say the same: grouped, not paired: ten notes alike are one group of ten to look
+/// at, not 45 pairs. Each text is taken apart once: a thousand notes are half a million pairs.
+fn same_notes(notes: &[Note]) -> Vec<Vec<Note>> {
+    let mut vocabulary = super::alike::Vocabulary::default();
+    let read: Vec<(&Note, NoteWords)> = notes
+        .iter()
+        .map(|n| (n, NoteWords::read(n, &mut vocabulary)))
+        .collect();
+    super::alike::groups(&read, |a, b| a.0.kind == b.0.kind && a.1.same(&b.1))
+        .into_iter()
+        .map(|g| g.into_iter().map(|(n, _)| (*n).clone()).collect())
+        .collect()
 }
 
 /// Notes that look stale, for the assistant to propose tidying: knowledge naming a file that is
@@ -967,12 +995,28 @@ pub fn looks_stale() -> Result<Vec<Note>, String> {
     })
 }
 
-/// Whether two notes of a kind may say the same: their titles similar, or texts of some length
-/// alike (two notes titled apart that hold the same text).
-pub fn same_note(a: &Note, b: &Note) -> bool {
-    let long = |t: &str| t.split_whitespace().count() >= 4;
-    super::alike::similar(&a.title, &b.title)
-        || (long(&a.body) && long(&b.body) && super::alike::alike(&a.body, &b.body))
+/// What a note is compared by.
+struct NoteWords {
+    title: super::alike::Words,
+    /// None when the text is too short to say anything.
+    body: Option<super::alike::Words>,
+}
+
+impl NoteWords {
+    fn read(n: &Note, vocabulary: &mut super::alike::Vocabulary) -> Self {
+        let long = n.body.split_whitespace().nth(3).is_some();
+        NoteWords {
+            title: vocabulary.read(&n.title),
+            body: long.then(|| vocabulary.read(&n.body)),
+        }
+    }
+
+    /// Whether two notes of a kind may say the same: their titles similar, or texts of some length
+    /// alike (two notes titled apart that hold the same text).
+    fn same(&self, other: &Self) -> bool {
+        self.title.similar(&other.title)
+            || matches!((&self.body, &other.body), (Some(a), Some(b)) if a.alike(b))
+    }
 }
 
 /// A note's row as JSON, every column, kept by a merge so taking it back restores the note as it
@@ -1924,6 +1968,50 @@ mod tests {
             .len(),
             2
         );
+    }
+
+    // only the newest thousand were looked at, so an older one was added again
+    #[test]
+    fn a_note_like_a_very_old_one_is_still_found() {
+        let _g = fresh();
+        made(json!({ "kind": "note", "title": "Deploys go through Argo CD" }), &Actor::You);
+        db::with(|c| {
+            c.execute(
+                "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 1100) \
+                 INSERT INTO notes (id, ref, kind, title, body, created_by, created_at, updated_at) \
+                 SELECT 'n' || i, 1000 + i, 'note', 'subject ' || i, '', 'you', '2026', '2026' FROM k",
+                [],
+            )
+        })
+        .unwrap();
+        let ch: Change = serde_json::from_value(
+            json!({ "kind": "note", "title": "deploys go through argo-cd." }),
+        )
+        .unwrap();
+        let e = create_as(&ch, &Actor::assistant(), false).unwrap_err();
+        assert!(e.contains("is there already"), "{e}");
+    }
+
+    // a session's first briefing asks for these: with a thousand notes it took minutes
+    #[test]
+    fn a_thousand_long_notes_are_compared_in_no_time() {
+        let _g = fresh();
+        let one = made(json!({ "kind": "note", "title": "x" }), &Actor::You);
+        let words = |i: usize| (0..120).map(move |w| format!("w{} ", (i * 7919 + w * w) % 5000));
+        let mut notes: Vec<Note> = (0..1000)
+            .map(|i| Note {
+                title: format!("subject {i} a{} b{}", i * 3, i * 5),
+                body: words(i).collect(),
+                ..one.clone()
+            })
+            .collect();
+        notes[900].body = notes[3].body.to_uppercase();
+        let started = std::time::Instant::now();
+        let groups = same_notes(&notes);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0][1].title, notes[900].title);
+        // well under this; minutes when the texts are taken apart for each pair
+        assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
     }
 
     // twenty notes named alike were 190 pairs to set aside one by one
