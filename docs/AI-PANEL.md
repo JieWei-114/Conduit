@@ -52,7 +52,8 @@ more, Chinese two characters side by side), not by search, and the assistant sea
 itself. The old `conduit-todo.json` is imported once on first
 start and renamed `conduit-todo.json.imported`.
 
-Notes can also be found by meaning (`meaning.rs`), off until the user turns it on in Notes. A small
+Notes can also be found by meaning (`meaning.rs`), off until the user turns it on (in Rules, or
+where a search finds nothing). A small
 model, EmbeddingGemma 300M (4-bit, ONNX Runtime, Apple Silicon only), turns each part of a note and
 the search into numbers that lie close when the meanings do. Turning it on downloads the model once
 from Hugging Face (218 MB, checked by SHA-256, kept in `models/`); it runs on this Mac and no note

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { MeaningRule } from './Meaning';
 import { CopyButton } from '../../components/AttemptLog';
 import { LineChart } from '../../components/LineChart';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
@@ -116,6 +117,8 @@ export default function RulesPage() {
       {/* only once the saved lines are known: a field showing the default would save it */}
       {rules.value && <Usage callsLine={Number(v['usage.callsPerMinute'] ?? 30)} kbLine={Number(v['usage.kbPerMinute'] ?? 512)} onLines={set} onError={rules.setError} />}
       <Tokens />
+
+      <MeaningRule />
 
       <section className="rules-section" aria-label="Reminders">
         <h3>Reminders</h3>

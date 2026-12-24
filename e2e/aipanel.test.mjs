@@ -401,7 +401,11 @@ describe('Notes by kind', () => {
     assert.equal((await c.mcp('note_list', { q: 'ledger' })).json.near, undefined);
     assert.equal(existsSync(join(c.dir, 'models')), false);
     // offered where this Mac can run it, with what it costs
-    if (m.supported) assert.match(await panel().locator('.notes-meaning').textContent(), /Downloads a \d+ MB model once/);
+    if (!m.supported) return;
+    await panel().getByLabel('Find notes').fill('nothing says this');
+    assert.match(await panel().locator('.notes-meaning-offer').textContent(), /Downloads a \d+ MB model once/);
+    await panel().getByLabel('Find notes').fill('');
+    assert.equal(await panel().locator('.notes-meaning, .notes-meaning-offer').count(), 0);
   });
 
   it('lists a topic where it has something: Notes for one with notes only, not Tasks; and manages it there', async () => {
@@ -662,8 +666,7 @@ describe('Picking up where a session left off', () => {
     await nav('Overview');
     const look = panel().getByRole('region', { name: 'Needs a look' });
     await look.getByText('Renew the UAT certificate').waitFor();
-    await look.getByRole('button', { name: 'Close or drop…' }).first().waitFor();
-    await look.locator('li', { hasText: 'Renew the UAT certificate' }).getByRole('button', { name: 'Close or drop…' }).click();
+    await look.locator('li', { hasText: 'Renew the UAT certificate' }).getByRole('button', { name: 'Open', exact: true }).click();
     await detail().getByText(/Needs a look: overdue since 2020-01-01/).waitFor();
     await detail().locator('.task-look').getByRole('button', { name: 'Still on it' }).click();
     await detail().locator('.task-look').waitFor({ state: 'detached' });
@@ -1351,6 +1354,9 @@ describe('Sessions, activity and connecting', () => {
     const look = panel().getByRole('region', { name: 'Needs a look' }).locator('li', { hasText: 'Renew the certificate' });
     await look.getByRole('button', { name: 'Still on it' }).click();
     await page.waitForFunction((was) => [...document.querySelectorAll('.ov-card')].find((x) => x.textContent.includes('Overdue'))?.querySelector('.ov-n')?.textContent === String(was - 1), n);
+    // each task once on the page, whatever headings it would fit
+    const refs = await panel().locator('.ov-line .ref-no').allTextContents();
+    assert.equal(new Set(refs).size, refs.length, refs.join(' '));
     assert.equal(await panel().getByRole('region', { name: 'Overdue' }).locator('li', { hasText: 'Renew the certificate' }).count(), 0);
     await c.api(`/api/ai-panel/tasks/${late.id}`, { method: 'DELETE' });
   });

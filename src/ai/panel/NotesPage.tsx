@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { NOTE_KINDS, byWord, call, openAiPage, when, type Meaning, type NearNote, type Note, type NoteKind, type Topic } from './api';
+import { MeaningOffer, MeaningProgress } from './Meaning';
 import { TopicTools } from './TopicTools';
 import { Blank, ByMark, ErrorLine, MarkdownField, RefChip, useDraft, useLoad, useResetWhenGone, useSaver } from './ui';
 
@@ -158,7 +159,7 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
         <div className="tasks-bar">
           <input className="tasks-search notes-search" aria-label="Find notes" placeholder={meaning.value?.state === 'ready' ? 'Words, or a question in your own words…' : `Find ${kind.label.toLowerCase()}…`} value={q} spellCheck={false} onChange={(e) => setQ(e.target.value)} />
         </div>
-        <MeaningLine m={meaning.value} onChanged={meaning.reload} onError={setError} />
+        <MeaningProgress m={meaning.value} />
         <div className="tasks-bar">
           <select aria-label="Show topic" value={view.topic} onChange={(e) => keep({ ...view, topic: e.target.value })}>
             <option value="">Every topic</option>
@@ -204,6 +205,7 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
         {value && list.length === 0 && near.length > 0 ? null : value && list.length === 0 ? (
           <Blank title={q ? `No ${kind.one} has those words` : `No ${kind.label.toLowerCase()} yet`}>
             {kind.about}. Add one above, or let the assistant: what it learns waits in your inbox for your yes.
+            {q && <MeaningOffer m={meaning.value} onError={setError} />}
           </Blank>
         ) : view.kind === 'question' ? (
           <>
@@ -255,60 +257,10 @@ function useNear(q: string, topic: string, state: Meaning['state'] | undefined):
       current = false;
       clearTimeout(t);
     };
-  }, [asked, topic, ready]);
+    // asked again once every note is read: what was found while they were being read is not all
+  }, [asked, topic, ready, state]);
   // what was found for other words is not shown under these
   return ready && asked && found.q === asked ? found.notes : [];
-}
-
-const mb = (bytes: number) => Math.round(bytes / 1e6);
-
-/** Search by meaning, under the search box: what it is and what it takes while it is off, how
- *  far it is while it gets ready, and a small way out when it is on. */
-function MeaningLine({ m, onChanged, onError }: { m: Meaning | null; onChanged: () => void; onError: (e: string) => void }) {
-  const off = useArmedConfirm();
-  if (!m || !m.supported) return null;
-  const set = async (on: boolean) => {
-    try {
-      await call('POST', '/notes/meaning', { on });
-      onChanged();
-    } catch (e) {
-      onError((e as Error).message);
-    }
-  };
-  const turnOff = (
-    <button type="button" className="btn-ghost btn-sm" title="Deletes the model from this Mac. Your notes stay." onClick={() => (off.isArmed('off') ? void set(false) : off.arm('off'))} onMouseLeave={off.disarm} onBlur={off.disarm}>
-      {off.showsArmed('off') ? confirmLabel('delete the model') : 'Turn off'}
-    </button>
-  );
-  if (m.state === 'off')
-    return (
-      <div className="notes-meaning">
-        <span>Find notes by asking in your own words, not only by exact words. Downloads a {mb(m.size)} MB model once; your notes stay on this Mac.</span>
-        <button type="button" className="btn-sm" onClick={() => void set(true)}>
-          Turn on
-        </button>
-      </div>
-    );
-  if (m.state === 'error')
-    return (
-      <div className="notes-meaning">
-        <span className="text-warn" role="status">
-          Search by meaning is not ready: {m.error}
-        </span>
-        <button type="button" className="btn-sm" onClick={() => void set(true)}>
-          Try again
-        </button>
-        {turnOff}
-      </div>
-    );
-  return (
-    <div className="notes-meaning">
-      <span role="status">
-        {m.state === 'downloading' ? `Downloading the model: ${mb(m.got)} of ${mb(m.size)} MB` : m.state === 'reading' ? `Reading your notes: ${m.read} of ${m.toRead}` : 'Also finds notes by meaning'}
-      </span>
-      {turnOff}
-    </div>
-  );
 }
 
 const firstLine = (t: string) => t.split('\n').find((l) => l.trim()) ?? '';

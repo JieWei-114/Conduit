@@ -1447,6 +1447,9 @@ button.btn-primary.btn-danger-solid:hover:not(:disabled) { background: var(--bad
 .notes-meaning { display: flex; align-items: center; gap: var(--s-2); font-size: var(--fs-xs); color: var(--text-dim); padding: 0 var(--s-1); }
 .notes-meaning > span { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .notes-meaning > button { flex: 0 0 auto; }
+.notes-meaning-offer { display: grid; gap: var(--s-2); justify-items: center; margin-top: var(--s-3); }
+.rules-meaning { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-3); }
+.rules-meaning > * { margin: 0; }
 .note-passage { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: var(--fs-xs); color: var(--text-dim); overflow-wrap: anywhere; }
 .tasks-rows { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
 .task-row { display: flex; align-items: flex-start; gap: var(--s-2); padding: var(--s-2); border-radius: var(--r-sm); border: 1px solid transparent; }
@@ -1604,19 +1607,38 @@ span.ref-chip { display: inline-flex; align-items: center; height: 22px; padding
 .diff-after textarea { width: 100%; }
 
 /* overview */
-.ov-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: var(--s-2); }
-.ov-card { all: unset; box-sizing: border-box; cursor: pointer; display: grid; gap: 2px; padding: var(--s-3); border: 1px solid var(--border-soft); border-radius: var(--r-sm); background: var(--panel); }
+/* one line of numbers: the lists below are what the page is for */
+.ov-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: var(--s-2); }
+.ov-card { all: unset; box-sizing: border-box; cursor: pointer; display: grid; grid-template-columns: auto minmax(0, 1fr); align-content: center; align-items: baseline; gap: 0 var(--s-2); padding: var(--s-2) var(--s-3); border: 1px solid var(--border-soft); border-radius: var(--r-sm); background: var(--panel); }
 .ov-card:hover { border-color: var(--text-faint); }
 .ov-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.ov-n { font: 700 24px var(--sans); color: var(--text); }
+.ov-n { font: 700 18px var(--sans); color: var(--text); }
 .ov-label { font-size: var(--fs-sm); color: var(--text-dim); }
-.ov-note { font-size: var(--fs-xs); color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-note { grid-column: 1 / -1; font-size: var(--fs-xs); color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ov-card.ov-bad { border-color: var(--bad); box-shadow: inset 3px 0 0 var(--bad); }
 .ov-card.ov-bad .ov-n { color: var(--bad); }
 .ov-card.ov-warn .ov-n { color: var(--warn); }
-.ov-lists { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--s-3); }
 .ov-list ul { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s-1); font-size: var(--fs-sm); }
 .ov-list li { overflow-wrap: anywhere; }
+.ov-list { display: grid; gap: var(--s-1); }
+.ov-list .tasks-group-head { padding: 0 0 var(--s-1); border-bottom: 1px solid var(--border-soft); }
+.ov-head { all: unset; cursor: pointer; }
+.ov-head:hover { color: var(--text); }
+.ov-head:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ov-more { justify-self: start; }
+/* what to do is at the end of every line, in one column, however long the title */
+.ov-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--s-3); }
+.ov-line-main { all: unset; box-sizing: border-box; cursor: pointer; display: grid; grid-template-columns: 3.2em minmax(0, 1fr); align-items: baseline; padding: var(--s-1) 0; border-radius: var(--r-sm); }
+.ov-line-main:hover .ov-line-title { text-decoration: underline; }
+.ov-line-main:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ov-line-title { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-line-about { grid-column: 2; font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-line-actions { display: flex; gap: var(--s-2); }
+@media (max-width: 640px) {
+  .ov-line { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .ov-line-actions { padding: 0 0 var(--s-2) 3.2em; }
+  .ov-line-title { white-space: normal; }
+}
 .ov-summaries { border-top: 1px solid var(--border-soft); padding-top: var(--s-3); display: grid; gap: var(--s-2); }
 .ov-summary { display: grid; gap: var(--s-2); }
 .ov-summary-meta { display: flex; align-items: center; gap: var(--s-2); font-size: var(--fs-sm); }
@@ -1899,7 +1921,6 @@ span.task-fold { cursor: default; }
 .notes-dup-body { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .notes-dup-keep { display: flex; align-items: flex-start; gap: var(--s-1); flex: none; cursor: pointer; }
 .notes-merged { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); font: 400 var(--fs-sm)/1.5 var(--sans); }
-.ov-look ul li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
 .task-look-acts { display: inline-flex; gap: var(--s-2); flex-wrap: nowrap; }
 
 /* AI panel › MCP & plugins: Claude Code's servers and plugins, one row each */

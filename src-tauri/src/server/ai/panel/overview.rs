@@ -223,8 +223,25 @@ fn answer<T: Serialize>(r: Result<T, String>) -> Json<Value> {
     }
 }
 
+/// The status as the window shows it: each task's next step rather than its whole handoff.
 async fn status_route() -> Json<Value> {
-    answer(status())
+    answer(status().map(|mut v| {
+        for list in ["inProgress", "blocked", "overdue", "dueSoon"] {
+            for t in v[list].as_array_mut().into_iter().flatten() {
+                let next = match (list, t["id"].as_str()) {
+                    ("inProgress", Some(id)) => {
+                        super::tasks::get(id).ok().flatten().and_then(|t| t.next)
+                    }
+                    _ => None,
+                };
+                if let Some(o) = t.as_object_mut() {
+                    o.remove("handoff");
+                    o.insert("next".into(), json!(next));
+                }
+            }
+        }
+        v
+    }))
 }
 
 #[derive(Deserialize)]

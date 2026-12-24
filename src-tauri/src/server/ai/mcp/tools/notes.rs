@@ -224,7 +224,9 @@ impl Conduit {
                 let mut v = json!({ "notes": ns.iter().map(note_line).collect::<Vec<_>>() });
                 let there: std::collections::HashSet<String> =
                     ns.into_iter().map(|n| n.id).collect();
-                let near = tokio::task::spawn_blocking(move || panel::meaning::near(&f, 10))
+                // enough to choose from; each costs the assistant's context
+                let most = f.limit.unwrap_or(6).min(6);
+                let near = tokio::task::spawn_blocking(move || panel::meaning::near(&f, most))
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()));
                 match near {
