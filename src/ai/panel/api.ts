@@ -191,13 +191,14 @@ export const PRIORITIES = ['None', 'Low', 'Medium', 'High', 'Urgent'];
 export const closed = (s: Status) => s === 'done' || s === 'wont_do';
 
 /** Call the panel's backend: its value, or an Error saying why not. */
-export async function call<T>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<T> {
+export async function call<T>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   let r: Response;
   try {
     r = await fetch(`/api/ai-panel${path}`, {
       method,
       headers: body === undefined ? undefined : { 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
     });
   } catch (e) {
     throw new Error(`Conduit's server did not answer (${(e as Error).message || e})`);

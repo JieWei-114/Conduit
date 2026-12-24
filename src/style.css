@@ -1447,6 +1447,59 @@ button.btn-primary.btn-danger-solid:hover:not(:disabled) { background: var(--bad
 .notes-meaning { display: flex; align-items: center; gap: var(--s-2); font-size: var(--fs-xs); color: var(--text-dim); padding: 0 var(--s-1); }
 .notes-meaning > span { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .notes-meaning > button { flex: 0 0 auto; }
+/* the notes as a map: one ink for the dots, the accent for the topic or note picked (a colour for
+   each of a dozen topics could not be told apart) */
+.notes-as { align-self: start; }
+@media (min-width: 961px) {
+  .split-map { grid-template-columns: minmax(0, 1fr); }
+  .split-map.split-has-detail { grid-template-columns: minmax(0, 3fr) minmax(320px, 2fr); }
+  .split-map:not(.split-has-detail) .split-detail { display: none; }
+  .split-map:not(.split-has-detail) .split-list { border-right: 0; }
+}
+.notes-map { display: grid; gap: var(--s-3); width: 100%; max-width: 1100px; margin-inline: auto; }
+.map-topics { display: flex; flex-wrap: wrap; gap: var(--s-1); }
+button.chip-pick { background: none; color: var(--text); font: 400 var(--fs-sm) var(--sans); min-height: 26px; }
+button.chip-pick.on { background: var(--accent-dim); }
+.map-plot { position: relative; border: 1px solid var(--border-soft); border-radius: var(--r-md); background: var(--panel); }
+.map-plot svg { display: block; width: 100%; height: auto; }
+.map-plot line { stroke: var(--border-soft); stroke-width: 1; }
+.map-plot line.on { stroke: var(--accent); stroke-width: 2; }
+.map-dot { cursor: pointer; fill: var(--text-faint); stroke: var(--panel); stroke-width: 2; }
+.map-dot .map-hit { fill: transparent; stroke: none; }
+.map-topic { fill: var(--accent); }
+.map-rest { opacity: .3; }
+.map-beside { fill: var(--text); opacity: 1; }
+.map-on { fill: var(--accent); opacity: 1; }
+.map-plot text { font: 600 15px var(--sans); fill: var(--text); text-anchor: middle; paint-order: stroke; stroke: var(--panel); stroke-width: 5px; pointer-events: none; }
+.map-tip { position: absolute; z-index: 1; display: grid; gap: 2px; width: max-content; max-width: min(320px, 48%); padding: var(--s-2) var(--s-3); border: 1px solid var(--border-soft); border-radius: var(--r-sm); background: var(--bg-elev); box-shadow: var(--shadow-1); font-size: var(--fs-sm); overflow-wrap: anywhere; pointer-events: none; }
+.map-tip span { color: var(--text-dim); font-size: var(--fs-xs); }
+.map-pairs { list-style: none; margin: 0; padding: 0; font-size: var(--fs-sm); }
+.map-pairs li { display: grid; gap: 2px; padding: var(--s-2) 0; border-bottom: 1px solid var(--border-soft); }
+.map-pairs li:last-child { border-bottom: 0; }
+.map-pairs li > :not(.map-note) { font-size: var(--fs-xs); }
+.map-note { all: unset; box-sizing: border-box; cursor: pointer; display: grid; grid-template-columns: 3.4em minmax(0, 1fr); align-items: baseline; overflow-wrap: anywhere; }
+.map-note:hover > span:last-child { text-decoration: underline; }
+.map-note:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.note-related { margin-top: var(--s-4); }
+.ask-actions { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+@media (max-width: 640px) { .map-plot text { font-size: 26px; } }
+
+/* a question asked of the notes, and its answer */
+.ask-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s-2); }
+.ask-who { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); margin: 0; padding: 0 var(--s-1); font-size: var(--fs-xs); font-weight: 400; color: var(--text-dim); }
+.ask-who select { width: auto; min-height: 0; height: 26px; padding-block: 0; font-size: var(--fs-xs); }
+.ask-answer { display: grid; gap: var(--s-2); padding: var(--s-3); border: 1px solid var(--border-soft); border-radius: var(--r-sm); background: var(--panel); font-size: var(--fs-sm); line-height: 1.6; overflow-wrap: anywhere; }
+.ask-waiting, .ask-head, .ask-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--s-2); }
+.ask-head { align-items: start; }
+.ask-head h3 { margin: 0; font-size: var(--fs-sm); }
+.ask-said .ref-chip { margin-inline-end: var(--s-1); }
+.ask-unsure > span:first-child { color: var(--text-dim); }
+.ask-warn { color: var(--warn); font-size: var(--fs-xs); }
+.ask-quote { display: block; margin-top: var(--s-1); padding-inline-start: var(--s-2); border-inline-start: 2px solid var(--border-soft); color: var(--text-dim); font-size: var(--fs-xs); }
+/* the whole question is no word search: that no note has its words is no news beside an answer */
+.ask-answer ~ .tasks-empty { display: none; }
+.ask-missing { color: var(--text-dim); }
+.ask-foot { flex-wrap: wrap; border-top: 1px solid var(--border-soft); padding-top: var(--s-2); color: var(--text-dim); font-size: var(--fs-xs); }
 .notes-meaning-offer { display: grid; gap: var(--s-2); justify-items: center; margin-top: var(--s-3); }
 .rules-meaning { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-3); }
 .rules-meaning > * { margin: 0; }
@@ -1864,7 +1917,6 @@ span.task-fold { cursor: default; }
 .notes-tabs > button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; padding-inline: 4px; min-width: 0; white-space: nowrap; }
 .notes-tab-count { font-weight: 500; color: var(--text-faint); font-size: var(--fs-xs); }
 .notes-tabs > button.on .notes-tab-count { color: inherit; opacity: .75; }
-.notes-search { grid-column: 1 / -1; width: 100%; }
 .notes-new { display: grid; grid-template-columns: minmax(0, 1fr) minmax(90px, 130px) auto; }
 .notes-new > input { min-width: 0; }
 .note-done .task-row-title { color: var(--text-dim); }

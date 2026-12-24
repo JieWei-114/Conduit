@@ -36,6 +36,11 @@ pub const SETTINGS: &[(&str, &str, &str)] = &[
         "notes are found by what they mean too, with a model kept on this Mac",
     ),
     (
+        "ask.writer",
+        "\"claude\"",
+        "whose AI answers a question asked of the notes",
+    ),
+    (
         "usage.callsPerMinute",
         "30",
         "above this many calls a minute, usage shows amber",
@@ -104,6 +109,8 @@ pub fn set(change: &Map<String, Value>) -> Result<Value, String> {
             // every number setting counts something whole (calls, KB, days)
             (Value::Number(_), Value::Number(n)) => n.as_u64().is_some(),
             (Value::Array(_), Value::Array(a)) => a.iter().all(Value::is_string),
+            // the one setting that is a name
+            (Value::String(_), Value::String(s)) => super::ask::WRITERS.contains(&s.as_str()),
             _ => false,
         };
         if !fits {
@@ -112,6 +119,7 @@ pub fn set(change: &Map<String, Value>) -> Result<Value, String> {
                 match want {
                     Value::Bool(_) => "yes or no",
                     Value::Number(_) => "whole number of 0 or more",
+                    Value::String(_) => "name: claude or codex",
                     _ => "list of names",
                 }
             ));

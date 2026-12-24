@@ -1511,6 +1511,10 @@ pub fn routes() -> Router {
         .route("/duplicates", routing::get(duplicates_route))
         .route("/near", routing::get(near_route))
         .route("/meaning", routing::get(meaning_route).post(set_meaning_route))
+        .route("/ask", routing::post(ask_route))
+        .route("/draft", routing::post(draft_route))
+        .route("/map", routing::get(map_route))
+        .route("/:id/related", routing::get(related_route))
         .route("/merge", routing::post(merge_route))
         .route("/merges", routing::get(merges_route))
         .route("/merges/:id/undo", routing::post(unmerge_route))
@@ -1541,6 +1545,23 @@ async fn near_route(Query(f): Query<Filter>) -> Json<Value> {
             .await
             .unwrap_or_else(|e| Err(e.to_string())),
     )
+}
+async fn ask_route(Json(q): Json<super::ask::Question>) -> Json<Value> {
+    answer(super::ask::ask(q).await)
+}
+/// An answer the user wants kept: written by the AI, so it waits in the inbox as anything it
+/// learns does, to be read, changed and approved.
+async fn draft_route(Json(ch): Json<Change>) -> Json<Value> {
+    answer(create(&ch, &Actor::assistant()).map(|o| match o {
+        Outcome::Done(n) => json!({ "note": n.id }),
+        Outcome::Proposed { inbox_id } => json!({ "inbox": inbox_id }),
+    }))
+}
+async fn map_route() -> Json<Value> {
+    answer(tokio::task::spawn_blocking(super::meaning::map).await.unwrap_or_else(|e| Err(e.to_string())))
+}
+async fn related_route(Path(id): Path<String>) -> Json<Value> {
+    answer(tokio::task::spawn_blocking(move || super::meaning::related(&id)).await.unwrap_or_else(|e| Err(e.to_string())))
 }
 async fn meaning_route() -> Json<Value> {
     answer(Ok(super::meaning::state()))

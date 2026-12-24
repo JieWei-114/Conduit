@@ -108,7 +108,7 @@ describe('Settings', () => {
     await page.locator('#set-port').fill('');
     await panel.getByRole('textbox', { name: 'Data folder' }).fill(withFiles);
     await page.getByRole('button', { name: 'Save', exact: true }).click();
-    await panel.getByText(/already has Conduit/).waitFor();
+    await panel.getByText(/already has Conduit's files .*Conduit does not overwrite them/).waitFor();
     await panel.getByRole('textbox', { name: 'Data folder' }).fill('/tmp');
     await page.getByRole('button', { name: 'Save', exact: true }).click();
     await panel.getByText(/other accounts on this machine can write/).waitFor();

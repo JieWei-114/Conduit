@@ -356,7 +356,14 @@ pub struct Near {
     pub passage: String,
     /// how close, 0 to 1
     pub closeness: f32,
+    /// its closest parts, by their place in [`parts`], the closest first
+    #[serde(skip)]
+    best: Vec<usize>,
 }
+/// How many of a long note's parts one search brings.
+const BEST: usize = 3;
+/// A note up to this many characters is given whole.
+const WHOLE: usize = 3000;
 
 /// The words of a text for counting: Latin words and numbers, and each pair of neighbouring CJK
 /// characters (Chinese has no spaces, and a single character says little).
@@ -443,36 +450,200 @@ pub fn near(f: &Filter, most: usize) -> Result<Vec<Near>, String> {
     // a very long text searched for: its beginning says what it is about
     let asked = read(&format!("task: search result | query: {}", super::clip(q, 2000)))?;
     let words = by_words(q, &all.iter().map(|n| format!("{}\n{}\n{}", n.title, n.answer, n.body)).collect::<Vec<_>>());
-    let mut found: Vec<(usize, usize, f32)> = with_kept(|k| {
+    let mut found: Vec<(usize, Vec<usize>, f32)> = with_kept(|k| {
         Ok(all
             .iter()
             .enumerate()
             .filter_map(|(i, n)| {
                 let (_, v) = k.notes.get(&n.id)?;
-                let (part, c) = v
+                let mut by: Vec<(usize, f32)> = v
                     .iter()
                     .enumerate()
                     .map(|(p, x)| (p, x.iter().zip(&asked).map(|(a, b)| a * b).sum::<f32>()))
-                    .max_by(|a, b| a.1.total_cmp(&b.1))?;
-                Some((i, part, c))
+                    .collect();
+                by.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let c = by.first()?.1;
+                Some((i, by.iter().take(BEST).map(|x| x.0).collect(), c))
             })
             .collect())
     })?;
     let n = found.len().max(1) as f32;
     let mean = found.iter().map(|x| x.2).sum::<f32>() / n;
     let spread = (found.iter().map(|x| (x.2 - mean).powi(2)).sum::<f32>() / n).sqrt().max(0.01);
-    let score = |x: &(usize, usize, f32)| (x.2 - mean) / spread + WORDS_WEIGHT * words[x.0];
+    let score = |x: &(usize, Vec<usize>, f32)| (x.2 - mean) / spread + WORDS_WEIGHT * words[x.0];
     found.retain(|x| x.2 >= LEAST);
     found.sort_by(|a, b| score(b).total_cmp(&score(a)));
     Ok(found
         .into_iter()
         .take(most)
-        .map(|(i, part, c)| {
+        .map(|(i, best, c)| {
             let n = all[i].clone();
-            let passage = parts(&n).get(part).map(|p| super::clip(&plain(p), 200)).unwrap_or_default();
-            Near { note: n, passage, closeness: (c * 100.0).round() / 100.0 }
+            let passage = parts(&n).get(best[0]).map(|p| super::clip(&plain(p), 200)).unwrap_or_default();
+            Near { note: n, passage, closeness: (c * 100.0).round() / 100.0, best }
         })
         .collect())
+}
+
+/// The notes that share words with `q`, the most first: what there is while search by meaning is
+/// off or not ready.
+fn near_in_words(q: &str, f: &Filter, most: usize) -> Result<Vec<Near>, String> {
+    let all = every_note(f)?;
+    let score = by_words(q, &all.iter().map(|n| format!("{}\n{}\n{}", n.title, n.answer, n.body)).collect::<Vec<_>>());
+    let most_first = |s: &[f32]| {
+        let mut by: Vec<usize> = (0..s.len()).filter(|i| s[*i] > 0.0).collect();
+        by.sort_by(|a, b| s[*b].total_cmp(&s[*a]));
+        by
+    };
+    Ok(most_first(&score)
+        .into_iter()
+        .take(most)
+        .map(|i| {
+            let mut best = most_first(&by_words(q, &parts(&all[i])));
+            best.truncate(BEST);
+            Near { note: all[i].clone(), passage: String::new(), closeness: 0.0, best }
+        })
+        .collect())
+}
+
+/// What several searches find together, at most `most` notes, each with its text: whole when it
+/// is short, else how it begins and the parts closest to what was searched for. The first search
+/// (the question as asked) counts double.
+pub fn gather(searches: &[String], f: &Filter, most: usize) -> Result<Vec<(Note, String)>, String> {
+    let mut found: Vec<(Near, f32)> = vec![];
+    for (i, q) in searches.iter().enumerate() {
+        let f = Filter { q: q.clone(), kind: f.kind.clone(), status: f.status.clone(), topic: f.topic.clone(), for_assistant: f.for_assistant, ..Default::default() };
+        let mut hits = near(&f, most)?;
+        if hits.is_empty() {
+            hits = near_in_words(q, &f, most)?;
+        }
+        for (place, n) in hits.into_iter().enumerate() {
+            let s = (if i == 0 { 2.0 } else { 1.0 }) / (place as f32 + 3.0);
+            match found.iter_mut().find(|(had, _)| had.note.id == n.note.id) {
+                Some((had, score)) => {
+                    *score += s;
+                    had.best.extend(n.best);
+                }
+                None => found.push((n, s)),
+            }
+        }
+    }
+    found.sort_by(|a, b| b.1.total_cmp(&a.1));
+    Ok(found
+        .into_iter()
+        .take(most)
+        .map(|(n, _)| {
+            let whole = [n.note.answer.trim(), n.note.body.trim()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join("\n");
+            if whole.chars().count() <= WHOLE {
+                return (n.note, whole);
+            }
+            let all = parts(&n.note);
+            let mut take = vec![0];
+            for b in n.best {
+                if !take.contains(&b) && take.len() <= BEST {
+                    take.push(b);
+                }
+            }
+            take.sort_unstable();
+            let text = take.iter().filter_map(|p| all.get(*p)).map(|p| p.trim()).collect::<Vec<_>>().join("\n[…]\n");
+            (n.note, text)
+        })
+        .collect())
+}
+
+// ---------- how the notes lie to each other ----------
+
+/// At least this close, two notes are joined on the map, or named beside each other.
+const JOINED: f32 = 0.50;
+/// Two notes may say the same thing when each is the other's closest, at least this close, and
+/// closer by [`APART`] than any third note is to either. Closeness alone does not tell: a series
+/// written to one pattern lies closer together than two notes of the same fact.
+const SAME: f32 = 0.65;
+const APART: f32 = 0.05;
+/// The map's most notes, the newest: each is held against every other.
+const MAP: usize = 1000;
+
+/// Each of these notes that was read, with one list of numbers for the whole of it.
+fn whole_notes(all: Vec<Note>) -> Result<Vec<(Note, Vec<f32>)>, String> {
+    with_kept(|k| {
+        Ok(all
+            .into_iter()
+            .filter_map(|n| {
+                let (_, v) = k.notes.get(&n.id)?;
+                let mut sum = vec![0f32; v.first()?.len()];
+                v.iter().for_each(|p| sum.iter_mut().zip(p).for_each(|(s, x)| *s += x));
+                let size = sum.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+                sum.iter_mut().for_each(|x| *x /= size);
+                Some((n, sum))
+            })
+            .collect())
+    })
+}
+
+fn close(a: &[f32], b: &[f32]) -> f32 {
+    (a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() * 100.0).round() / 100.0
+}
+
+/// For each note, the others at least [`JOINED`] close, the closest first.
+fn neighbours(all: &[(Note, Vec<f32>)]) -> Vec<Vec<(usize, f32)>> {
+    let mut out = vec![vec![]; all.len()];
+    for i in 0..all.len() {
+        for j in i + 1..all.len() {
+            let c = close(&all[i].1, &all[j].1);
+            if c >= JOINED {
+                out[i].push((j, c));
+                out[j].push((i, c));
+            }
+        }
+    }
+    out.iter_mut().for_each(|by: &mut Vec<(usize, f32)>| by.sort_by(|a, b| b.1.total_cmp(&a.1)));
+    out
+}
+
+/// The note that may say the same thing as `i` (see [`SAME`]).
+fn twin(i: usize, near: &[Vec<(usize, f32)>]) -> Option<usize> {
+    let (j, c) = *near[i].first()?;
+    let third = |k: usize| near[k].get(1).map_or(0.0, |x| x.1);
+    (c >= SAME && near[j].first()?.0 == i && c - third(i).max(third(j)) >= APART - 1e-4).then_some(j)
+}
+
+fn mapped() -> Result<Vec<(Note, Vec<f32>)>, String> {
+    let mut all = if on() { every_note(&Filter::default())? } else { vec![] };
+    all.truncate(MAP);
+    whole_notes(all)
+}
+
+/// The notes closest to one, the closest first; `same` marks one that may say the same thing.
+pub fn related(id: &str) -> Result<Vec<Value>, String> {
+    let all = mapped()?;
+    let Some(i) = all.iter().position(|(n, _)| n.id == id) else { return Ok(vec![]) };
+    let near = neighbours(&all);
+    let same = twin(i, &near);
+    let line = |j: usize| {
+        let n = &all[j].0;
+        json!({ "id": n.id, "ref": n.short, "title": n.title, "kind": n.kind, "topic": n.topic, "same": same == Some(j) })
+    };
+    Ok(near[i].iter().take(5).map(|x| line(x.0)).collect())
+}
+
+/// Every note with its closest three, for a map; the pairs that may say the same thing; and the
+/// notes whose closest five are nearly all of one other topic.
+pub fn map() -> Result<Value, String> {
+    let all = mapped()?;
+    let near = neighbours(&all);
+    let (mut links, mut same, mut elsewhere) = (vec![], vec![], vec![]);
+    for (i, (n, _)) in all.iter().enumerate() {
+        links.extend(near[i].iter().take(3).map(|(j, _)| (i.min(*j), i.max(*j))));
+        same.extend(twin(i, &near).filter(|j| *j > i).map(|j| (i, j)));
+        let topics: Vec<&str> = near[i].iter().take(5).filter_map(|(j, _)| all[*j].0.topic.as_deref()).collect();
+        let most = topics.iter().find(|t| topics.iter().filter(|x| x == t).count() >= 4);
+        elsewhere.extend(most.filter(|t| n.topic.as_deref() != Some(**t)).map(|t| (i, t.to_string())));
+    }
+    links.sort_unstable();
+    links.dedup();
+    Ok(json!({
+        "notes": all.iter().map(|(n, _)| json!({ "id": n.id, "ref": n.short, "title": n.title, "kind": n.kind, "topic": n.topic })).collect::<Vec<_>>(),
+        "links": links, "same": same, "elsewhere": elsewhere,
+    }))
 }
 
 // ---------- on and off ----------
@@ -708,6 +879,54 @@ mod tests {
         refresh().unwrap();
         assert!(ask("vehicle").is_empty());
         assert_eq!(with_kept(|k| Ok(k.notes.len())).unwrap(), 0);
+    }
+
+    #[test]
+    fn two_notes_may_be_the_same_when_they_stand_out_together_not_when_a_whole_series_is_close() {
+        // a series written to one pattern: all close, none closer than the next
+        let series = [vec![(1, 0.81), (2, 0.80)], vec![(0, 0.81), (2, 0.79)], vec![(0, 0.80), (1, 0.79)]];
+        assert_eq!(twin(0, &series), None);
+        // less close, but far from any third
+        let pair = [vec![(1, 0.77), (2, 0.60)], vec![(0, 0.77)], vec![(0, 0.60)]];
+        assert_eq!((twin(0, &pair), twin(1, &pair), twin(2, &pair)), (Some(1), Some(0), None));
+        assert_eq!(twin(0, &[vec![]]), None, "a note alone");
+    }
+
+    #[test]
+    fn the_map_joins_what_is_close_and_names_a_note_among_another_topic() {
+        let _g = fresh();
+        for i in 0..5 {
+            note(json!({ "title": format!("The car {i}"), "topic": "garage" }));
+        }
+        let stray = note(json!({ "title": "The vehicle", "topic": "kitchen" }));
+        let alone = note(json!({ "title": "Soup", "topic": "kitchen" }));
+        turn_on();
+        refresh().unwrap();
+        let m = map().unwrap();
+        let at = |id: &str| m["notes"].as_array().unwrap().iter().position(|n| n["id"] == id).unwrap();
+        assert_eq!(m["elsewhere"], json!([[at(&stray.id), "garage"]]));
+        assert!(!m["links"].as_array().unwrap().iter().any(|l| l[0] == at(&alone.id) || l[1] == at(&alone.id)));
+        assert_eq!(related(&stray.id).unwrap().len(), 5);
+        assert!(related(&alone.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn several_searches_bring_each_note_once_and_a_long_one_by_the_parts_asked_about() {
+        // Arrange: off, so by words: what a question has to go on before the model is there
+        let _g = fresh();
+        let far = |w: &str| format!("## {w}\n{}\n", format!("{w} filler ").repeat(80));
+        note(json!({ "title": "Deploys", "body": format!("How we ship.\n{}{}{}{}{}## Rollback\nzebra undo steps\n", far("alpha"), far("beta"), far("gamma"), far("delta"), far("epsilon")) }));
+        note(json!({ "title": "Zebra crossing", "body": "short and whole" }));
+        note(json!({ "title": "Zebra, mine alone", "hidden": true }));
+        // Act
+        let found = gather(&["zebra undo".into(), "zebra".into()], &Filter { for_assistant: true, ..Default::default() }, 8).unwrap();
+        // Assert
+        let mut titles: Vec<_> = found.iter().map(|(n, _)| n.title.as_str()).collect();
+        titles.sort_unstable();
+        assert_eq!(titles, ["Deploys", "Zebra crossing"]);
+        let long = &found.iter().find(|(n, _)| n.title == "Deploys").unwrap().1;
+        assert!(long.contains("How we ship") && long.contains("zebra undo steps"), "{long}");
+        assert!(!long.contains("gamma filler") && long.chars().count() <= WHOLE, "{} characters", long.chars().count());
     }
 
     #[test]

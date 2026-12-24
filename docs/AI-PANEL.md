@@ -62,6 +62,21 @@ are in a file of their own, `conduit-meaning.db`, which can be deleted and is ma
 the words come first, as without it; those only close in meaning are listed apart (`near` in
 `note_list`). Turning it off deletes the model and the numbers.
 
+A question can be asked of the notes (`ask.rs`; Ask beside the search box). The user's own Claude Code
+or Codex, picked there, answers from the (at most 8) notes the search on this Mac found; only when
+none of them answers does it put the question in other words, for one more search.
+It runs with its tools, settings, hooks and servers off, in an empty folder, and gets the notes through
+its input; notes hidden from the AI are never among them, and secrets are masked. For each sentence it
+copies the words of the note that say so, and Conduit looks for those words in that note: a sentence
+without them is marked. The question and those notes go to that AI's provider, which the box says
+before anything is sent. An answer can be kept as a draft: it waits in the inbox like anything the AI
+learns.
+
+Notes also shows them as a map, laid out by meaning (at most the newest 1000), with the pairs worth
+comparing (each the other's closest, well ahead of any third) and the notes whose closest are nearly
+all in one other topic. An open note names the ones closest to it. All of it is worked out from the
+numbers already kept: the model does not run for it.
+
 ## Tasks
 
 - Handoff ("Where it stands"): what is done, the next step, files, branch; the assistant writes it

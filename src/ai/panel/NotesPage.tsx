@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { NOTE_KINDS, byWord, call, openAiPage, when, type Meaning, type NearNote, type Note, type NoteKind, type Topic } from './api';
+import { AskBar } from './Ask';
 import { MeaningOffer, MeaningProgress } from './Meaning';
+import { NotesMap, Related } from './NotesMap';
 import { TopicTools } from './TopicTools';
 import { Blank, ByMark, ErrorLine, MarkdownField, RefChip, useDraft, useLoad, useResetWhenGone, useSaver } from './ui';
 
@@ -61,6 +63,7 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
     }
   };
   const [q, setQ] = useState('');
+  const [map, setMap] = useState(false);
   const [selected, setSelected] = useState<string | null>(focus);
   const qs = new URLSearchParams({ kind: view.kind, topic: view.topic, sort: view.sort, q: q.trim() });
   const { value, error, reload, setError } = useLoad(() => call<Note[]>('GET', `/notes?${qs}`), ['notes', 'topics'], [view.kind, view.topic, view.sort, q]);
@@ -141,94 +144,106 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
   );
 
   return (
-    <div className={`split ${selected ? 'split-has-detail' : ''}`}>
+    <div className={`split ${selected ? 'split-has-detail' : ''} ${map ? 'split-map' : ''}`}>
       <div className="split-list">
-        <div className="seg notes-tabs" role="tablist" aria-label="Kind">
-          {NOTE_KINDS.map((k) => (
-            <button key={k.id} type="button" role="tab" title={k.about} className={view.kind === k.id ? 'on' : ''} aria-selected={view.kind === k.id} onClick={() => keep({ ...view, kind: k.id })}>
-              {k.label}
-              {/* questions: how many are open (the rest are answered) */}
-              {counts && (
-                <span className="notes-tab-count" title={k.id === 'question' ? `${openQs} open, ${count('question') - openQs} answered` : undefined}>
-                  {k.id === 'question' ? openQs : count(k.id)}
-                </span>
-              )}
-            </button>
-          ))}
-        </div>
-        <div className="tasks-bar">
-          <input className="tasks-search notes-search" aria-label="Find notes" placeholder={meaning.value?.state === 'ready' ? 'Words, or a question in your own words…' : `Find ${kind.label.toLowerCase()}…`} value={q} spellCheck={false} onChange={(e) => setQ(e.target.value)} />
-        </div>
-        <MeaningProgress m={meaning.value} />
-        <div className="tasks-bar">
-          <select aria-label="Show topic" value={view.topic} onChange={(e) => keep({ ...view, topic: e.target.value })}>
-            <option value="">Every topic</option>
-            {/* the topics with notes; one with nothing at all is here too, to delete */}
-            {topics
-              .filter((t) => t.knowledge + t.notes > 0 || t.total === 0)
-              .map((t) => (
-                <option key={t.name} value={t.name}>
-                  {t.name}
-                  {t.knowledge + t.notes === 0 ? ' (empty)' : ''}
-                </option>
-              ))}
-          </select>
-          <select aria-label="Sort" value={view.sort} onChange={(e) => keep({ ...view, sort: e.target.value })}>
-            {SORTS.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.label}
-              </option>
-            ))}
-          </select>
-        </div>
-        {view.topic && <TopicTools key={view.topic} name={view.topic} topics={topics} onRenamed={(n) => keep({ ...view, topic: n })} onDeleted={() => keep({ ...view, topic: '' })} onError={setError} />}
-        <form
-          className="tasks-new notes-new"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void create();
-          }}
-        >
-          <input aria-label={`New ${kind.one}`} placeholder={kind.placeholder} value={newTitle} onChange={(e) => setNewTitle(e.target.value)} />
-          <input aria-label="Its topic" className="notes-new-topic" list="notes-new-topics" placeholder="Topic (optional)" value={newTopic} onChange={(e) => setNewTopic(e.target.value)} />
-          <datalist id="notes-new-topics">
-            {topics.map((t) => (
-              <option key={t.name} value={t.name} />
-            ))}
-          </datalist>
-          <button className="btn-primary btn-sm" disabled={!newTitle.trim()}>
-            Add
+        <div className="seg seg-sm notes-as" role="group" aria-label="Show the notes as">
+          <button type="button" className={map ? '' : 'on'} aria-pressed={!map} onClick={() => setMap(false)}>
+            List
           </button>
-        </form>
-        <ErrorLine error={error} />
-        <Duplicates kind={view.kind} onMerged={(id) => setSelected(id)} onError={setError} />
-        {value && list.length === 0 && near.length > 0 ? null : value && list.length === 0 ? (
-          <Blank title={q ? `No ${kind.one} has those words` : `No ${kind.label.toLowerCase()} yet`}>
-            {kind.about}. Add one above, or let the assistant: what it learns waits in your inbox for your yes.
-            {q && <MeaningOffer m={meaning.value} onError={setError} />}
-          </Blank>
-        ) : view.kind === 'question' ? (
-          <>
-            {open.length > 0 && <div className="tasks-group-head">Open · {open.length}</div>}
-            <ul className="tasks-rows">{open.map(row)}</ul>
-            {answered.length > 0 && <div className="tasks-group-head">Answered · {answered.length}</div>}
-            <ul className="tasks-rows">{answered.map(row)}</ul>
-            {withdrawn.length > 0 && <div className="tasks-group-head">Withdrawn · {withdrawn.length}</div>}
-            <ul className="tasks-rows">{withdrawn.map(row)}</ul>
-          </>
+          <button type="button" className={map ? 'on' : ''} aria-pressed={map} onClick={() => (setMap(true), setSelected(null))}>
+            Map
+          </button>
+        </div>
+        {map ? (
+          <NotesMap m={meaning.value} topic={view.topic} onTopic={(t) => keep({ ...view, topic: t })} selected={selected} onOpen={setSelected} />
         ) : (
-          <ul className="tasks-rows">{list.map(row)}</ul>
-        )}
-        {near.length > 0 && (
           <>
-            <div className="tasks-group-head">Close in meaning, from every tab · {near.length}</div>
-            <ul className="tasks-rows">{near.map(row)}</ul>
+            <div className="seg notes-tabs" role="tablist" aria-label="Kind">
+              {NOTE_KINDS.map((k) => (
+                <button key={k.id} type="button" role="tab" title={k.about} className={view.kind === k.id ? 'on' : ''} aria-selected={view.kind === k.id} onClick={() => keep({ ...view, kind: k.id })}>
+                  {k.label}
+                  {/* questions: how many are open (the rest are answered) */}
+                  {counts && (
+                    <span className="notes-tab-count" title={k.id === 'question' ? `${openQs} open, ${count('question') - openQs} answered` : undefined}>
+                      {k.id === 'question' ? openQs : count(k.id)}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+            <AskBar q={q} setQ={setQ} topic={view.topic} placeholder={meaning.value?.state === 'ready' ? 'Words, or a question…' : `Find ${kind.label.toLowerCase()}, or ask…`} onOpen={setSelected} />
+            <MeaningProgress m={meaning.value} />
+            <div className="tasks-bar">
+              <select aria-label="Show topic" value={view.topic} onChange={(e) => keep({ ...view, topic: e.target.value })}>
+                <option value="">Every topic</option>
+                {/* the topics with notes; one with nothing at all is here too, to delete */}
+                {topics
+                  .filter((t) => t.knowledge + t.notes > 0 || t.total === 0)
+                  .map((t) => (
+                    <option key={t.name} value={t.name}>
+                      {t.name}
+                      {t.knowledge + t.notes === 0 ? ' (empty)' : ''}
+                    </option>
+                  ))}
+              </select>
+              <select aria-label="Sort" value={view.sort} onChange={(e) => keep({ ...view, sort: e.target.value })}>
+                {SORTS.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {view.topic && <TopicTools key={view.topic} name={view.topic} topics={topics} onRenamed={(n) => keep({ ...view, topic: n })} onDeleted={() => keep({ ...view, topic: '' })} onError={setError} />}
+            <form
+              className="tasks-new notes-new"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void create();
+              }}
+            >
+              <input aria-label={`New ${kind.one}`} placeholder={kind.placeholder} value={newTitle} onChange={(e) => setNewTitle(e.target.value)} />
+              <input aria-label="Its topic" className="notes-new-topic" list="notes-new-topics" placeholder="Topic (optional)" value={newTopic} onChange={(e) => setNewTopic(e.target.value)} />
+              <datalist id="notes-new-topics">
+                {topics.map((t) => (
+                  <option key={t.name} value={t.name} />
+                ))}
+              </datalist>
+              <button className="btn-primary btn-sm" disabled={!newTitle.trim()}>
+                Add
+              </button>
+            </form>
+            <ErrorLine error={error} />
+            <Duplicates kind={view.kind} onMerged={(id) => setSelected(id)} onError={setError} />
+            {value && list.length === 0 && near.length > 0 ? null : value && list.length === 0 ? (
+              <Blank title={q ? `No ${kind.one} has those words` : `No ${kind.label.toLowerCase()} yet`}>
+                {kind.about}. Add one above, or let the assistant: what it learns waits in your inbox for your yes.
+                {q && <MeaningOffer m={meaning.value} onError={setError} />}
+              </Blank>
+            ) : view.kind === 'question' ? (
+              <>
+                {open.length > 0 && <div className="tasks-group-head">Open · {open.length}</div>}
+                <ul className="tasks-rows">{open.map(row)}</ul>
+                {answered.length > 0 && <div className="tasks-group-head">Answered · {answered.length}</div>}
+                <ul className="tasks-rows">{answered.map(row)}</ul>
+                {withdrawn.length > 0 && <div className="tasks-group-head">Withdrawn · {withdrawn.length}</div>}
+                <ul className="tasks-rows">{withdrawn.map(row)}</ul>
+              </>
+            ) : (
+              <ul className="tasks-rows">{list.map(row)}</ul>
+            )}
+            {near.length > 0 && (
+              <>
+                <div className="tasks-group-head">Close in meaning, from every tab · {near.length}</div>
+                <ul className="tasks-rows">{near.map(row)}</ul>
+              </>
+            )}
           </>
         )}
       </div>
       <div className="split-detail">
         {current ? (
-          <NoteDetail key={current.id} n={current} hidden={!listed} topics={topics} onBack={() => setSelected(null)} />
+          <NoteDetail key={current.id} n={current} hidden={!map && !listed} topics={topics} onBack={() => setSelected(null)} onOpen={setSelected} />
         ) : (
           <Blank title={selected ? 'Not in this list' : 'Pick one'}>{selected ? 'It does not match what is shown.' : 'Its text, its topic, and a question’s answer open here.'}</Blank>
         )}
@@ -273,7 +288,7 @@ function skillName(title: string): string {
   return (title.toLowerCase().match(/[a-z0-9]+/g) ?? []).slice(0, 5).join('-');
 }
 
-function NoteDetail({ n: kept, hidden, topics, onBack }: { n: Note; hidden: boolean; topics: Topic[]; onBack: () => void }) {
+function NoteDetail({ n: kept, hidden, topics, onBack, onOpen }: { n: Note; hidden: boolean; topics: Topic[]; onBack: () => void; onOpen: (id: string) => void }) {
   const { item: n, save, error, setError } = useSaver(kept, (change) => call('PATCH', `/notes/${kept.id}`, change));
   const del = useArmedConfirm();
   const title = useDraft(n.title, (v) => (v.trim() ? save({ title: v }) : (setError('A note needs a title.'), 'reset')));
@@ -444,6 +459,7 @@ function NoteDetail({ n: kept, hidden, topics, onBack }: { n: Note; hidden: bool
           <MarkdownField id="note-answer" label="Answer" value={n.answer} save={(v) => save({ answer: v })} rows={5} placeholder="Written in, it is answered" />
         </>
       )}
+      <Related id={n.id} onOpen={onOpen} />
       <div className="task-meta faint">
         Written by {byWord(n.createdBy)} {when(n.createdAt)} · changed {when(n.updatedAt)}
         {n.recurrences > 1 && <> · learned {n.recurrences} times</>}

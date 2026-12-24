@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Markdown } from './ui';
 import { everyMinute } from './RulesPage';
+import { layout } from './mapLayout';
 import { workingWords } from './OverviewPage';
 import { matchesShow } from './TasksPage';
 import { shownSessions, times } from './SessionsPage';
@@ -25,6 +26,18 @@ describe('the usage chart', () => {
     expect(pts[59]).toEqual({ t: Date.parse('2026-12-14T10:30:00Z'), v: 0 });
     expect(pts[57]).toEqual({ t: Date.parse('2026-12-14T10:28:00Z'), v: 4 });
     expect(pts.every((p) => p.v >= 0)).toBe(true);
+  });
+});
+
+describe('the map of notes', () => {
+  it('puts joined notes closer than others, the same way each time, inside its frame', () => {
+    const links: [number, number][] = [[0, 1], [1, 2], [0, 2], [3, 4], [4, 5], [3, 5]];
+    const at = layout(6, links);
+    const far = (a: number, b: number) => Math.hypot(at[a].x - at[b].x, at[a].y - at[b].y);
+    expect(Math.max(far(0, 1), far(1, 2), far(3, 4), far(4, 5))).toBeLessThan(Math.min(far(0, 3), far(1, 4), far(2, 5)));
+    expect(layout(6, links)).toEqual(at);
+    expect(at.every((p) => p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1)).toBe(true);
+    expect(layout(1, [])).toEqual([{ x: 0.5, y: 0.5 }]);
   });
 });
 
