@@ -52,6 +52,15 @@ more, Chinese two characters side by side), not by search, and the assistant sea
 itself. The old `conduit-todo.json` is imported once on first
 start and renamed `conduit-todo.json.imported`.
 
+Notes can also be found by meaning (`meaning.rs`), off until the user turns it on in Notes. A small
+model, EmbeddingGemma 300M (4-bit, ONNX Runtime, Apple Silicon only), turns each part of a note and
+the search into numbers that lie close when the meanings do. Turning it on downloads the model once
+from Hugging Face (218 MB, checked by SHA-256, kept in `models/`); it runs on this Mac and no note
+leaves it. It takes about 0.5 GB of memory while used and is let go after 2 minutes idle. The numbers
+are in a file of their own, `conduit-meaning.db`, which can be deleted and is made again. Notes with
+the words come first, as without it; those only close in meaning are listed apart (`near` in
+`note_list`). Turning it off deletes the model and the numbers.
+
 ## Tasks
 
 - Handoff ("Where it stands"): what is done, the next step, files, branch; the assistant writes it

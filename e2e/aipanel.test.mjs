@@ -4,6 +4,7 @@
 
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { launchBrowser, startConduit } from './lib/conduit.mjs';
@@ -391,6 +392,16 @@ describe('Notes by kind', () => {
     assert.equal((await c.api('/api/ai-panel/notes?kind=lesson&q=ledger')).json.value[0].kind, 'lesson');
     await panel().getByLabel('Show topic').selectOption('');
     await panel().getByLabel('Sort').selectOption('newest');
+  });
+
+  it('keeps search by meaning off, and its model not downloaded, until the user turns it on', async () => {
+    const m = (await c.api('/api/ai-panel/notes/meaning')).json.value;
+    assert.deepEqual([m.state, m.got], ['off', 0]);
+    assert.deepEqual((await c.api('/api/ai-panel/notes/near?q=ledger')).json.value, []);
+    assert.equal((await c.mcp('note_list', { q: 'ledger' })).json.near, undefined);
+    assert.equal(existsSync(join(c.dir, 'models')), false);
+    // offered where this Mac can run it, with what it costs
+    if (m.supported) assert.match(await panel().locator('.notes-meaning').textContent(), /Downloads a \d+ MB model once/);
   });
 
   it('lists a topic where it has something: Notes for one with notes only, not Tasks; and manages it there', async () => {

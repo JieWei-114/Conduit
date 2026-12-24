@@ -31,6 +31,11 @@ pub const SETTINGS: &[(&str, &str, &str)] = &[
         "the assistant keeps the knowledge and lessons it learns without asking",
     ),
     (
+        "notes.meaning",
+        "false",
+        "notes are found by what they mean too, with a model kept on this Mac",
+    ),
+    (
         "usage.callsPerMinute",
         "30",
         "above this many calls a minute, usage shows amber",

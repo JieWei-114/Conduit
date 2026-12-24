@@ -98,6 +98,25 @@ export interface Note {
   updatedAt: string;
 }
 
+/** A note close in meaning to what was searched for, though without its words. */
+export interface NearNote extends Note {
+  /** the part of it that is closest */
+  passage: string;
+  /** 0 to 1 */
+  closeness: number;
+}
+
+/** Search by meaning: how it stands. Sizes in bytes, the rest in notes. */
+export interface Meaning {
+  supported: boolean;
+  state: 'off' | 'downloading' | 'reading' | 'ready' | 'error';
+  error: string;
+  size: number;
+  got: number;
+  toRead: number;
+  read: number;
+}
+
 export interface Topic {
   name: string;
   open: number;

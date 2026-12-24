@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
-import { NOTE_KINDS, byWord, call, openAiPage, when, type Note, type NoteKind, type Topic } from './api';
+import { NOTE_KINDS, byWord, call, openAiPage, when, type Meaning, type NearNote, type Note, type NoteKind, type Topic } from './api';
 import { TopicTools } from './TopicTools';
 import { Blank, ByMark, ErrorLine, MarkdownField, RefChip, useDraft, useLoad, useResetWhenGone, useSaver } from './ui';
 
@@ -81,6 +81,8 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focus]);
   const list = value ?? [];
+  const meaning = useLoad(() => call<Meaning>('GET', '/notes/meaning'), ['meaning']);
+  const near = useNear(q, view.topic, meaning.value?.state).filter((n) => !list.some((l) => l.id === n.id));
   // the note open stays open when it leaves what is shown (a question answered, moved to another
   // tab, another topic): read alone
   const listed = list.find((n) => n.id === selected) ?? null;
@@ -110,14 +112,17 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
   const open = view.kind === 'question' ? list.filter((n) => n.status === 'open') : [];
   const answered = view.kind === 'question' ? list.filter((n) => n.status === 'answered') : [];
   const withdrawn = view.kind === 'question' ? list.filter((n) => n.status === 'withdrawn') : [];
-  const row = (n: Note) => (
+  const row = (n: Note | NearNote) => (
     <li key={n.id} className={`task-row ${n.id === selected ? 'active' : ''} ${n.status === 'answered' || n.status === 'withdrawn' ? 'note-done' : ''}`}>
       <button type="button" className="task-row-main" aria-current={n.id === selected || undefined} onClick={() => setSelected(n.id)}>
         <span className="task-row-title">
           <span className="ref-no">{n.ref}</span>
           {n.title}
         </span>
+        {'passage' in n && n.passage && <span className="note-passage">{n.passage}</span>}
         <span className="task-row-meta">
+          {/* close in meaning: from every tab, so each says which it is of */}
+          {'passage' in n && <span className="note-kind">{NOTE_KINDS.find((k) => k.id === n.kind)?.one}</span>}
           {n.kind === 'question' && n.asked && <span className="note-kind note-open">Waiting for you</span>}
           {n.recurrences > 1 && <span className="text-warn">×{n.recurrences}</span>}
           {n.stale && <span className="text-warn">may be stale</span>}
@@ -151,8 +156,9 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
           ))}
         </div>
         <div className="tasks-bar">
-          <input className="tasks-search notes-search" aria-label="Find notes" placeholder={`Find ${kind.label.toLowerCase()}…`} value={q} spellCheck={false} onChange={(e) => setQ(e.target.value)} />
+          <input className="tasks-search notes-search" aria-label="Find notes" placeholder={meaning.value?.state === 'ready' ? 'Words, or a question in your own words…' : `Find ${kind.label.toLowerCase()}…`} value={q} spellCheck={false} onChange={(e) => setQ(e.target.value)} />
         </div>
+        <MeaningLine m={meaning.value} onChanged={meaning.reload} onError={setError} />
         <div className="tasks-bar">
           <select aria-label="Show topic" value={view.topic} onChange={(e) => keep({ ...view, topic: e.target.value })}>
             <option value="">Every topic</option>
@@ -195,7 +201,7 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
         </form>
         <ErrorLine error={error} />
         <Duplicates kind={view.kind} onMerged={(id) => setSelected(id)} onError={setError} />
-        {value && list.length === 0 ? (
+        {value && list.length === 0 && near.length > 0 ? null : value && list.length === 0 ? (
           <Blank title={q ? `No ${kind.one} has those words` : `No ${kind.label.toLowerCase()} yet`}>
             {kind.about}. Add one above, or let the assistant: what it learns waits in your inbox for your yes.
           </Blank>
@@ -211,6 +217,12 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
         ) : (
           <ul className="tasks-rows">{list.map(row)}</ul>
         )}
+        {near.length > 0 && (
+          <>
+            <div className="tasks-group-head">Close in meaning, from every tab · {near.length}</div>
+            <ul className="tasks-rows">{near.map(row)}</ul>
+          </>
+        )}
       </div>
       <div className="split-detail">
         {current ? (
@@ -219,6 +231,82 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
           <Blank title={selected ? 'Not in this list' : 'Pick one'}>{selected ? 'It does not match what is shown.' : 'Its text, its topic, and a question’s answer open here.'}</Blank>
         )}
       </div>
+    </div>
+  );
+}
+
+/** The notes close in meaning to what is typed, once the typing rests: of every kind, since a
+ *  question in one's own words does not know which tab its answer is in. */
+function useNear(q: string, topic: string, state: Meaning['state'] | undefined): NearNote[] {
+  const [found, setFound] = useState<{ q: string; notes: NearNote[] }>({ q: '', notes: [] });
+  const asked = q.trim();
+  const ready = state === 'ready' || state === 'reading';
+  useEffect(() => {
+    if (!asked || !ready) return;
+    let current = true;
+    const t = setTimeout(() => {
+      // failing, the notes with the words are still shown
+      call<NearNote[]>('GET', `/notes/near?${new URLSearchParams({ q: asked, topic })}`).then(
+        (notes) => current && setFound({ q: asked, notes }),
+        () => undefined,
+      );
+    }, 250);
+    return () => {
+      current = false;
+      clearTimeout(t);
+    };
+  }, [asked, topic, ready]);
+  // what was found for other words is not shown under these
+  return ready && asked && found.q === asked ? found.notes : [];
+}
+
+const mb = (bytes: number) => Math.round(bytes / 1e6);
+
+/** Search by meaning, under the search box: what it is and what it takes while it is off, how
+ *  far it is while it gets ready, and a small way out when it is on. */
+function MeaningLine({ m, onChanged, onError }: { m: Meaning | null; onChanged: () => void; onError: (e: string) => void }) {
+  const off = useArmedConfirm();
+  if (!m || !m.supported) return null;
+  const set = async (on: boolean) => {
+    try {
+      await call('POST', '/notes/meaning', { on });
+      onChanged();
+    } catch (e) {
+      onError((e as Error).message);
+    }
+  };
+  const turnOff = (
+    <button type="button" className="btn-ghost btn-sm" title="Deletes the model from this Mac. Your notes stay." onClick={() => (off.isArmed('off') ? void set(false) : off.arm('off'))} onMouseLeave={off.disarm} onBlur={off.disarm}>
+      {off.showsArmed('off') ? confirmLabel('delete the model') : 'Turn off'}
+    </button>
+  );
+  if (m.state === 'off')
+    return (
+      <div className="notes-meaning">
+        <span>Find notes by asking in your own words, not only by exact words. Downloads a {mb(m.size)} MB model once; your notes stay on this Mac.</span>
+        <button type="button" className="btn-sm" onClick={() => void set(true)}>
+          Turn on
+        </button>
+      </div>
+    );
+  if (m.state === 'error')
+    return (
+      <div className="notes-meaning">
+        <span className="text-warn" role="status">
+          Search by meaning is not ready: {m.error}
+        </span>
+        <button type="button" className="btn-sm" onClick={() => void set(true)}>
+          Try again
+        </button>
+        {turnOff}
+      </div>
+    );
+  return (
+    <div className="notes-meaning">
+      <span role="status">
+        {m.state === 'downloading' ? `Downloading the model: ${mb(m.got)} of ${mb(m.size)} MB` : m.state === 'reading' ? `Reading your notes: ${m.read} of ${m.toRead}` : 'Also finds notes by meaning'}
+      </span>
+      {turnOff}
     </div>
   );
 }

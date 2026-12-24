@@ -203,7 +203,7 @@ fn add_note(a: NoteAddOne) -> Result<Value, String> {
 #[tool_router(router = notes_router, vis = "pub(crate)")]
 impl Conduit {
     #[tool(
-        description = "Notes, by kind: knowledge, lessons, questions (open ones first) and notes; by topic, by words (Chinese, Japanese and Korean found anywhere in the text); newest first unless `sort` says. get N12 reads one whole. Not given every session: read them when the work calls for it."
+        description = "Notes, by kind: knowledge, lessons, questions (open ones first) and notes; by topic, by words (Chinese, Japanese and Korean found anywhere in the text); newest first unless `sort` says. With `q`, `near` holds those close in meaning though without the words (when the user has that on): ask in a plain sentence, and again in parts when it takes several notes. get N12 reads one whole. Not given every session: read them when the work calls for it."
     )]
     async fn note_list(
         &self,
@@ -218,10 +218,39 @@ impl Conduit {
             limit: Some(a.limit.unwrap_or(50).min(200)),
             for_assistant: true,
         };
-        result(
-            panel::notes::list(&f)
-                .map(|ns| json!({ "notes": ns.iter().map(note_line).collect::<Vec<_>>() })),
-        )
+        result(match panel::notes::list(&f) {
+            Err(e) => Err(e),
+            Ok(ns) => {
+                let mut v = json!({ "notes": ns.iter().map(note_line).collect::<Vec<_>>() });
+                let there: std::collections::HashSet<String> =
+                    ns.into_iter().map(|n| n.id).collect();
+                let near = tokio::task::spawn_blocking(move || panel::meaning::near(&f, 10))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                match near {
+                    Ok(near) => {
+                        let near: Vec<Value> = near
+                            .iter()
+                            .filter(|n| !there.contains(&n.note.id))
+                            .map(|n| {
+                                let mut l = note_line(&n.note);
+                                let o = l.as_object_mut().expect("an object");
+                                o.remove("summary");
+                                o.remove("answer");
+                                o.insert("passage".into(), json!(n.passage));
+                                l
+                            })
+                            .collect();
+                        if !near.is_empty() {
+                            v["near"] = json!(near);
+                        }
+                    }
+                    // those with the words are still an answer
+                    Err(e) => eprintln!("ai panel: a search by meaning failed ({e})"),
+                }
+                Ok(v)
+            }
+        })
     }
 
     #[tool(

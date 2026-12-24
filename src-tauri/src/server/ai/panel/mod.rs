@@ -8,6 +8,7 @@ pub mod continuity;
 pub mod conversations;
 pub mod db;
 pub mod inbox;
+pub mod meaning;
 pub mod notes;
 pub mod overview;
 pub mod recycle;
@@ -151,6 +152,11 @@ pub fn changed(what: &'static str) {
         TASKS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let _ = CHANGES.send(what);
+}
+
+/// Each change from now on, by name.
+pub fn changes() -> broadcast::Receiver<&'static str> {
+    CHANGES.subscribe()
 }
 
 /// Counts task changes: what is worked out from the tasks is kept until it moves.

@@ -485,6 +485,8 @@ pub async fn serve(port: u16) -> std::io::Result<()> {
             tokio::task::spawn_blocking(ai::panel::trim_to_rules);
         }
     });
+    // notes found by meaning: what changed is read again (nothing while the user has it off)
+    tokio::spawn(ai::panel::meaning::follow());
     // an assistant whose client went away without closing its connection (killed, cut off):
     // its session ends within a minute or so, not after the idle limit
     tokio::spawn(async {

@@ -623,6 +623,14 @@ fn store_path() -> PathBuf {
     crate::server::settings::data_dir().join("conduit-ai.db")
 }
 
+/// A file kept beside the store (in a test, beside the test's own).
+pub fn beside(name: &str) -> PathBuf {
+    let store = store_path();
+    #[cfg(test)]
+    let name = &format!("{}-{name}", store.file_name().unwrap_or_default().to_string_lossy());
+    store.with_file_name(name)
+}
+
 /// Open (creating, owner-only, and bringing up to the current schema) the store at `path`.
 fn open_at(path: &Path) -> Result<Db, String> {
     let conn = Connection::open(path)

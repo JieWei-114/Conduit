@@ -133,6 +133,13 @@ security-framework = "3"
 # a quit from the Dock, an AppleEvent or logout waits for the page to save (main.rs)
 objc2 = "0.6"
 
+# search by meaning (server/ai/panel/meaning.rs): the model's runtime and its tokenizer. Apple
+# Silicon alone: ONNX Runtime publishes no build for Intel Macs any more, so there Conduit is
+# built without it and the search stays by words
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-24", "download-binaries", "tls-rustls"] }
+tokenizers = { version = "1", default-features = false, features = ["bpe", "normalizers", "serialize", "regex", "convert"] }
+
 [dev-dependencies]
 proptest = "1"
 # brotli bodies for the decoder's tests

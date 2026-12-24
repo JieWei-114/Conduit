@@ -1509,6 +1509,8 @@ pub fn routes() -> Router {
     Router::new()
         .route("/", routing::get(list_route).post(create_route))
         .route("/duplicates", routing::get(duplicates_route))
+        .route("/near", routing::get(near_route))
+        .route("/meaning", routing::get(meaning_route).post(set_meaning_route))
         .route("/merge", routing::post(merge_route))
         .route("/merges", routing::get(merges_route))
         .route("/merges/:id/undo", routing::post(unmerge_route))
@@ -1529,6 +1531,26 @@ fn answer<T: Serialize>(r: Result<T, String>) -> Json<Value> {
 
 async fn list_route(Query(f): Query<Filter>) -> Json<Value> {
     answer(list(&f))
+}
+/// What is close in meaning, asked beside the list: the first search after a while waits for the
+/// model, and the notes with the words themselves should not wait with it.
+async fn near_route(Query(f): Query<Filter>) -> Json<Value> {
+    let most = f.limit.unwrap_or(8).min(50);
+    answer(
+        tokio::task::spawn_blocking(move || super::meaning::near(&f, most))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string())),
+    )
+}
+async fn meaning_route() -> Json<Value> {
+    answer(Ok(super::meaning::state()))
+}
+#[derive(Deserialize)]
+struct MeaningArgs {
+    on: bool,
+}
+async fn set_meaning_route(Json(m): Json<MeaningArgs>) -> Json<Value> {
+    answer(super::meaning::set(m.on))
 }
 async fn get_route(Path(id): Path<String>) -> Json<Value> {
     answer(get(&id).and_then(|n| n.ok_or_else(|| format!("there is no note {id}"))))
