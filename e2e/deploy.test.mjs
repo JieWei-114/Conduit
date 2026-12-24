@@ -638,7 +638,10 @@ describe('Kubernetes', { skip: !K8S && unproven('a rollout, its pods and events,
     kc('rollout', 'status', 'deploy/web', '--timeout=180s');
     const after = kc('get', 'pods', '-l', 'app=web', '-o', 'jsonpath={.items[*].metadata.name}').split(' ').filter((n) => n && !before.includes(n));
     assert.ok(after.length > 0);
-    // nginx prints as it starts: a new pod's lines come in, its name shown beside each
+    // nginx prints as it starts: a new pod's lines come in, its name shown beside each. One line of
+    // each pod is shown: the list draws only the rows near its end, and a pod's may be above them
+    const only = logs.getByLabel('Show lines with', { exact: true });
+    await only.fill('start worker processes');
     const row = logs.getByRole('log', { name: 'Log lines' }).locator('.log-row', { has: page.locator('.log-pod', { hasText: after[0] }) }).first();
     await shows(row, logs.locator('.right'), 30000);
     // read apart from its pod's name, the line's own level counts: nginx's `[notice]` is info (a
@@ -646,6 +649,7 @@ describe('Kubernetes', { skip: !K8S && unproven('a rollout, its pods and events,
     const notice = logs.getByRole('log', { name: 'Log lines' }).locator('.log-row', { has: page.locator('.log-pod', { hasText: after[0] }), hasText: '[notice]' }).first();
     await notice.waitFor({ timeout: 30000 });
     assert.equal(await notice.locator('.log-lv').textContent(), 'info');
+    await only.fill('');
     await page.getByRole('tab', { name: 'Deploy', exact: true }).click();
   });
 
