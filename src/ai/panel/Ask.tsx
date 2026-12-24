@@ -128,12 +128,14 @@ function Said({ a, topic, onOpen, onClose }: { a: Answer; topic: string; onOpen:
         const checked = s.sources.some((x) => x.found);
         return (
           <div key={i} className={checked ? 'ask-said' : 'ask-said ask-unsure'}>
-            <span>{s.text}</span>{' '}
-            {s.sources.map((x) => (
-              <button key={x.ref} type="button" className="ref-chip" title={`Open ${x.ref}: ${note(x.ref)?.title ?? ''}`} onClick={() => note(x.ref) && onOpen(note(x.ref)!.id)}>
-                {x.ref}
-              </button>
-            ))}
+            <span>{s.text}</span>
+            <span className="ask-refs">
+              {s.sources.map((x) => (
+                <button key={x.ref} type="button" className="ref-chip" title={`Open ${x.ref}: ${note(x.ref)?.title ?? ''}`} onClick={() => note(x.ref) && onOpen(note(x.ref)!.id)}>
+                  {x.ref}
+                </button>
+              ))}
+            </span>
             {!checked && <span className="ask-warn">Not found in your notes: check it yourself</span>}
             {quotes &&
               s.sources
@@ -157,11 +159,11 @@ function Said({ a, topic, onOpen, onClose }: { a: Answer; topic: string; onOpen:
         </span>
         {draft && (
           <span className="ask-actions">
-            <button type="button" className="btn-ghost btn-sm" aria-expanded={quotes} onClick={() => setQuotes(!quotes)}>
+            <button type="button" className="btn-secondary btn-sm" aria-expanded={quotes} onClick={() => setQuotes(!quotes)}>
               {quotes ? 'Hide the original words' : 'Show the original words'}
             </button>
             {kept ? (
-              <button type="button" className="btn-ghost btn-sm" onClick={() => (kept.inbox ? openAiPage('inbox') : onOpen(kept.note!))}>
+              <button type="button" className="btn-secondary btn-sm" onClick={() => (kept.inbox ? openAiPage('inbox') : onOpen(kept.note!))}>
                 {kept.inbox ? 'In your Inbox: open it' : 'Kept: open it'}
               </button>
             ) : (

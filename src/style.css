@@ -1481,25 +1481,27 @@ button.chip-pick.on { background: var(--accent-dim); }
 .map-note:hover > span:last-child { text-decoration: underline; }
 .map-note:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .note-related { margin-top: var(--s-4); }
-.ask-actions { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+.ask-actions { flex: 1 1 100%; display: grid; grid-template-columns: 1fr 1fr; gap: var(--s-2); }
 @media (max-width: 640px) { .map-plot text { font-size: 26px; } }
 
 /* a question asked of the notes, and its answer */
 .ask-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s-2); }
-.ask-who { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); margin: 0; padding: 0 var(--s-1); font-size: var(--fs-xs); font-weight: 400; color: var(--text-dim); }
+.ask-who { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--s-2); margin: 0; font-size: var(--fs-xs); font-weight: 400; color: var(--text-dim); }
 .ask-who select { width: auto; min-height: 0; height: 26px; padding-block: 0; font-size: var(--fs-xs); }
 .ask-answer { display: grid; gap: var(--s-2); padding: var(--s-3); border: 1px solid var(--border-soft); border-radius: var(--r-sm); background: var(--panel); font-size: var(--fs-sm); line-height: 1.6; overflow-wrap: anywhere; }
 .ask-waiting, .ask-head, .ask-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--s-2); }
-.ask-head { align-items: start; }
 .ask-head h3 { margin: 0; font-size: var(--fs-sm); }
-.ask-said .ref-chip { margin-inline-end: var(--s-1); }
+/* the numbers in a column of their own, whatever the length of the sentence */
+.ask-said { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s-1) var(--s-3); align-items: start; padding-bottom: var(--s-2); border-bottom: 1px solid var(--border-soft); }
+.ask-refs { display: grid; gap: var(--s-1); justify-items: stretch; }
+.ask-said > .ask-warn, .ask-said > .ask-quote { grid-column: 1; }
 .ask-unsure > span:first-child { color: var(--text-dim); }
 .ask-warn { color: var(--warn); font-size: var(--fs-xs); }
 .ask-quote { display: block; margin-top: var(--s-1); padding-inline-start: var(--s-2); border-inline-start: 2px solid var(--border-soft); color: var(--text-dim); font-size: var(--fs-xs); }
 /* the whole question is no word search: that no note has its words is no news beside an answer */
 .ask-answer ~ .tasks-empty { display: none; }
 .ask-missing { color: var(--text-dim); }
-.ask-foot { flex-wrap: wrap; border-top: 1px solid var(--border-soft); padding-top: var(--s-2); color: var(--text-dim); font-size: var(--fs-xs); }
+.ask-foot { flex-wrap: wrap; color: var(--text-dim); font-size: var(--fs-xs); }
 .notes-meaning-offer { display: grid; gap: var(--s-2); justify-items: center; margin-top: var(--s-3); }
 .rules-meaning { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-3); }
 .rules-meaning > * { margin: 0; }
