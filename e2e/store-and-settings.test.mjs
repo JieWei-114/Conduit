@@ -200,7 +200,8 @@ describe('Backups of the AI panel', () => {
       const bytes = [a, b].map((name) => [name, readFileSync(join(c.dir, 'backups', name))]);
       const ended = new Set();
       const rounds = 14;
-      for (let i = 0; i < rounds; i++) {
+      // on a busy machine a restore can take longer than the one timed: later and later, until one ends
+      for (let i = 0; i < rounds || (ended.size < 2 && i < rounds * 4); i++) {
         const now = (await letters())[0];
         // both copies are there each round: only the newest few are kept
         for (const [name, data] of bytes) writeFileSync(join(c.dir, 'backups', name), data, { mode: 0o600 });

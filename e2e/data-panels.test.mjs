@@ -927,6 +927,8 @@ describe('What is shown of one server never acts on, or shows under, another', (
       const q = JSON.parse(localStorage.getItem('conduit.db.queries.v1'));
       localStorage.setItem('conduit.db.queries.v1', JSON.stringify(q.map((x) => ({ ...x, conn: 'gone' }))));
     });
+    // saved first: a page that leaves with much data unsaved can be gone before it is sent
+    await until(async () => JSON.parse(await readFile(join(c.dir, 'conduit-data.json'), 'utf8'))['conduit.db.queries.v1'].includes('gone'), 5000);
     await page.reload();
     db = page.getByRole('tabpanel', { name: 'DB' });
     await list.getByRole('button', { name: /^orders/ }).click();
