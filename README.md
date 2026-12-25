@@ -40,6 +40,7 @@ React UI, in one native window. Rust 1.95 or later and Node ≥ 20.11 with pnpm 
 `pnpm bundle` builds for both Mac architectures, so it also needs their Rust targets.
 
 ```bash
+brew install protobuf   # once: protoc, which builds the Pulsar client
 rustup target add aarch64-apple-darwin x86_64-apple-darwin   # once, for pnpm bundle
 pnpm install     # JS deps for the UI
 pnpm dev         # hot-reload dev — Tauri window + Vite UI, Rust API on :7788
