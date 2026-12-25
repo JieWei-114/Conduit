@@ -404,7 +404,7 @@ async fn users(run: Arc<Running>, http: reqwest::Client, most: u64) {
                 // the next free place in time, one after the other for all of them
                 let gap = 1_000_000 / most;
                 let now = run.began.elapsed().as_micros() as u64;
-                let mine = run.next.fetch_update(Relaxed, Relaxed, |n| Some(n.max(now) + gap)).map_or(now, |n| n.max(now));
+                let mine = run.next.try_update(Relaxed, Relaxed, |n| Some(n.max(now) + gap)).map_or(now, |n| n.max(now));
                 // under a millisecond ahead is on time: a timer cannot wait less than one
                 if run.over() || (mine > now + 1000 && !wait_until(&run, run.began + Duration::from_micros(mine)).await) {
                     return;

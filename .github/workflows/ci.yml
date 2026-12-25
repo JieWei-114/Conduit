@@ -30,7 +30,8 @@ jobs:
           cache: pnpm
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
-          toolchain: stable
+          # the one it is written with: a newer one's lints would fail a change that did nothing wrong
+          toolchain: 1.97.1
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -40,6 +41,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm exec tsc --noEmit
+      # the Rust side builds the window's files into the program
+      - run: pnpm exec vite build
       - run: cargo clippy --locked --all-targets --features devserve --manifest-path src-tauri/Cargo.toml -- -D warnings
       - run: cargo test --locked --features devserve --lib --manifest-path src-tauri/Cargo.toml
       - run: pnpm exec playwright-core install chromium
