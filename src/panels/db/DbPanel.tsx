@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useFlash } from '../../hooks/useFlash';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { csvFile, lastRunText, resultText, savedForm, timeoutProblem, TIMEOUT_DEFAULT_S, TIMEOUT_MAX_S, type Driver } from './dbText';
@@ -20,6 +20,8 @@ import { formatJson } from '../../lib/json';
 import type { AttemptError, AttemptLog } from '../../lib/types';
 import { forAi, reportAiResult, useAiHeld, useAiPrepare, type AiTag } from '../../ai/assistant';
 import { AiNote } from '../../ai/AiNote';
+import { SavedQueries } from './SavedQueries';
+import { DRIVER_NAME, LS_QUERIES, loadQueries, whereToOpen, type SavedQuery } from './queryStore';
 
 const LS_FORM = 'conduit.db.form.v1';
 /** What the assistant is told when the user ran a query of their own in place of its own. */
@@ -61,7 +63,6 @@ const PLACEHOLDER_URL: Record<Driver, string> = {
   mongodb: 'mongodb://user:pass@localhost:27017/mydb',
   clickhouse: 'http://user:pass@localhost:8123/mydb',
 };
-const DRIVER_NAME: Record<Driver, string> = { postgres: 'PostgreSQL', mysql: 'MySQL', mongodb: 'MongoDB', clickhouse: 'ClickHouse' };
 const PLACEHOLDER_QUERY: Record<Driver, string> = {
   postgres: 'SELECT * FROM users LIMIT 20',
   mysql: 'SELECT * FROM users LIMIT 20',
@@ -176,6 +177,11 @@ interface DbTab {
    *  that connection is AI can read and the tab still runs on it, else only how it went. `query` is
    *  the text it prepared: a different query the user runs is not reported as its own */
   ai?: AiTag & { conn: string; query: string };
+  /** the saved query it was opened from or saved as, with its text then */
+  saved?: { name: string; query: string };
+  /** where a saved query opened, when that is not where the user was: said until it runs or the
+   *  tab moves on from that connection; not kept across a restart */
+  openNote?: { text: string; url: string };
   /** the last Run's outcome in a line, kept across a restart; its rows are not (they can be large
    *  and hold anything), so a reopened tab says what it showed and offers to run it again */
   lastRun?: { at: string; text: string };
@@ -188,6 +194,7 @@ function loadTabs(): { tabs: DbTab[]; activeId: number } {
         id: t.id ?? i + 1,
         form: savedForm(DEFAULTS, t.form),
         ...(typeof t.picked === 'string' ? { picked: t.picked } : {}),
+        ...(t.saved && typeof t.saved.name === 'string' && typeof t.saved.query === 'string' ? { saved: { name: t.saved.name, query: t.saved.query } } : {}),
         ...(t.lastRun && typeof t.lastRun.at === 'string' && typeof t.lastRun.text === 'string' ? { lastRun: { at: t.lastRun.at, text: t.lastRun.text } } : {}),
       }));
       const activeId = tabs.some((t) => t.id === raw.activeId) ? raw.activeId : tabs[0].id;
@@ -227,6 +234,13 @@ export default function DbPanel() {
     conns.find((c) => c.driver === form.driver && c.url === form.url.trim())?.name ||
     '';
   const setPicked = (name: string) => setTabs((ts) => ts.map((t) => (t.id === active.id ? { ...t, picked: name || undefined } : t)));
+  const [queries, setQueries] = useState<SavedQuery[]>(loadQueries);
+  const persistQueries = (next: SavedQuery[]) => {
+    setQueries(next);
+    localStorage.setItem(LS_QUERIES, JSON.stringify(next));
+    // a tab whose saved query is gone is a query of its own again
+    setTabs((ts) => ts.map((t) => (t.saved && !next.some((q) => q.name === t.saved!.name) ? { ...t, saved: undefined } : t)));
+  };
   const connDelete = useArmedConfirm();
   const [tableFilter, setTableFilter] = useState('');
   const [hist, setHist] = useState<HistItem[]>(() => loadJson(LS_HISTORY, []));
@@ -286,6 +300,35 @@ export default function DbPanel() {
     setTabs(next);
     setBusyMap((m) => { const c = { ...m }; delete c[id]; return c; });
     if (id === activeId) setActiveId(next[Math.max(0, idx - 1)].id);
+  };
+
+  const noteAt = useRef<HTMLDivElement>(null);
+  const opening = useRef(false);
+  // on a phone the tab row scrolls itself into view, away from the note: this runs after it
+  useEffect(() => {
+    if (opening.current) noteAt.current?.scrollIntoView({ block: 'nearest' });
+    opening.current = false;
+  });
+  /** Open a saved query: in the tab that has it already, in this one when it is empty, else in a
+   *  new one. It never runs, and no tab with a connection is moved to another. */
+  const openQuery = (q: SavedQuery) => {
+    opening.current = true;
+    const { url, picked: conn, note } = whereToOpen(q, conns, { driver: form.driver, url: form.url, picked, at: targetOf(form.url) });
+    const open = [active, ...tabs].find((t) => t.saved?.name === q.name && t.form.query === q.query && t.form.driver === q.driver && t.form.url.trim() === url.trim());
+    if (open) {
+      if (note && open !== active) setTabs((ts) => ts.map((t) => (t.id === open.id ? { ...t, openNote: { text: note, url: open.form.url } } : t)));
+      return setActiveId(open.id);
+    }
+    const tab = {
+      form: { ...DEFAULTS, driver: q.driver, url, query: q.query, timeoutS: form.timeoutS },
+      picked: conn,
+      saved: { name: q.name, query: q.query },
+      openNote: note ? { text: note, url } : undefined,
+    };
+    if (!form.url.trim() && !form.query.trim() && !busy) return setTabs((ts) => ts.map((t) => (t.id === active.id ? { id: t.id, ...tab } : t)));
+    const id = nextId();
+    setTabs((ts) => [...ts, { id, ...tab }]);
+    setActiveId(id);
   };
 
   const persistConns = (next: SavedConn[]) => {
@@ -406,6 +449,7 @@ export default function DbPanel() {
     const tid = active.id; // pin the originating tab
     const driver = form.driver;
     setBusyMap((m) => ({ ...m, [tid]: true }));
+    setTabs((ts) => ts.map((t) => (t.id === tid && t.openNote ? { ...t, openNote: undefined } : t)));
     let r: DbRes;
     // Cancel names this id; the server stops the statement and this request answers at once
     const id = `${Date.now().toString(36)}-${++runSeq}`;
@@ -486,6 +530,9 @@ export default function DbPanel() {
     else downloadJson('db', 'rows', res.rows);
     if (res.truncated) flash(`The file holds the first ${res.rows.length} rows only (results are capped at ${ROWS_CAP})`);
   };
+  const openNote = active.openNote?.url === form.url ? active.openNote.text : '';
+  // an empty tab with no saved connection to start from offers the saved queries
+  const startQueries = res == null && !busy && !conns.length && queries.length > 0 && !form.query.trim() && !active.lastRun;
   const outcome: Outcome | null = busy ? { ok: true, busy: true, text: 'Running query…' } : res ? resOutcome(res) : null;
 
   const listLabel = form.driver === 'mongodb' ? 'List collections' : 'List tables';
@@ -805,6 +852,16 @@ export default function DbPanel() {
             />
           </Section>
 
+          <SavedQueries
+            queries={queries}
+            onChange={persistQueries}
+            now={{ driver: form.driver, query: form.query, conn: picked }}
+            opened={active.saved}
+            onSaved={(q) => setTabs((ts) => ts.map((t) => (t.id === active.id ? { ...t, saved: { name: q.name, query: q.query } } : t)))}
+            onOpen={openQuery}
+            onRenamed={(from, to) => setTabs((ts) => ts.map((t) => (t.saved?.name === from ? { ...t, saved: { ...t.saved, name: to } } : t)))}
+          />
+
           {driverHist.length > 0 && (
             <Section
               title="Recent queries"
@@ -847,7 +904,13 @@ export default function DbPanel() {
             </Section>
           )}
 
-          <div className="action-bar">
+          <div className={`action-bar ${openNote ? 'has-note' : ''}`}>
+            {/* beside Run, which is what it is about, and in sight wherever the form is scrolled to */}
+            {openNote && (
+              <div className="status warn" role="status" ref={noteAt}>
+                <span>{openNote}</span>
+              </div>
+            )}
             {busy ? (
               <button
                 className="btn-secondary"
@@ -961,7 +1024,19 @@ export default function DbPanel() {
               }}
             />
           )}
-          {res == null && !busy && (picked || conns.length === 0) && (
+          {startQueries && (
+            <SavedStart
+              title="No rows yet"
+              what="queries"
+              action="Open"
+              items={queries.slice(0, 8).map((q) => ({ name: q.name, hint: DRIVER_NAME[q.driver] }))}
+              onOpen={(name) => {
+                const q = queries.find((x) => x.name === name);
+                if (q) openQuery(q);
+              }}
+            />
+          )}
+          {res == null && !busy && !startQueries && (picked || conns.length === 0) && (
             <Empty
               icon="⛁"
               title="No rows yet"

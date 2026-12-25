@@ -10,7 +10,7 @@ Postman for the things Postman is awkward at.
 |-------|--------------|
 | **gRPC** | Gateway (gRPC-Web) through Envoy/APISIX, or direct native gRPC or Connect to a host:port (TLS, skip-verify, authority). Driven from local `.proto` files or from server reflection (no proto needed). Unary and server streaming, request tabs, saved requests, JWT decode, headers/trailers, history & pins, copy as grpcurl. |
 | **HTTP** | REST client proxied server-side (no CORS): query params, Auth (Bearer/Basic/Raw/OAuth2), body (JSON/raw/form/multipart), cURL import/export, saved requests, JSON-tree responses. |
-| **DB** | PostgreSQL / MySQL / MongoDB / ClickHouse — SQL (or JSON for Mongo), schema browser with each table's columns, query history, CSV/JSON export, Cancel that stops the query on the server. |
+| **DB** | PostgreSQL / MySQL / MongoDB / ClickHouse — SQL (or JSON for Mongo), schema browser with each table's columns, saved queries, query history, CSV/JSON export, Cancel that stops the query on the server. |
 | **Redis** | Prefix drill-down browser, type-aware value editor, key export, batch command runner (with Cancel), PUBLISH/SUBSCRIBE live feed, INFO dashboard. |
 | **WS/SSE** | Connect to a raw WebSocket (custom headers/subprotocols via proxy), speak Socket.IO to a Socket.IO server, or consume a Server-Sent-Events stream. Each tab is an independent live connection. |
 | **Pulsar** | Produce/consume over the broker plus admin API (topics, stats, subscriptions, peek). |
@@ -132,7 +132,14 @@ from. A `conduit-todo.json` from an older Conduit is brought into the AI panel o
 Settings under **Danger zone** (or <kbd>⌘K</kbd> **Reset data**), clears settings, connections and requests
 and their Keychain secrets once you type `reset`; it keeps the AI panel's store and the token. What
 runs in the window (commands, follows, streams) stops first: the window reloads and the wipe is done
-on the way back up.
+on the way back up. No backup holds what it erases.
+
+**Backups**, in Settings above it (or <kbd>⌘K</kbd> **Restore a backup**), lists the copies of the AI
+panel's data in `backups/`: when and why each was made, how many tasks and notes it holds, its
+size. **Restore…** says what is replaced and what is not, copies what is there now (so you can come
+back to it), checks the backup and puts it in place at once, with no restart. It covers the AI panel
+only: saved connections, requests and environments (`conduit-data.json`) have no backup. What
+stays as it is: [`docs/AI-PANEL.md` → Storage](docs/AI-PANEL.md#storage).
 
 ## Panels
 
@@ -140,8 +147,8 @@ The tab row keeps the panels in groups, a thin line between each: **Requests** (
 WS/SSE, Webhook), **Data** (DB, Redis), **Messaging** (Kafka, Pulsar), **Observe** (Logs,
 Metrics, Config, Diag), **Operate** (Deploy, Commands, Load, Safety), **Tools** (Utils), and the AI panel.
 <kbd>⌘K</kbd> (or **Go to…**) finds by typing any panel, AI page, task or note (`T12`, `N3` go
-straight to it), skill or agent, saved HTTP request, gRPC call or target, WS/SSE connection, recipe
-or health board, Utils tool (JWT, Random…), Settings, **Reset data**, or item the assistant prepared;
+straight to it), skill or agent, saved HTTP request, gRPC call or target, WS/SSE connection, DB query,
+recipe or health board, Utils tool (JWT, Random…), Settings, **Reset data**, or item the assistant prepared;
 <kbd>⌘1</kbd> to <kbd>⌘0</kbd> open the first ten panels, in that order (Ctrl instead of ⌘ where
 there is none; none of them while a dialog is open). On the tab row, the
 arrow keys move between panels, Home and End to its ends. A panel with nothing open lists what is saved
@@ -293,6 +300,13 @@ has the database stop it too (MongoDB's `maxTimeMS`; elsewhere as Cancel does). 
 the database to stop the statement (Postgres cancel, MySQL `KILL QUERY`, ClickHouse `KILL QUERY`); MongoDB stops a find or
 aggregate on its own once the timeout passes. Rows are not kept after Conduit restarts: a tab
 reopens with its query and says what its last Run gave.
+
+**Save query** keeps the query under a name, with its driver and the name of the saved connection
+it was on, never the URL (a password in a URL inside the query goes to the Keychain, as in the
+history). A saved query opens in a tab of its own and never runs by itself. The tab is on
+the connection the query was saved on, and says so when that is not where you were; when that
+connection is gone, or is another kind of database now, it asks you to choose one. Saving over another query asks
+first, **Delete** asks for a second click, and a list of more than 8 has a field to find one by.
 
 ### Redis
 

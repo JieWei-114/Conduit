@@ -397,6 +397,8 @@ kbd {
   background: var(--panel); border-top: 1px solid var(--border-soft);
 }
 .action-bar { flex-wrap: nowrap; }
+.action-bar.has-note { flex-wrap: wrap; }
+.action-bar.has-note > .status { flex: 1 1 100%; }
 .action-bar .hint { margin: 0; flex: 0 1 auto; min-width: 0; }
 .action-bar .spacer { margin-left: auto; }
 .action-bar label { margin: 0; display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; white-space: nowrap; }
@@ -1141,6 +1143,12 @@ button.btn-primary.btn-danger.btn-on:hover:not(:disabled) { background: var(--ba
 /* settings page: a single centred column, like the welcome page */
 .settings { height: 100%; overflow-y: auto; display: flex; justify-content: center; padding: var(--s-6) var(--s-5); }
 .settings-inner { width: min(680px, 100%); }
+/* Settings' Backups: each copy, what is in it, and Restore at its end */
+.backup-list { list-style: none; margin: var(--s-2) 0 0; padding: 0; border: 1px solid var(--border-soft); border-radius: var(--r-sm); background: var(--bg-inset); max-height: 340px; overflow-y: auto; }
+.backup-list li { display: flex; align-items: center; gap: var(--s-3); padding: var(--s-2) var(--s-3); }
+.backup-list li + li { border-top: 1px solid var(--border-soft); }
+.backup-list .grow { min-width: 0; }
+.backup-list button { flex: 0 0 auto; }
 /* Settings' Reset data: set apart, in the colour of what cannot be undone */
 .danger-zone { border: 1px solid var(--bad); border-radius: var(--r-md); background: var(--bad-bg); padding: var(--s-3) var(--s-4) var(--s-4); }
 .danger-zone-title { font: 600 var(--fs-sm) var(--sans); color: var(--bad); text-transform: uppercase; letter-spacing: 0.04em; margin: 0 0 var(--s-2); }
@@ -2195,3 +2203,19 @@ span.task-fold { cursor: default; }
   .web-part { grid-row: 2; grid-column: 1 / -1; margin-bottom: var(--s-2); }
   .web-does { grid-auto-flow: column; justify-content: start; max-width: none; }
 }
+
+/* a saved query: its name over its driver and connection, then what can be done with it. A name
+   being changed takes a line of its own */
+.saved-queries > * + * { margin-top: var(--s-2); }
+.saved-queries .toast { margin-bottom: 0; }
+.saved-query { display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-1); border-radius: var(--r-xs); padding-right: var(--s-1); }
+.saved-query > .keyrow { flex: 1 1 140px; min-width: 0; flex-direction: column; align-items: flex-start; gap: 0; text-align: left; }
+.saved-query > .keyrow > .kname { max-width: 100%; }
+.saved-query.keyrow-active > .keyrow:hover { background: none; }
+.saved-query > .keyrow > .faint { font: var(--fs-xs) var(--sans); }
+.saved-query > button:not(.keyrow) { height: var(--h-sm); padding: 0 var(--s-2); font-size: var(--fs-xs); }
+.saved-query:has(> .save-name) > .keyrow { flex-basis: 100%; }
+.saved-query > .save-name { flex: 1 1 120px; min-width: 0; }
+.saved-query:has(> .save-name) > .btn-danger { display: none; }
+/* the longer "Click again" stays on its line, under the pointer: moved, it would disarm */
+.saved-query:has(> .btn-danger.btn-on) > .btn-secondary:not(.btn-danger) { display: none; }

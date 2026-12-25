@@ -17,7 +17,7 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execSync } from 'node:child_process';
-import { chmodSync, existsSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, readdirSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { clean, launchBrowser, marker, startConduit, tempDir, until } from './lib/conduit.mjs';
 
@@ -61,6 +61,9 @@ const API = [
   ['POST', '/api/ai/result'],
   ['GET', '/api/ai/events'],
   ['GET', '/api/ai-panel/tasks'],
+  // replaces the AI panel's data with a copy: only the window may ask
+  ['GET', '/api/ai-panel/backups'],
+  ['POST', '/api/ai-panel/backups/restore'],
   // reads and writes Claude Code's own files, and starts a server's command
   ['GET', '/api/claude/inventory'],
   ['POST', '/api/claude/toggle'],
@@ -324,6 +327,42 @@ describe('1. Only Conduit’s own window can use the API', () => {
       const r = await c.api(path);
       assert.ok(!r.text.includes(tok), `${path} answered the token`);
     }
+  });
+});
+
+describe('1b. Only the window restores a backup, and only one Conduit made', () => {
+  it('refuses the assistant’s token, another site, and any name that is not in the list', async () => {
+    const backups = join(c.dir, 'backups');
+    await until(() => existsSync(backups) && readdirSync(backups).some((f) => /^conduit-ai-.*\.db$/.test(f)), 15000, 'no daily copy was made');
+    const good = readdirSync(backups).find((f) => /^conduit-ai-.*\.db$/.test(f));
+    const made = (await c.api('/api/ai-panel/tasks', { method: 'POST', body: { title: 'RESTORE-MARKER' } })).json.value;
+    const still = async (how) => assert.equal((await c.api(`/api/ai-panel/tasks/${made.id}`)).json?.ok, true, `${how} replaced the data`);
+    const path = '/api/ai-panel/backups/restore';
+    const json = { 'content-type': 'application/json' };
+    const cookie = `conduit_session=${c.session}`;
+    // the assistant's token opens /mcp, not this; another local page has the cookie, not the origin
+    const tok = await c.token();
+    assert.equal((await c.raw(path, { method: 'POST', headers: { ...json, authorization: `Bearer ${tok}` }, body: { name: good } })).status, 401);
+    for (const h of [{ origin: 'https://attacker.com' }, { origin: 'http://localhost:3000' }, { 'sec-fetch-site': 'same-site' }]) {
+      assert.equal((await c.raw(path, { method: 'POST', headers: { ...json, cookie, ...h }, body: { name: good } })).status, 403, JSON.stringify(h));
+    }
+    await still('a stranger');
+    const s = await c.mcpSession();
+    const tools = await s.rpc('tools/list', {});
+    await s.close();
+    assert.ok(JSON.stringify(tools).includes('task_'), 'the tools were not listed');
+    assert.ok(!/"name":\s*"[^"]*(backup|restore_store|restore_backup)/.test(JSON.stringify(tools)), 'the assistant has a tool for backups');
+    // a store planted elsewhere, and links to it under a name Conduit would give
+    const planted = join(c.dir, 'planted.db');
+    copyFileSync(join(backups, good), planted);
+    symlinkSync(planted, join(backups, 'conduit-ai-2001-01-01.db'));
+    for (const name of ['../planted.db', planted, `../backups/${good}`, `./${good}`, `..%2fplanted.db`, 'conduit-ai-2001-01-01.db', `${good}\0`, '', '.', 'before-restore-../../planted.db']) {
+      const r = await c.api(path, { method: 'POST', body: { name } });
+      assert.equal(r.json?.ok, false, `restored ${JSON.stringify(name)}`);
+      await still(JSON.stringify(name));
+    }
+    const listed = (await c.api('/api/ai-panel/backups')).json.value.map((b) => b.name);
+    assert.ok(listed.includes(good) && !listed.includes('conduit-ai-2001-01-01.db'), listed.join());
   });
 });
 

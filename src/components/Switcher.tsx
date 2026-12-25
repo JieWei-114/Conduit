@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { aiOpen, useAiWaiting, type AiTarget } from '../ai/assistant';
 import { AI_PAGES } from '../ai/panel/AiPanel';
 import { NOTE_KINDS, call, openAiPage, type Agent, type Note, type Skill, type Task } from '../ai/panel/api';
+import { DRIVER_NAME, loadQueries } from '../panels/db/queryStore';
 import { openGrpcRequest, openItem, openRequest } from '../lib/nav';
 
 /** A list Conduit keeps in the window's storage (saved requests, connections, boards), named
@@ -43,7 +44,7 @@ interface Item {
 
 /** ⌘K: go anywhere by typing: a panel, a page of the AI panel, a task or a note (T12 and N3
  *  go straight to theirs), a skill or an agent, a saved HTTP request, gRPC call or target, WS/SSE
- *  connection, recipe or health board, a Utils tool, Settings, or something the assistant
+ *  connection, database query, recipe or health board, a Utils tool, Settings, or something the assistant
  *  prepared that waits. ↑ ↓ pick, Enter goes, Esc closes. */
 export function Switcher({ panels, onPanel, onSettings, onClose }: { panels: { id: string; label: string; group: string }[]; onPanel: (id: string) => void; onSettings: () => void; onClose: () => void }) {
   const [q, setQ] = useState('');
@@ -64,6 +65,7 @@ export function Switcher({ panels, onPanel, onSettings, onClose }: { panels: { i
   const kept = useMemo(
     () => ({
       ws: savedList<{ name: string; form?: { mode?: string; url?: string } }>('conduit.ws.saved.v1'),
+      queries: loadQueries(),
       targets: savedList<{ name: string; host?: string; port?: string }>('conduit.grpc.targets.v1'),
       recipes: savedList<{ name: string; draft?: { steps?: unknown[] } }>('conduit.ops.recipes.v1'),
       boards: savedList<{ name: string; urls?: string }>('conduit.diag.boards.v1'),
@@ -114,6 +116,15 @@ export function Switcher({ panels, onPanel, onSettings, onClose }: { panels: { i
           setTimeout(() => document.getElementById('danger-zone')?.scrollIntoView({ block: 'center' }), 0);
         },
       },
+      {
+        key: 'backups',
+        label: 'Restore a backup',
+        hint: "Settings · the AI panel's tasks, notes and rules as they were",
+        go: () => {
+          onSettings();
+          setTimeout(() => document.getElementById('backups')?.scrollIntoView({ block: 'center' }), 0);
+        },
+      },
       ...tasks.map((t) => ({
         key: `t-${t.id}`,
         ref: t.ref,
@@ -157,6 +168,12 @@ export function Switcher({ panels, onPanel, onSettings, onClose }: { panels: { i
         label: c.name,
         hint: `Saved ${c.form?.mode === 'sse' ? 'SSE' : c.form?.mode === 'sio' ? 'Socket.IO' : 'WebSocket'} connection · ${c.form?.url ?? ''}`,
         go: () => openItem({ kind: 'ws', name: c.name }),
+      })),
+      ...kept.queries.map((d) => ({
+        key: `dq-${d.name}`,
+        label: d.name,
+        hint: `Saved query · DB · ${[DRIVER_NAME[d.driver], d.conn].filter(Boolean).join(' · ')}`,
+        go: () => openItem({ kind: 'db-query', name: d.name }),
       })),
       ...kept.recipes.map((r) => ({
         key: `rc-${r.name}`,

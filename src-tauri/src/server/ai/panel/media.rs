@@ -167,7 +167,7 @@ pub fn get(id: &str) -> Result<Made, String> {
     db::with(|c| c.query_row("SELECT * FROM media WHERE id = ?1", [id], row).optional())?.ok_or_else(|| "there is no such picture or video".into())
 }
 
-fn folder(id: &str) -> PathBuf {
+pub(super) fn folder(id: &str) -> PathBuf {
     db::beside("conduit-media").join(id)
 }
 

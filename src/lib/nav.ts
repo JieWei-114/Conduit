@@ -60,15 +60,16 @@ export function openHttp(req: OpenHttp) {
 }
 
 /** Something saved in a panel, or one of its tools, for that panel to open (⌘K): a WS/SSE
- *  connection, a gRPC target, a recipe, a health board, a Utils tool. */
+ *  connection, a gRPC target, a saved query, a recipe, a health board, a Utils tool. */
 export type OpenItem =
   | { kind: 'ws'; name: string }
   | { kind: 'grpc-target'; name: string }
+  | { kind: 'db-query'; name: string }
   | { kind: 'recipe'; name: string }
   | { kind: 'health-board'; name: string }
   | { kind: 'utils-tool'; name: string };
 const OPEN_ITEM = 'conduit:open-item';
-const ITEM_PANEL: Record<OpenItem['kind'], string> = { ws: 'ws', 'grpc-target': 'grpc', recipe: 'utils', 'health-board': 'diag', 'utils-tool': 'utils' };
+const ITEM_PANEL: Record<OpenItem['kind'], string> = { ws: 'ws', 'grpc-target': 'grpc', 'db-query': 'db', recipe: 'utils', 'health-board': 'diag', 'utils-tool': 'utils' };
 
 export function openItem(item: OpenItem) {
   goTo(ITEM_PANEL[item.kind]);

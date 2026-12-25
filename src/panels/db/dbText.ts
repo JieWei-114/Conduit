@@ -53,6 +53,7 @@ export function timeoutProblem(t: string): string | null {
 /** The drivers the panel knows. */
 const DRIVERS = ['postgres', 'mysql', 'mongodb', 'clickhouse'] as const;
 export type Driver = (typeof DRIVERS)[number];
+export const isDriver = (d: unknown): d is Driver => (DRIVERS as readonly unknown[]).includes(d);
 
 /** A tab's form as saved in the browser, made safe to draw: a field missing or of the wrong
  *  kind takes its default, and so does a driver the panel does not know (an older or hand-edited
@@ -64,7 +65,7 @@ export function savedForm<T extends { driver: Driver }>(defaults: T, saved: unkn
     const v = (saved as Record<string, unknown>)[k as string];
     if (typeof v === typeof defaults[k]) out[k] = v as T[keyof T];
   }
-  if (!(DRIVERS as readonly string[]).includes(out.driver)) out.driver = defaults.driver;
+  if (!isDriver(out.driver)) out.driver = defaults.driver;
   return out;
 }
 
