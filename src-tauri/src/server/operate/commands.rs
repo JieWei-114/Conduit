@@ -543,6 +543,12 @@ async fn shell_env() -> &'static HashMap<String, String> {
     ENV.get_or_init(read_shell_env).await
 }
 
+/// What git was told in the environment Conduit was started in: `GIT_DIR` and the like, set in a
+/// hook. A git asked about a folder must not have them, or it answers about that other repository.
+pub fn git_vars() -> impl Iterator<Item = std::ffi::OsString> {
+    std::env::vars_os().map(|(name, _)| name).filter(|name| name.as_encoded_bytes().starts_with(b"GIT_"))
+}
+
 /// The PATH of the user's own shell, for a tool Conduit starts on their behalf other than a
 /// command (a kubeconfig's exec plugin: `aws`, `gke-gcloud-auth-plugin`, `kubelogin`).
 pub(crate) async fn login_path() -> String {

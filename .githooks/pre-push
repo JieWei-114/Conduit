@@ -3,6 +3,8 @@
 # A failing attack test means a protection broke: put it back rather than skip this hook.
 # Real databases and brokers are tested too when their CONDUIT_E2E_* variables are set.
 set -e
+# git names this repository in them, and every git the tests start would work on it
+unset $(git rev-parse --local-env-vars)
 cd "$(git rev-parse --show-toplevel)"
 pnpm test
 cargo test --manifest-path src-tauri/Cargo.toml --features devserve --lib

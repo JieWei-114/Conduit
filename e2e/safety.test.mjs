@@ -17,8 +17,10 @@ const put = (dir, files) => {
     mkdirSync(dirname(join(root, dir, name)), { recursive: true });
     writeFileSync(join(root, dir, name), text);
   }
-  execFileSync('/usr/bin/git', ['init', '-q'], { cwd: join(root, dir) });
-  execFileSync('/usr/bin/git', ['add', '-A', '-f'], { cwd: join(root, dir) });
+  // a push runs this with GIT_DIR set: git would write to the repository that is pushed
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+  execFileSync('/usr/bin/git', ['init', '-q'], { cwd: join(root, dir), env });
+  execFileSync('/usr/bin/git', ['add', '-A', '-f'], { cwd: join(root, dir), env });
   return join(root, dir);
 };
 const lock = (all) => JSON.stringify({ packages: Object.fromEntries(all.map(([n, version, from]) => [`node_modules/${n}`, { version, resolved: `https://${from}/${n}.tgz` }])) });
@@ -63,7 +65,7 @@ before(async () => {
     '.env.example': 'A=\n',
     'package-lock.json': lock([['ms', '2.1.3', 'registry.npmjs.org']]),
   });
-  c = await startConduit({ env: { CONDUIT_TEST_OSV: at(osv) } });
+  c = await startConduit({ env: { CONDUIT_TEST_OSV: at(osv), GIT_DIR: join(root, 'sound/.git') } });
   browser = await launchBrowser();
   page = await c.page(browser, { tab: 'Safety' });
   panel = page.getByRole('tabpanel', { name: 'Safety' });
@@ -84,6 +86,7 @@ describe('Safety', () => {
     assert.match((await check('site', { url: 'http://127.0.0.1:1' })).error, /could not be reached/);
   });
 
+  // started where GIT_DIR names another repository, as a git hook does: the folder's own is read
   it('finds the planted secrets, the open handler and the kept settings file, and nothing in clean code', async () => {
     const r = await check('folder', { path: join(root, 'weak') });
     assert.deepEqual(r.value.found.map((f) => f.where).sort(), ['.env', 'src/a.controller.ts:3', 'src/pay.ts:1', 'src/pay.ts:2']);
