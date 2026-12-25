@@ -9,6 +9,9 @@ import { AiReadToggle, Empty, FeedRow, LongField, PanelHead, ReqTabs, Section, p
 import { CopyButton, Outcome, OutcomeView } from '../../components/AttemptLog';
 import { downloadJson } from '../../lib/share';
 import { looksProd } from '../../components/KubeTarget';
+import { ConfirmChange } from '../../components/ConfirmChange';
+import { useStaleGuard } from '../../hooks/useStaleGuard';
+import { targetOf } from '../../lib/queryChanges';
 import { fmtWhen, isLoopback, type FeedWarning, type StreamState } from '../../lib/feed';
 import { plural } from '../../lib/text';
 import type { AttemptError, AttemptLog, PulsarConnConfig, PulsarMessageIn } from '../../lib/types';
@@ -288,6 +291,24 @@ export default function PulsarPanel() {
   /** Whether tab `id` still shows `topic`: a reply for a topic the tab has left is dropped. */
   const stillOn = (id: number, topic: string) => tabsRef.current.find((t) => t.id === id)?.topic.trim() === topic;
 
+  // What is listed and loaded belongs to the servers it came from. Once either URL changes (another
+  // saved connection, or edited by hand) it is cleared, so Delete and Clear backlog can never act
+  // on a subscription of the same name on another cluster, and an answer still on its way is
+  // dropped. So is the consent to join a subscription: it was given for the old one.
+  const [subAsk, setSubAsk] = useState<{ title: string; confirm: string; what: string; run: () => void } | null>(null);
+  const guard = useStaleGuard({ server: `${adminUrl.trim()}\n${conn.serviceUrl.trim()}` }, () => {
+    setRuns({});
+    setJoinOk({});
+    setTopics([]);
+    setPartitionedTopics([]);
+    setTenants([]);
+    setNamespaces([]);
+    setSubAsk(null);
+    armed.disarm();
+  });
+  /** A call about tab `id`, as it is sent: whether its answer is still wanted when it comes. */
+  const asking = (id: number, op: Op) => guard.begin('server', `${id}|${op}`);
+
   const setC = <K extends keyof PulsarConnConfig>(k: K, v: PulsarConnConfig[K]) => setConn((c) => ({ ...c, [k]: v }));
   // editing a consume field while live → auto-stop so stale params can't keep
   // running silently (you always re-consume to apply the change).
@@ -346,11 +367,14 @@ export default function PulsarPanel() {
   const loadTenants = async () => {
     const id = active.id;
     working(id, 'admin', 'Loading tenants…');
+    const current = asking(id, 'admin');
     const r = await adminPost('tenants', {}, id, 'admin');
+    if (!current()) return;
     note(id, 'admin', r, r.ok ? plural(r.tenants.length, 'tenant') : '');
     if (!r.ok) return;
     setTenants(r.tenants);
     const r2 = await adminPost('namespaces', { tenant }, id, 'admin');
+    if (!current()) return;
     if (r2.ok) setNamespaces(r2.namespaces);
     else note(id, 'admin', r2, '');
   };
@@ -359,7 +383,9 @@ export default function PulsarPanel() {
     const id = active.id;
     setTenant(t);
     working(id, 'admin', 'Loading namespaces…');
+    const current = asking(id, 'admin');
     const r = await adminPost('namespaces', { tenant: t }, id, 'admin');
+    if (!current()) return;
     note(id, 'admin', r, r.ok ? `${plural(r.namespaces.length, 'namespace')} in ${t}` : '');
     if (!r.ok) return;
     setNamespaces(r.namespaces);
@@ -369,7 +395,9 @@ export default function PulsarPanel() {
   const listTopics = async () => {
     const id = active.id;
     working(id, 'admin', 'Listing topics…');
+    const current = asking(id, 'admin');
     const r = await adminPost('topics', { tenant, namespace }, id, 'admin');
+    if (!current()) return;
     note(id, 'admin', r, r.ok ? `${plural(r.topics.length, 'topic')} in ${tenant}/${namespace}` : '');
     if (!r.ok) return;
     setTopics(r.topics);
@@ -381,8 +409,9 @@ export default function PulsarPanel() {
     const topic = active.topic.trim();
     patchRun(id, () => ({ subs: null }));
     working(id, 'subs', 'Loading subscriptions…');
+    const current = asking(id, 'subs');
     const r = await adminPost('subs', { topic }, id, 'subs');
-    if (!stillOn(id, topic)) return;
+    if (!current() || !stillOn(id, topic)) return;
     note(id, 'subs', r, r.ok ? `${plural(r.subs.length, 'subscription')}${r.partitions ? ` · across ${plural(r.partitions, 'partition')}` : ''}` : '');
     if (r.ok) patchRun(id, () => ({ subs: r.subs, partitions: r.partitions }));
   };
@@ -394,8 +423,9 @@ export default function PulsarPanel() {
     const id = active.id;
     const topic = active.topic.trim();
     working(id, 'subs', `Clearing the backlog of ${sub}…`);
+    const current = asking(id, 'subs');
     const r = await adminPost('sub-skip', { topic, sub }, id, 'subs');
-    if (!stillOn(id, topic)) return;
+    if (!current() || !stillOn(id, topic)) return;
     note(id, 'subs', r, `Backlog cleared for ${sub}`);
     if (r.ok) loadSubs();
   };
@@ -405,10 +435,36 @@ export default function PulsarPanel() {
     const id = active.id;
     const topic = active.topic.trim();
     working(id, 'subs', `Deleting ${sub}…`);
+    const current = asking(id, 'subs');
     const r = await adminPost('sub-delete', { topic, sub }, id, 'subs');
-    if (!stillOn(id, topic)) return;
+    if (!current() || !stillOn(id, topic)) return;
     note(id, 'subs', r, `Deleted ${sub}`);
     if (r.ok) loadSubs();
+  };
+
+  // where those two act, named by their confirmation; in production it is a dialog, in red
+  const adminAt = targetOf(adminUrl);
+  const prodHere = [pickedConn, adminUrl, conn.serviceUrl].some(looksProd);
+  const skipClick = (s: SubRow) => {
+    const confirm = `skip ${plural(s.backlog, 'message')}`;
+    if (prodHere)
+      return setSubAsk({
+        title: `Clear the backlog of ${s.name}?`,
+        confirm: `S${confirm.slice(1)}`,
+        what: `${plural(s.backlog, 'message')} waiting for ${s.name} on ${active.topic.trim()} will never be delivered to it.`,
+        run: () => void skipBacklog(s.name),
+      });
+    return armed.isArmed(`skip:${s.name}`) ? void skipBacklog(s.name) : armed.arm(`skip:${s.name}`);
+  };
+  const deleteClick = (s: SubRow) => {
+    if (prodHere)
+      return setSubAsk({
+        title: `Delete the subscription ${s.name}?`,
+        confirm: 'Delete it',
+        what: `${s.name} on ${active.topic.trim()} is removed, with its place in the topic and its backlog (${plural(s.backlog, 'message')}).`,
+        run: () => void deleteSub(s.name),
+      });
+    return armed.isArmed(`del:${s.name}`) ? void deleteSub(s.name) : armed.arm(`del:${s.name}`);
   };
 
   const doPeek = async () => {
@@ -417,8 +473,9 @@ export default function PulsarPanel() {
     const from = peekPos;
     patchRun(id, () => ({ peeked: null, peekWarning: '', peekNote: '' }));
     working(id, 'peek', 'Peeking…');
+    const current = asking(id, 'peek');
     const r = await adminPost('peek', { topic, position: from, count: Number(peekCount) || 5 }, id, 'peek');
-    if (!stillOn(id, topic)) return;
+    if (!current() || !stillOn(id, topic)) return;
     note(id, 'peek', r, r.ok ? `${plural(r.messages.length, 'message')} peeked${r.partitions ? ` from ${plural(r.partitions, 'partition')}` : ''}, nothing consumed` : '');
     if (r.ok) patchRun(id, () => ({ peeked: r.messages, peekFrom: from, peekWarning: r.warning ?? '', peekNote: r.note ?? '', partitions: r.partitions }));
   };
@@ -429,8 +486,9 @@ export default function PulsarPanel() {
     if (!topic) return;
     patchRun(id, () => ({ stats: undefined }));
     working(id, 'stats', 'Loading stats…');
+    const current = asking(id, 'stats');
     const r = await adminPost('stats', { topic }, id, 'stats');
-    if (!stillOn(id, topic)) return;
+    if (!current() || !stillOn(id, topic)) return;
     note(id, 'stats', r, r.partitions ? `Stats loaded · ${plural(r.partitions, 'partition')} added together` : 'Stats loaded');
     if (r.ok) patchRun(id, () => ({ stats: r.stats, partitions: r.partitions }));
   };
@@ -444,13 +502,6 @@ export default function PulsarPanel() {
     armed.disarm();
     const c = conns.find((x) => x.name === name);
     if (c) {
-      // another cluster's topics, tenants and namespaces are not this one's
-      if (c.serviceUrl !== conn.serviceUrl || (c.adminUrl !== undefined && c.adminUrl !== adminUrl)) {
-        setTopics([]);
-        setPartitionedTopics([]);
-        setTenants([]);
-        setNamespaces([]);
-      }
       setConn({ ...EMPTY, ...c });
       // a connection saved before admin URLs were saved with it keeps the one in use
       if (c.adminUrl !== undefined) setAdminUrl(c.adminUrl);
@@ -512,6 +563,7 @@ export default function PulsarPanel() {
     armed.disarm();
     working(id, 'produce', 'Publishing…');
     patchRun(id, () => ({ published: undefined }));
+    const current = asking(id, 'produce');
     const r = await call(
       'produce',
       {
@@ -526,10 +578,13 @@ export default function PulsarPanel() {
       id,
       'produce',
     );
-    if (r.cancelled) return note(id, 'produce', r, '');
+    if (r.cancelled) return void (current() && note(id, 'produce', r, ''));
     if (!stillOn(id, topic)) return;
-    note(id, 'produce', r, r.ok ? (r.messageId ? `Published · id ${r.messageId}` : 'Published · no id in the receipt') : '');
-    if (r.ok && r.messageId) patchRun(id, () => ({ published: r.messageId }));
+    // the connection changed meanwhile: not shown as published there, but still told to the assistant
+    if (current()) {
+      note(id, 'produce', r, r.ok ? (r.messageId ? `Published · id ${r.messageId}` : 'Published · no id in the receipt') : '');
+      if (r.ok && r.messageId) patchRun(id, () => ({ published: r.messageId }));
+    }
     const tag = tabsRef.current.find((t) => t.id === id)?.ai;
     if (tag) {
       reportAiResult(tag, r.ok ? { published: true, topic, messageId: r.messageId ?? null } : { published: false, error: r.error });
@@ -625,6 +680,21 @@ export default function PulsarPanel() {
         onAdd={() => addTab()}
         addTitle="New tab with the same connection"
       />
+      {subAsk && (
+        <ConfirmChange
+          title={subAsk.title}
+          where={[pickedConn, adminAt].filter(Boolean).join(' · ')}
+          prod
+          confirm={subAsk.confirm}
+          onConfirm={() => {
+            setSubAsk(null);
+            subAsk.run();
+          }}
+          onCancel={() => setSubAsk(null)}
+        >
+          <p className="confirm-what">{subAsk.what}</p>
+        </ConfirmChange>
+      )}
 
       <div className="layout">
         <div className="left">
@@ -648,6 +718,8 @@ export default function PulsarPanel() {
               ))}
             </select>
             <SaveAs
+              existing={conns.map((c) => c.name)}
+              current={pickedConn}
               canSave={() => (conn.serviceUrl?.trim() ? null : 'Enter a service URL first')}
               onSave={(name) => {
                 // saving again under the same name keeps whether the assistant may read through it,
@@ -980,20 +1052,20 @@ export default function PulsarPanel() {
                           <button
                             className="btn-secondary btn-sm btn-danger"
                             title={`Skip the whole backlog (${plural(s.backlog, 'message')}) for ${s.name}: those messages are never delivered to it`}
-                            onClick={() => (armed.isArmed(`skip:${s.name}`) ? skipBacklog(s.name) : armed.arm(`skip:${s.name}`))}
+                            onClick={() => skipClick(s)}
                             onMouseLeave={armed.disarm}
                             onBlur={armed.disarm}
                           >
-                            {armed.showsArmed(`skip:${s.name}`) ? confirmLabel(`skip ${plural(s.backlog, 'message')}`) : 'Clear backlog'}
+                            {armed.showsArmed(`skip:${s.name}`) ? confirmLabel(`skip ${plural(s.backlog, 'message')}`, adminAt) : 'Clear backlog'}
                           </button>{' '}
                           <button
                             className="btn-secondary btn-sm btn-danger"
                             title={`Delete subscription ${s.name}; fails if consumers are still connected`}
-                            onClick={() => (armed.isArmed(`del:${s.name}`) ? deleteSub(s.name) : armed.arm(`del:${s.name}`))}
+                            onClick={() => deleteClick(s)}
                             onMouseLeave={armed.disarm}
                             onBlur={armed.disarm}
                           >
-                            {armed.showsArmed(`del:${s.name}`) ? confirmLabel('delete') : 'Delete'}
+                            {armed.showsArmed(`del:${s.name}`) ? confirmLabel('delete', adminAt) : 'Delete'}
                           </button>
                         </td>
                       </tr>

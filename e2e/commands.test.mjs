@@ -120,6 +120,31 @@ describe('Commands', () => {
     await panel.getByRole('button', { name: 'Run once' }).click();
   });
 
+  it('Stop pressed before the server has answered the start still stops it', async () => {
+    let open;
+    const held = new Promise((r) => (open = r));
+    const opened = [];
+    // the command runs once its stream is opened, a frame on the window's one WebSocket
+    const own = await c.page(browser, {
+      tab: 'Commands',
+      watch: (p) => p.on('websocket', (ws) => ws.on('framesent', (f) => String(f.payload).includes('/api/commands/stream') && opened.push(f.payload))),
+    });
+    const p = own.getByRole('tabpanel', { name: 'Commands' });
+    await own.route('**/api/commands/start', async (route) => (await held, route.continue()));
+    await p.getByRole('button', { name: 'Stream lines' }).click();
+    await p.getByRole('textbox', { name: 'Command' }).fill('echo ran-anyway');
+    await p.getByRole('button', { name: 'Run', exact: true }).click();
+    await p.getByRole('button', { name: 'Stop', exact: true }).click();
+    const answered = own.waitForResponse('**/api/commands/start');
+    open();
+    await answered;
+    await own.waitForTimeout(500);
+    assert.deepEqual(opened, [], 'the command ran after Stop');
+    await p.getByText('Stopped').first().waitFor({ timeout: 2000 });
+    await p.getByRole('button', { name: 'Run once' }).click();
+    await own.context().close();
+  });
+
   it('refuses a placeholder inside single quotes, and says why', async () => {
     await cmd().fill("echo '{{a}}'");
     await panel.locator('#cmd-p-a').fill('x');

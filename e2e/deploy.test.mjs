@@ -364,6 +364,56 @@ describe('Pipelines', () => {
     assert.ok((await lines()) > first, 'the log did not grow while the job ran');
   });
 
+  // the provider is a stand-in in the page: one pipeline's answers, and one job's log, come late
+  it('shows a job’s log while another’s is still read, and fills no pipeline’s form with another’s', async () => {
+    const own = await c.page(browser, { tab: 'Deploy' });
+    const p = own.getByRole('tabpanel', { name: 'Deploy' });
+    const gate = () => {
+      let open;
+      const wait = new Promise((r) => (open = r));
+      return { wait, open };
+    };
+    const [slowLog, slowInputs] = [gate(), gate()];
+    const run = { id: '1', number: 1, status: 'success', title: 'one', branch: 'main', createdAt: new Date().toISOString() };
+    await own.route('**/api/deploy/ci/*', async (route) => {
+      const b = route.request().postDataJSON();
+      const what = route.request().url().split('/').pop();
+      if (what === 'log' && b.job === 'ja') await slowLog.wait;
+      if (what === 'inputs' && b.pipeline === 'pa') await slowInputs.wait;
+      const answers = {
+        pipelines: { pipelines: [{ id: 'pa', name: 'Pipe A' }, { id: 'pb', name: 'Pipe B' }] },
+        runs: { runs: [run] },
+        run: { run, jobs: [{ id: 'ja', name: 'job-a', status: 'success', steps: [] }, { id: 'jb', name: 'job-b', status: 'success', steps: [] }] },
+        log: { text: `log of ${b.job}\n`, next: 1, more: false },
+        inputs: { defaultRef: `ref-of-${b.pipeline}`, refs: [], inputs: [] },
+      };
+      await route.fulfill({ json: { ok: true, ...answers[what] } });
+    });
+    await p.getByRole('button', { name: 'Pipelines', exact: true }).click();
+    await p.getByLabel('Saved pipeline sources').selectOption('gh');
+    await p.getByRole('button', { name: 'Connect', exact: true }).click();
+    await p.locator('table').getByRole('button', { name: /#1/ }).click();
+    await p.locator('.job-head', { hasText: 'job-a' }).click();
+    await p.locator('.job-head', { hasText: 'job-b' }).click();
+    const log = p.getByLabel('Job log');
+    await log.getByText('log of jb').waitFor({ timeout: 1500 });
+    slowLog.open();
+    await own.waitForTimeout(300);
+    assert.equal(await log.getByText('log of ja').count(), 0);
+
+    await p.getByRole('button', { name: 'Run…' }).click();
+    await p.getByLabel('Pipeline', { exact: true }).selectOption('pb');
+    await p.getByRole('button', { name: 'Run…' }).click();
+    const ref = p.getByLabel('Branch or tag');
+    await ref.waitFor({ timeout: 5000 });
+    await ref.fill('release');
+    slowInputs.open();
+    await own.waitForTimeout(400);
+    assert.equal(await ref.inputValue(), 'release', 'pipeline A’s answer replaced what was typed for B');
+    assert.deepEqual(own.errors, []);
+    await own.context().close();
+  });
+
   it('starts a Jenkins job with its parameters, with a crumb, and finds the build it queued', async () => {
     await connectCi('jk');
     await panel().getByLabel('Pipeline').locator('option', { hasText: 'team/deploy' }).waitFor({ state: 'attached', timeout: 10000 });

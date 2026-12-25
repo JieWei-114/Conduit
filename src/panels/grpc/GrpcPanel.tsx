@@ -40,6 +40,7 @@ import type {
 import { joinUrl } from '../../lib/url';
 import { credentialValues, fmtBytes, isSensitiveHeader, MASK, maskDeep, maskHeaderValue, maskUrl, shellQuote } from '../../lib/share';
 import { OPEN_GRPC_REQUEST } from '../../lib/nav';
+import { tabIds } from '../../lib/tabIds';
 import { authLineOverridden, badMetadataLines, grpcurlOf, hasMetadata, headersOf, portProblem, timeoutProblem } from './grpcForm';
 
 const LS_FORM = 'grpcwebtester.form.v3';
@@ -342,6 +343,7 @@ export default function GrpcPanel() {
     initRef.current = loaded;
   }
   const [reqTabs, setReqTabs] = useState<ReqTab[]>(initRef.current.tabs);
+  const [nextId] = useState(() => tabIds(initRef.current!.tabs));
   const [activeId, setActiveId] = useState<number>(initRef.current.activeId);
   // what the assistant prepared here, for the list of what waits for the user and its Not now
   useAiHeld(
@@ -477,7 +479,7 @@ export default function GrpcPanel() {
     `${t.ai ? 'AI · ' : ''}${t.form.rpc ? t.form.rpc.split('/')[1] || t.form.rpc : 'new'}`;
 
   const addTab = () => {
-    const id = Math.max(...reqTabs.map((t) => t.id)) + 1;
+    const id = nextId();
     const f = active.form;
     const conn: Partial<FormState> = {
       root: f.root,
@@ -912,8 +914,7 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
       const t = savedTargets.find((x) => x.name === name);
       if (!t) return;
       if (form.transport === 'direct' && !busy && !active.ai) return applyTarget(name);
-      aiNextId.current = Math.max(aiNextId.current, ...reqTabs.map((x) => x.id)) + 1;
-      const id = aiNextId.current;
+      const id = nextId();
       const next = { ...DEFAULTS, root: form.root, proto: form.proto, transport: 'direct' as const, targetHost: t.host, targetPort: t.port };
       setReqTabs((ts) => [...ts, { id, form: next }]);
       setActiveId(id);
@@ -1030,8 +1031,7 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
       if (x.form.proto !== form.proto || x.form.rpc !== form.rpc) skipBodySwap.current = true;
       replaceForm(x.form);
     } else {
-      tid = Math.max(...reqTabs.map((t) => t.id), aiNextId.current) + 1;
-      aiNextId.current = tid;
+      tid = nextId();
       skipBodySwap.current = true;
       setReqTabs((ts) => [...ts, { id: tid, form: x.form }]);
       setActiveId(tid);
@@ -1530,7 +1530,6 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
     aiTold.current.add(key);
     aiProblem(tag, error);
   };
-  const aiNextId = useRef(0);
 
   // a call the AI assistant prepared: always a new tab, marked, for the user to check and send
   useAiPrepare(
@@ -1588,8 +1587,7 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
         vars: prepared.vars,
       };
       // ids come from a counter, not from the last render: two prepares in one moment get two tabs
-      aiNextId.current = Math.max(aiNextId.current, ...reqTabs.map((t) => t.id)) + 1;
-      const tabId = aiNextId.current;
+      const tabId = nextId();
       setReqTabs((ts) => [...ts, { id: tabId, form: fields, ai: tag }]);
       setActiveId(tabId);
       setTab('response');
@@ -1615,7 +1613,7 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
     let tabId = active.id;
     if (!form.rpc.trim() && !form.body.trim()) setActiveForm((f) => ({ ...f, ...fields }));
     else {
-      tabId = Math.max(...reqTabs.map((t) => t.id)) + 1;
+      tabId = nextId();
       setReqTabs((ts) => [...ts, { id: tabId, form: { ...DEFAULTS, ...fields } }]);
       setActiveId(tabId);
     }

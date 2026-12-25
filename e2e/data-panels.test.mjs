@@ -12,7 +12,7 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { launchBrowser, service, startConduit, until } from './lib/conduit.mjs';
+import { launchBrowser, service, shot, startConduit, until } from './lib/conduit.mjs';
 
 const PG = service('POSTGRES');
 const MY = service('MYSQL');
@@ -668,6 +668,268 @@ describe('Redis', { skip: !REDIS && 'set CONDUIT_E2E_REDIS to run it' }, () => {
     await page.getByRole('tab', { name: 'Redis', exact: true }).click();
     assert.equal(await again.getByLabel('Saved connections').inputValue(), 'sandbox');
     await again.getByText('AI can read').first().waitFor();
+    await page.context().close();
+  });
+});
+
+/** A door an answer waits behind until the test opens it. */
+const gate = () => {
+  let open;
+  const wait = new Promise((r) => (open = r));
+  return { wait, open };
+};
+
+// the servers here are stand-ins: each call the page makes is answered by the test, some late
+describe('What is shown of one server never acts on, or shows under, another', () => {
+  it('Pulsar: clears the subscriptions when the connection changes, and asks in a dialog in production', async () => {
+    const TOPIC = 'persistent://public/default/orders';
+    const conn = (name) => ({ name, serviceUrl: `pulsar://${name}.test:6650`, adminUrl: `http://${name}.test:8080`, authType: 'none' });
+    await c.seed({
+      'conduit.pulsar.conns.v1': [conn('staging'), conn('prod')],
+      'conduit.pulsar.last.v1': conn('staging'),
+      'conduit.pulsar.adminUrl.v1': 'http://staging.test:8080',
+      'conduit.pulsar.tabs.v1': { tabs: [{ id: 1, topic: TOPIC }], activeId: 1 },
+    });
+    const page = await c.page(browser, { tab: 'Pulsar', width: 375, height: 740 });
+    const p = page.getByRole('tabpanel', { name: 'Pulsar' });
+    const deleted = [];
+    let late = null;
+    await page.route('**/api/pulsar/subs', async (route) => {
+      if (late) await late.wait;
+      await route.fulfill({ json: { ok: true, subs: [{ name: 'billing', type: 'Shared', backlog: 7, consumers: 1, msgRateOut: 0, lastConsumedTimestamp: 0 }] } });
+    });
+    await page.route('**/api/pulsar/sub-delete', (route) => {
+      deleted.push(route.request().postDataJSON().adminUrl);
+      return route.fulfill({ json: { ok: true } });
+    });
+    await p.getByRole('tab', { name: 'Subscriptions' }).click();
+    const load = p.getByRole('button', { name: 'Load subscriptions' });
+    const row = p.getByRole('cell', { name: 'billing', exact: true });
+    await load.click();
+    await row.waitFor({ timeout: 5000 });
+    // the second click names the server
+    await p.getByRole('button', { name: 'Delete', exact: true }).last().click();
+    await p.getByRole('button', { name: 'Click again to delete on staging.test:8080' }).waitFor();
+
+    // another connection picked: its subscriptions are not these
+    await p.getByLabel('Saved connections').selectOption('prod');
+    await p.getByText('No subscriptions loaded yet').waitFor({ timeout: 3000 });
+    assert.equal(await row.count(), 0, 'the old server’s subscriptions stayed');
+
+    // a URL edited by hand is another server too, and an answer still on its way is the old one's
+    late = gate();
+    await load.click();
+    await p.getByLabel('Admin URL').fill('http://prod-2.test:8080');
+    late.open();
+    await page.waitForTimeout(400);
+    assert.equal(await row.count(), 0, 'a late answer of the old server is shown');
+
+    // in production one click opens the confirmation, which says so and where
+    late = null;
+    await load.click();
+    await row.waitFor({ timeout: 5000 });
+    await p.getByRole('button', { name: 'Delete', exact: true }).last().click();
+    const ask = page.getByRole('alertdialog');
+    assert.match(await ask.textContent(), /Delete the subscription billing\?.*production.*prod-2\.test:8080/s);
+    assert.ok((await ask.evaluate((d) => d.getBoundingClientRect().right)) <= 375, 'the dialog is wider than a phone');
+    await page.waitForTimeout(400);
+    await shot(page, 'conduit-e2e-pulsar-prod');
+    await ask.getByRole('button', { name: 'Cancel' }).click();
+    assert.deepEqual(deleted, []);
+    await p.getByRole('button', { name: 'Delete', exact: true }).last().click();
+    await ask.getByRole('button', { name: 'Delete it' }).click();
+    await until(() => deleted.length, 3000);
+    assert.deepEqual(deleted, ['http://prod-2.test:8080']);
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  });
+
+  it('Kafka: drops the groups of the old brokers, and a list of theirs that comes late', async () => {
+    await c.seed({
+      'conduit.kafka.conns.v1': [{ name: 'a', brokers: 'a.test:9092' }, { name: 'b', brokers: 'b.test:9092' }],
+      'conduit.kafka.conn.v1': { brokers: 'a.test:9092' },
+    });
+    const page = await c.page(browser, { tab: 'Kafka' });
+    const k = page.getByRole('tabpanel', { name: 'Kafka' });
+    let late = null;
+    await page.route('**/api/kafka/groups', async (route) => {
+      if (late) await late.wait;
+      await route.fulfill({ json: { ok: true, groups: [{ name: 'group-of-a', state: 'Stable', members: [], topics: [] }] } });
+    });
+    await k.getByLabel('Saved connections').selectOption('a');
+    await k.getByRole('tab', { name: 'Groups' }).click();
+    const group = k.getByRole('cell', { name: 'group-of-a' });
+    await k.getByRole('button', { name: 'Load groups' }).click();
+    await group.waitFor({ timeout: 5000 });
+    late = gate();
+    await k.getByRole('button', { name: 'Load groups' }).click();
+    await k.getByLabel('Saved connections').selectOption('b');
+    late.open();
+    await page.waitForTimeout(400);
+    assert.equal(await group.count(), 0);
+    await page.context().close();
+  });
+
+  it('DB: a closed tab stops its query, whose answer never lands in a new tab; another connection starts empty', async () => {
+    await c.seed({
+      'conduit.db.conns.v1': [{ name: 'one', driver: 'postgres', url: 'postgres://u:p@one.test/app' }, { name: 'live', driver: 'postgres', url: 'postgres://u:p@two.test/app' }],
+      'conduit.db.history.v1': [],
+      'conduit.db.tabs.v1': { tabs: [{ id: 1, form: { driver: 'postgres', url: 'postgres://u:p@one.test/app', query: 'select 1' } }], activeId: 1 },
+    });
+    const page = await c.page(browser, { tab: 'DB' });
+    const db = page.getByRole('tabpanel', { name: 'DB' });
+    const asked = [];
+    const cancelled = [];
+    let late = null;
+    await page.route('**/api/db/query', async (route) => {
+      const wait = late;
+      asked.push(route.request().postDataJSON());
+      if (wait) await wait.wait;
+      await route.fulfill({ json: { ok: true, columns: ['n'], rows: [{ n: 'row-of-one' }], rowCount: 1 } });
+    });
+    // the first cancel gets there before the query: the server finds nothing to stop yet
+    await page.route('**/api/db/cancel', (route) => {
+      cancelled.push(route.request().postDataJSON().id);
+      return route.fulfill({ json: { ok: true, cancelled: cancelled.length > 1 } });
+    });
+    const run = db.locator('button:visible', { hasText: /^Run$/ });
+    const rows = db.getByRole('cell', { name: 'row-of-one' });
+    const query = db.locator('textarea[aria-label="Query"]:visible');
+
+    // a second tab runs a query and is closed; the tab opened next is not its heir
+    await db.getByRole('button', { name: 'New tab with the same connection' }).click();
+    await query.fill('select slow');
+    late = gate();
+    await run.click();
+    await until(() => asked.length === 1, 3000);
+    await db.getByRole('button', { name: /^Close/ }).last().click();
+    await until(() => cancelled.length === 2, 3000, 'closing the tab did not cancel its query, asking again when it was too early');
+    assert.deepEqual(cancelled, [asked[0].id, asked[0].id]);
+    await db.getByRole('button', { name: 'New tab with the same connection' }).click();
+    late.open();
+    await page.waitForTimeout(400);
+    assert.equal(await rows.count(), 0, 'the closed tab’s rows landed in a new tab');
+
+    // rows go with the connection they came from, and a late answer is said, not shown
+    late = null;
+    await query.fill('select 1');
+    await run.click();
+    await rows.waitFor({ timeout: 5000 });
+    await db.getByLabel('Saved connections').selectOption('live');
+    assert.equal(await rows.count(), 0, 'the old connection’s rows stayed');
+    late = gate();
+    await run.click();
+    await db.getByLabel('Saved connections').selectOption('one');
+    late.open();
+    await db.getByText('The query on two.test/app ended: 1 row.').waitFor({ timeout: 3000 });
+    assert.equal(await rows.count(), 0);
+
+    // production: a write asks in the dialog, a read does not ask
+    late = null;
+    await db.getByLabel('Saved connections').selectOption('live');
+    await query.fill('delete from users');
+    const before = asked.length;
+    await run.click();
+    const ask = page.getByRole('alertdialog');
+    assert.match(await ask.textContent(), /Run DELETE\?.*production.*live · two\.test\/app.*delete from users/s);
+    // a dialog over the window: its shortcuts wait
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+1' : 'Control+1');
+    assert.equal(await db.isVisible(), true, 'a shortcut changed the panel under the dialog');
+    await page.waitForTimeout(400);
+    await shot(page, 'conduit-e2e-db-prod');
+    await ask.getByRole('button', { name: 'Cancel' }).click();
+    assert.equal(asked.length, before);
+    await run.click();
+    await ask.getByRole('button', { name: 'Run it' }).click();
+    await until(() => asked.length === before + 1, 3000);
+
+    // Clear asks once more
+    await db.getByRole('button', { name: 'Clear', exact: true }).click();
+    await db.getByRole('button', { name: 'Click again to clear' }).waitFor();
+
+    // a name taken by another connection asks before it is replaced
+    const conns = () => page.evaluate(() => JSON.parse(localStorage.getItem('conduit.db.conns.v1')).find((x) => x.name === 'one').url);
+    await db.getByRole('button', { name: 'Save', exact: true }).click();
+    await db.getByPlaceholder('Name to save as').fill('one');
+    await db.getByPlaceholder('Name to save as').press('Enter');
+    await db.getByText('"one" already exists. Press Save again to replace it.').waitFor({ timeout: 3000 });
+    assert.match(await conns(), /one\.test/);
+    await db.getByPlaceholder('Name to save as').press('Enter');
+    await db.getByText('Saved "one"').waitFor({ timeout: 3000 });
+    assert.match(await conns(), /two\.test/);
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  });
+
+  it('Redis: a page loading for one key is not added to the key opened next; production asks in a dialog', async () => {
+    await c.seed({ 'conduit.redis.conns.v3': [] });
+    const page = await c.page(browser, { tab: 'Redis' });
+    const r = page.getByRole('tabpanel', { name: 'Redis' });
+    const late = gate();
+    const sent = [];
+    const view = (key, value, nextCursor) => ({ ok: true, view: { key, type: 'list', ttl: -1, value, total: 9, nextCursor, binary: false } });
+    await page.route('**/api/redis/get', async (route) => {
+      const b = route.request().postDataJSON();
+      if (!b.cursor) return route.fulfill({ json: view(b.key, [`first of ${b.key}`], '1') });
+      await late.wait;
+      return route.fulfill({ json: view(b.key, [`more of ${b.key}`], null) });
+    });
+    await page.route('**/api/redis/del', (route) => {
+      sent.push(route.request().postDataJSON().key);
+      return route.fulfill({ json: { ok: true, removed: 1 } });
+    });
+    await r.getByLabel('Host').fill('prod.test');
+    await r.getByLabel('Port', { exact: true }).fill('6379'); // an earlier part leaves its real server's
+    const open = async (key) => {
+      await r.getByLabel('Key or prefix').fill(key);
+      await r.getByRole('button', { name: 'Scan', exact: true }).click();
+      await r.getByText(`first of ${key}`).waitFor({ timeout: 5000 });
+    };
+    await open('a');
+    await r.getByRole('button', { name: /^Load more/ }).click();
+    await open('b');
+    late.open();
+    await page.waitForTimeout(400);
+    assert.equal(await r.getByText('more of a').count(), 0, 'a’s page was added to b');
+    await r.getByRole('button', { name: 'Delete key' }).click();
+    const ask = page.getByRole('alertdialog');
+    assert.match(await ask.textContent(), /Delete the key b\?.*production.*prod\.test:6379/s);
+    assert.deepEqual(sent, []);
+    await ask.getByRole('button', { name: 'Delete it' }).click();
+    await r.getByText('Deleted b').waitFor({ timeout: 3000 });
+    assert.deepEqual(sent, ['b']);
+    // and a command that empties, in Commands
+    await r.getByRole('tab', { name: 'Commands' }).click();
+    await r.getByLabel('Commands', { exact: true }).fill('FLUSHDB');
+    await r.getByRole('button', { name: 'Run', exact: true }).click();
+    assert.match(await ask.textContent(), /Run FLUSHDB\?.*production/s);
+    await ask.getByRole('button', { name: 'Cancel' }).click();
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  });
+
+  it('counts every message that fell off a fast feed', async () => {
+    await c.seed({ 'conduit.kafka.conn.v1': { brokers: 'a.test:9092' }, 'conduit.kafka.tabs.v1': { tabs: [{ id: 1, topic: 'orders' }], activeId: 1 } });
+    const page = await c.page(browser, { tab: 'Kafka' });
+    // the consumer's channel on the window's socket is answered here, everything else by the server
+    await page.routeWebSocket(/\/api\/streams$/, (ws) => {
+      const server = ws.connectToServer();
+      ws.onMessage((m) => {
+        const f = typeof m === 'string' ? JSON.parse(m) : {};
+        if (f.op !== 'open' || !f.path.startsWith('/api/kafka/consume')) return server.send(m);
+        const head = Buffer.alloc(4);
+        head.writeUInt32BE(f.ch);
+        const events = Array.from({ length: 330 }, (_, n) => `event: message\ndata: ${JSON.stringify({ at: new Date().toISOString(), topic: 'orders', partition: 0, offset: n, value: `m-${n}` })}\n\n`);
+        ws.send(JSON.stringify({ t: 'head', ch: f.ch, status: 200, headers: { 'content-type': 'text/event-stream' } }));
+        ws.send(Buffer.concat([head, Buffer.from(events.join(''))]));
+      });
+    });
+    await page.reload();
+    const k = page.getByRole('tabpanel', { name: 'Kafka' });
+    await page.route('**/api/kafka/consume-open', (route) => route.fulfill({ json: { ok: true, id: 'x' } }));
+    await k.getByRole('button', { name: 'Connect', exact: true }).click();
+    await k.getByText('130 older dropped').waitFor({ timeout: 5000 });
+    assert.deepEqual(page.errors, []);
     await page.context().close();
   });
 });

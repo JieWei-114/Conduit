@@ -6,6 +6,7 @@ import { plural } from '../../lib/text';
 import { CopyButton } from '../../components/AttemptLog';
 import { SecretField } from '../../components/SecretField';
 import { looksProd } from '../../components/KubeTarget';
+import { StaleGuard } from '../../lib/staleGuard';
 import { isSensitiveHeader, MASK } from '../../lib/share';
 import { AiReadToggle, Empty, PanelHead, Section } from '../../components/ui';
 import { placeholders, runsValues, stripAnsi, writesThings } from './commandRules';
@@ -130,6 +131,8 @@ export default function CommandsPanel() {
   const confirm = useArmedConfirm();
   const source = useRef<StreamSource | null>(null);
   const abort = useRef<AbortController | null>(null);
+  /** the streamed run asked for: stopped before the server answers, it is never connected to */
+  const [guard] = useState(() => new StaleGuard());
   const outRef = useRef<HTMLPreElement>(null);
   /** whether the stream view follows the newest line: off once the reader scrolls up */
   const following = useRef(true);
@@ -145,6 +148,7 @@ export default function CommandsPanel() {
   const setValue = (p: string, v: string) => setAllValues((all) => ({ ...all, [picked]: { ...(all[picked] ?? {}), [p]: v } }));
   useEffect(
     () => () => {
+      guard.drop('run');
       source.current?.close();
       abort.current?.abort();
       cancelAnimationFrame(frame.current);
@@ -206,7 +210,10 @@ export default function CommandsPanel() {
     setResult({ kind: 'stream', lines: [], dropped: 0, running: true, starting: true });
     const update = (fn: (r: Streamed) => Partial<Streamed>) => setResult((r) => (r?.kind === 'stream' ? { ...r, ...fn(r) } : r));
     // registered first, then connected to: a command never starts from a plain GET
+    const current = guard.begin('run');
     const started = await call('/api/commands/start', spec());
+    // stopped meanwhile: nothing has run, and nothing does without the connection below
+    if (!current()) return;
     if (!started.ok) {
       update(() => ({ running: false, error: started.error }));
       setRunning(null);
@@ -246,8 +253,9 @@ export default function CommandsPanel() {
 
   /** End what is running: closing the stream or the request ends the command and its group. */
   const stop = () => {
-    if (source.current) {
-      source.current.close();
+    if (running === 'stream') {
+      guard.drop('run');
+      source.current?.close();
       source.current = null;
       cancelAnimationFrame(frame.current);
       flushLines();

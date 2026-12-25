@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAiHeld, type AiTag } from '../../ai/assistant';
 import { persistLater } from '../../components/ui';
-import { pushFeed, type StreamState } from '../../lib/feed';
+import { addToFeed, type Feed, type StreamState } from '../../lib/feed';
 import { StreamSource } from '../../lib/streams';
+import { tabIds } from '../../lib/tabIds';
 
 /** A broker panel's tab: what is saved of it, plus what the assistant prepared there. */
 interface StreamTab {
@@ -61,13 +62,13 @@ export function useStreamTabs<T extends StreamTab, F extends object>(o: Options<
     },
   );
   const active = tabs.find((t) => t.id === activeId) ?? tabs[0];
+  const [nextId] = useState(() => tabIds(init.current!.tabs));
   // the latest tabs, for a call that finishes after its tab moved to another topic
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
 
   // per-tab runtime (memory only): the live feed, how many older entries fell off it, and the stream
-  const [feeds, setFeeds] = useState<Record<number, F[]>>({});
-  const [dropped, setDropped] = useState<Record<number, number>>({});
+  const [feeds, setFeeds] = useState<Record<number, Feed<F>>>({});
   const [consuming, setConsuming] = useState<Record<number, boolean>>({});
   const [states, setStates] = useState<Record<number, StreamState>>({});
   const esRefs = useRef<Map<number, StreamSource>>(new Map());
@@ -84,7 +85,7 @@ export function useStreamTabs<T extends StreamTab, F extends object>(o: Options<
 
   /** A new tab after the others, shown at once; `over`: what it starts with. */
   const addTab = (over?: Partial<T>) => {
-    const id = Math.max(0, ...tabs.map((t) => t.id)) + 1;
+    const id = nextId();
     setTabs((ts) => [...ts, o.newTab(id, over)]);
     setActiveId(id);
     return id;
@@ -98,7 +99,6 @@ export function useStreamTabs<T extends StreamTab, F extends object>(o: Options<
     const next = tabs.filter((t) => t.id !== id);
     setTabs(next);
     setFeeds((m) => dropKey(m, id));
-    setDropped((m) => dropKey(m, id));
     setConsuming((m) => dropKey(m, id));
     setStates((m) => dropKey(m, id));
     o.onClose?.(id);
@@ -143,15 +143,9 @@ export function useStreamTabs<T extends StreamTab, F extends object>(o: Options<
     es.addEventListener('ready', (e) => {
       setStates((m) => ({ ...m, [id]: { s: 'live', msg: (e as MessageEvent).data } }));
     });
-    const push = (d: F) => {
-      let fell = 0;
-      setFeeds((f) => {
-        const r = pushFeed(f[id] ?? [], d);
-        fell = r.dropped;
-        return { ...f, [id]: r.list };
-      });
-      if (fell) setDropped((m) => ({ ...m, [id]: (m[id] ?? 0) + fell }));
-    };
+    // the count is kept with the list: React may run the update later, too late for a count read
+    // out of it here
+    const push = (d: F) => setFeeds((f) => ({ ...f, [id]: addToFeed(f[id], d) }));
     const frame = (e: Event) => {
       try {
         push(JSON.parse((e as MessageEvent).data));
@@ -173,10 +167,7 @@ export function useStreamTabs<T extends StreamTab, F extends object>(o: Options<
   };
 
   /** Discard what tab `id` received so far. */
-  const clearFeed = (id: number) => {
-    setFeeds((f) => ({ ...f, [id]: [] }));
-    setDropped((m) => ({ ...m, [id]: 0 }));
-  };
+  const clearFeed = (id: number) => setFeeds((f) => dropKey(f, id));
 
   return {
     tabs,
@@ -189,8 +180,8 @@ export function useStreamTabs<T extends StreamTab, F extends object>(o: Options<
     setA,
     addTab,
     closeTab,
-    feed: feeds[active.id] ?? [],
-    dropped: dropped[active.id] ?? 0,
+    feed: feeds[active.id]?.list ?? [],
+    dropped: feeds[active.id]?.dropped ?? 0,
     consuming: !!consuming[active.id],
     /** tab `id`'s stream state; undefined: never connected */
     stateOf: (id: number): StreamState | undefined => states[id],

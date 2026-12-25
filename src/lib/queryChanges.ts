@@ -9,50 +9,87 @@
 
 import mongoReads from './mongo-reads.json';
 
-/** One SQL text split into statements, each with its string literals blanked and its comments
- *  removed, so a word inside a string or a comment can neither hide a statement nor end one.
- *  `ask` is set when the text holds something that runs code in only some databases: a MySQL
- *  executable comment (`/*! … *\/`). A `--` not followed by a space is a comment in Postgres but
- *  an operator in MySQL, so it is kept as code: that can only add statements, and so a click. */
-function sqlStatements(sql: string): { statements: string[]; ask: boolean } {
+/** The databases that take SQL here; each reads quotes and comments its own way. */
+type SqlDriver = 'postgres' | 'mysql' | 'clickhouse';
+
+/** Whether the character before `i` continues a name: `a$$` and `note'` start no literal of their
+ *  own there. */
+const inName = (sql: string, i: number) => i > 0 && /[\w$\u0080-\uffff]/.test(sql[i - 1]);
+
+/** One SQL text split into statements as `driver` splits it, each with its string literals blanked
+ *  and its comments removed, so a word inside a string or a comment can neither hide a statement
+ *  nor end one. What differs:
+ *  - Postgres: `--` always starts a comment, comments nest, a backslash escapes only in `E'…'`,
+ *    `$tag$…$tag$` is a string.
+ *  - MySQL: `#` starts a comment, `--` only before a space, a backslash escapes in `'` and `"`,
+ *    and `/*! … *\/` is code.
+ *  - ClickHouse: `--`, `# ` and `#!` start comments, a backslash escapes in every quote,
+ *    `$tag$…$tag$` is a string.
+ *  `flip` reads the backslashes the other way, as a server set so would (MySQL's
+ *  NO_BACKSLASH_ESCAPES, Postgres without standard_conforming_strings). `unsure` names what may
+ *  make the split differ from the database's: an executable comment, a quote left open. */
+function sqlStatements(sql: string, driver: SqlDriver, flip = false): { statements: string[]; unsure: string | null; backslash: boolean } {
   const statements: string[] = [];
   let cur = '';
-  let ask = false;
+  let unsure: string | null = null;
+  let backslash = false;
   let i = 0;
   const n = sql.length;
+  /** Go to the end of the line: Postgres ends a comment at a lone carriage return too. */
+  const skipLine = () => {
+    while (i < n && sql[i] !== '\n' && !(driver === 'postgres' && sql[i] === '\r')) i++;
+  };
   while (i < n) {
     const c = sql[i];
     const next = sql[i + 1];
-    if (c === "'" || c === '"' || c === '`') {
-      // a quoted string or identifier, doubled quote or backslash escapes inside
+    if (c === "'" || c === '"' || (c === '`' && driver !== 'postgres')) {
+      // a quoted string or name: a doubled quote stays inside, and so does an escaped one
+      const e = driver === 'postgres' && c === "'" && /e/i.test(sql[i - 1] ?? '') && !inName(sql, i - 1);
+      const escapes = e || (driver === 'postgres' ? c === "'" && flip : driver === 'mysql' ? c !== '`' && !flip : !flip);
       let j = i + 1;
       while (j < n) {
-        if (sql[j] === '\\' && c === "'") j += 2;
+        if (sql[j] === '\\') backslash = true;
+        if (sql[j] === '\\' && escapes) j += 2;
         else if (sql[j] === c && sql[j + 1] === c) j += 2;
         else if (sql[j] === c) break;
         else j++;
       }
+      if (j >= n) unsure ??= 'a quote left open';
       cur += c === "'" ? "''" : `${c}x${c}`;
       i = j + 1;
-    } else if (c === '$') {
-      // a Postgres dollar-quoted string: $$…$$ or $tag$…$tag$
-      const tag = sql.slice(i).match(/^\$[A-Za-z_]*\$/)?.[0];
+    } else if (c === '$' && driver !== 'mysql' && !inName(sql, i)) {
+      // a dollar-quoted string: $$…$$ or $tag$…$tag$ (a tag starts with no digit: $1 is a parameter)
+      const tag = sql.slice(i).match(/^\$(?:[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$/)?.[0];
       if (tag) {
         const end = sql.indexOf(tag, i + tag.length);
+        if (end < 0) unsure ??= 'a quote left open';
         cur += "''";
         i = end < 0 ? n : end + tag.length;
       } else {
         cur += c;
         i++;
       }
-    } else if (c === '-' && next === '-' && (i + 2 >= n || /\s/.test(sql[i + 2]))) {
-      const end = sql.indexOf('\n', i);
-      i = end < 0 ? n : end;
-    } else if (c === '/' && next === '*') {
-      if (sql[i + 2] === '!') ask = true;
-      const end = sql.indexOf('*/', i + 2);
+    } else if (
+      (c === '-' && next === '-' && (driver !== 'mysql' || i + 2 >= n || /[\x00-\x20\x7f]/.test(sql[i + 2]))) ||
+      (c === '#' && (driver === 'mysql' || (driver === 'clickhouse' && (next === ' ' || next === '!'))))
+    ) {
       cur += ' ';
-      i = end < 0 ? n : end + 2;
+      skipLine();
+    } else if (c === '/' && next === '*') {
+      if (driver === 'mysql' && /^M?!/.test(sql.slice(i + 2, i + 4))) unsure ??= 'an executable comment';
+      let depth = 1;
+      i += 2;
+      while (i < n && depth) {
+        if (sql[i] === '*' && sql[i + 1] === '/') {
+          depth--;
+          i += 2;
+        } else if (driver === 'postgres' && sql[i] === '/' && sql[i + 1] === '*') {
+          depth++;
+          i += 2;
+        } else i++;
+      }
+      if (depth) unsure ??= 'a comment left open';
+      cur += ' ';
     } else if (c === ';') {
       statements.push(cur);
       cur = '';
@@ -63,7 +100,7 @@ function sqlStatements(sql: string): { statements: string[]; ask: boolean } {
     }
   }
   statements.push(cur);
-  return { statements: statements.map((s) => s.trim()).filter(Boolean), ask };
+  return { statements: statements.map((s) => s.trim()).filter(Boolean), unsure, backslash };
 }
 
 const SQL_READS = new Set(['select', 'show', 'explain', 'describe', 'desc', 'values', 'table']);
@@ -117,16 +154,25 @@ function statementChange(text: string): Change | null {
   return { what: SQL_WRITE_VERBS.has(verb) ? verb.toUpperCase() : `"${text.match(/^\(*\s*([a-z]+)/i)![1]}"`, sure: SQL_WRITE_VERBS.has(verb) };
 }
 
-/** A SQL statement (or several) that may write, or null when every statement only reads. */
-export function sqlChange(sql: string): Change | null {
-  const { statements, ask } = sqlStatements(sql);
-  if (statements.length === 0) return null;
-  if (ask) return { what: 'an executable comment', sure: false };
+/** What the statements of one text change together, or null when every one only reads. */
+function statementsChange(statements: string[]): Change | null {
   const each = statements.map(statementChange);
   if (statements.length === 1) return each[0];
   const changes = each.filter((c): c is Change => !!c);
   if (!changes.length) return null;
   return { what: `${statements.length} statements`, sure: changes.some((c) => c.sure) };
+}
+
+/** A SQL statement (or several) that may write on `driver`, or null when every statement only
+ *  reads. A text the database may split another way than here is asked about too. */
+export function sqlChange(sql: string, driver: SqlDriver): Change | null {
+  const { statements, unsure, backslash } = sqlStatements(sql, driver);
+  const change = statementsChange(statements);
+  if (change) return change;
+  if (unsure) return { what: unsure, sure: false };
+  // a backslash in a string: a server set to read it the other way could end the string elsewhere
+  if (backslash && statementsChange(sqlStatements(sql, driver, true).statements)) return { what: 'a backslash in a string', sure: false };
+  return null;
 }
 
 /** The commands that only read: one list with the server's, which runs the assistant's reads. */

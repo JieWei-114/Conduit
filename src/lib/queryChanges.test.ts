@@ -21,51 +21,89 @@ describe('sqlChange', () => {
       'SELECT * FROM t WHERE "update" = 1',
       'EXPLAIN DELETE FROM t',
     ])
-      expect(sqlChange(q), q).toBeNull();
+      expect(sqlChange(q, 'postgres'), q).toBeNull();
   });
 
   it('still finds a write where a statement goes', () => {
-    expect(sqlChange('WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x')?.what).toBe('WITH … (writes)');
-    expect(sqlChange('WITH u AS (UPDATE t SET a = 1 RETURNING *) SELECT * FROM u')?.what).toBe('WITH … (writes)');
-    expect(sqlChange('SELECT * FROM t LOCK IN SHARE MODE')?.what).toBe('SELECT … (locks or changes state)');
+    expect(sqlChange('WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x', 'postgres')?.what).toBe('WITH … (writes)');
+    expect(sqlChange('WITH u AS (UPDATE t SET a = 1 RETURNING *) SELECT * FROM u', 'postgres')?.what).toBe('WITH … (writes)');
+    expect(sqlChange('SELECT * FROM t LOCK IN SHARE MODE', 'mysql')?.what).toBe('SELECT … (locks or changes state)');
   });
   it('names what changes data', () => {
-    expect(sqlChange('DELETE FROM t')?.what).toBe('DELETE');
-    expect(sqlChange('drop table t')?.what).toBe('DROP');
-    expect(sqlChange('/* x */ update t set a=1')?.what).toBe('UPDATE');
-    expect(sqlChange('SELECT 1; DROP TABLE t')?.what).toBe('2 statements');
-    expect(sqlChange('with d as (delete from t returning *) select * from d')?.what).toBe('WITH … (writes)');
+    expect(sqlChange('DELETE FROM t', 'postgres')?.what).toBe('DELETE');
+    expect(sqlChange('drop table t', 'postgres')?.what).toBe('DROP');
+    expect(sqlChange('/* x */ update t set a=1', 'postgres')?.what).toBe('UPDATE');
+    expect(sqlChange('SELECT 1; DROP TABLE t', 'postgres')?.what).toBe('2 statements');
+    expect(sqlChange('with d as (delete from t returning *) select * from d', 'postgres')?.what).toBe('WITH … (writes)');
   });
   it('is not fooled by comment markers inside strings or MySQL operators', () => {
-    expect(sqlChange("SELECT '--'; DELETE FROM t")?.what).toBe('2 statements');
-    expect(sqlChange("SELECT '/*'; DELETE FROM t; SELECT '*/'")?.what).toBe('3 statements');
-    expect(sqlChange('SELECT 1--1; DELETE FROM t')?.what).toBe('2 statements');
-    expect(sqlChange('SELECT 1 # ; DELETE FROM t')?.what).toBe('2 statements');
-    expect(sqlChange('SELECT 1 /*! INTO OUTFILE "/tmp/x" */')?.what).toBe('an executable comment');
+    expect(sqlChange("SELECT '--'; DELETE FROM t", 'postgres')?.what).toBe('2 statements');
+    expect(sqlChange("SELECT '/*'; DELETE FROM t; SELECT '*/'", 'postgres')?.what).toBe('3 statements');
+    expect(sqlChange('SELECT 1--1; DELETE FROM t', 'mysql')?.what).toBe('2 statements');
+    expect(sqlChange('SELECT 1 # ; DELETE FROM t', 'postgres')?.what).toBe('2 statements');
+    expect(sqlChange('SELECT 1 /*! INTO OUTFILE "/tmp/x" */', 'mysql')?.what).toBe('an executable comment');
   });
   it('catches reads that write, lock or run', () => {
-    expect(sqlChange('SELECT * INTO backup FROM t')?.what).toBe('SELECT … (writes)');
-    expect(sqlChange("SELECT * FROM t INTO OUTFILE '/tmp/x'")?.what).toBe('SELECT … (writes)');
-    expect(sqlChange('SELECT * FROM t FOR UPDATE')?.what).toBe('SELECT … (locks or changes state)');
-    expect(sqlChange("SELECT nextval('s')")?.what).toBe('SELECT … (locks or changes state)');
-    expect(sqlChange('SELECT pg_terminate_backend(42)')?.what).toBe('SELECT … (locks or changes state)');
-    expect(sqlChange('EXPLAIN ANALYZE DELETE FROM t')?.what).toBe('EXPLAIN ANALYZE (runs it)');
-    expect(sqlChange('EXPLAIN ANALYSE DELETE FROM t')?.what).toBe('EXPLAIN ANALYZE (runs it)');
-    expect(sqlChange('EXPLAIN ANALYZE SELECT 1')?.what).toBe('EXPLAIN ANALYZE (runs it)');
+    expect(sqlChange('SELECT * INTO backup FROM t', 'postgres')?.what).toBe('SELECT … (writes)');
+    expect(sqlChange("SELECT * FROM t INTO OUTFILE '/tmp/x'", 'mysql')?.what).toBe('SELECT … (writes)');
+    expect(sqlChange('SELECT * FROM t FOR UPDATE', 'postgres')?.what).toBe('SELECT … (locks or changes state)');
+    expect(sqlChange("SELECT nextval('s')", 'postgres')?.what).toBe('SELECT … (locks or changes state)');
+    expect(sqlChange('SELECT pg_terminate_backend(42)', 'postgres')?.what).toBe('SELECT … (locks or changes state)');
+    expect(sqlChange('EXPLAIN ANALYZE DELETE FROM t', 'postgres')?.what).toBe('EXPLAIN ANALYZE (runs it)');
+    expect(sqlChange('EXPLAIN ANALYSE DELETE FROM t', 'postgres')?.what).toBe('EXPLAIN ANALYZE (runs it)');
+    expect(sqlChange('EXPLAIN ANALYZE SELECT 1', 'postgres')?.what).toBe('EXPLAIN ANALYZE (runs it)');
   });
   // a typo or a stalling call was called a change of data; it is only not known to be a read
   it('says when it cannot tell, apart from what it knows writes', () => {
-    expect(sqlChange('SELEC * FROM t')).toEqual({ what: '"SELEC"', sure: false });
-    expect(sqlChange('SELECT pg_sleep(5)')).toEqual({ what: 'SELECT … pg_sleep()', sure: false });
-    expect(sqlChange('SELECT 1 /*! INTO OUTFILE "/tmp/x" */')?.sure).toBe(false);
-    expect(sqlChange('DELETE FROM t')?.sure).toBe(true);
-    expect(sqlChange('BEGIN')?.sure).toBe(true);
-    expect(sqlChange('SELECT 1; DELETE FROM t')).toEqual({ what: '2 statements', sure: true });
-    expect(sqlChange('SELECT 1; SELEC 2')).toEqual({ what: '2 statements', sure: false });
+    expect(sqlChange('SELEC * FROM t', 'postgres')).toEqual({ what: '"SELEC"', sure: false });
+    expect(sqlChange('SELECT pg_sleep(5)', 'postgres')).toEqual({ what: 'SELECT … pg_sleep()', sure: false });
+    expect(sqlChange('SELECT 1 /*! INTO OUTFILE "/tmp/x" */', 'mysql')?.sure).toBe(false);
+    expect(sqlChange('DELETE FROM t', 'postgres')?.sure).toBe(true);
+    expect(sqlChange('BEGIN', 'postgres')?.sure).toBe(true);
+    expect(sqlChange('SELECT 1; DELETE FROM t', 'postgres')).toEqual({ what: '2 statements', sure: true });
+    expect(sqlChange('SELECT 1; SELEC 2', 'postgres')).toEqual({ what: '2 statements', sure: false });
     // a script of reads only reads
-    expect(sqlChange('SELECT 1; SELECT 2')).toBeNull();
+    expect(sqlChange('SELECT 1; SELECT 2', 'postgres')).toBeNull();
     expect(mongoChange('{"command":{"dropDatabase":1}}')?.sure).toBe(true);
     expect(mongoChange('{"command":{"fooBar":1}}')).toEqual({ what: 'command fooBar', sure: false });
+  });
+  // each hid its DELETE from the check: what one database reads as a comment or an escape, another does not
+  it('splits a text as its own database does', () => {
+    const wipes: [string, 'postgres' | 'mysql' | 'clickhouse'][] = [
+      ["SELECT 1 # don't\n; DELETE FROM users;", 'mysql'],
+      ["SELECT * FROM a WHERE p LIKE '%\\'; DELETE FROM users;", 'postgres'],
+      ["SELECT 1 --don't\n; DELETE FROM users;", 'postgres'],
+      ["SELECT 1 --don't\r; DELETE FROM users;", 'postgres'],
+      ["SELECT 1 /* a /* b */ ' */; DELETE FROM users; --'", 'postgres'],
+      ["SELECT E'\\''; DELETE FROM users; --'", 'postgres'],
+      ["SELECT $a1$'$a1$; DELETE FROM users; --'", 'postgres'],
+      ['SELECT "a\\"", 1; DELETE FROM users; -- "', 'mysql'],
+      ['SELECT `a\\`; DELETE FROM users; -- `', 'mysql'],
+      ["SELECT 1 # don't\n; DELETE FROM users", 'clickhouse'],
+    ];
+    for (const [q, d] of wipes) expect(sqlChange(q, d)?.sure, `${d}: ${q}`).toBe(true);
+    // and none of it makes a plain read ask
+    const reads: typeof wipes = [
+      ["SELECT 1 # don't; DELETE FROM users", 'mysql'],
+      ["SELECT 'it\\'s; DELETE FROM users'", 'mysql'],
+      ["SELECT * FROM a WHERE p LIKE '%\\'", 'postgres'],
+      ["SELECT 1 --don't; DELETE FROM users", 'postgres'],
+      ["SELECT $a1$; DELETE FROM users$a1$, a -> '$.b' FROM t WHERE id = $1", 'postgres'],
+      ['SELECT 1 /*! plain in Postgres */', 'postgres'],
+    ];
+    for (const [q, d] of reads) {
+      const c = sqlChange(q, d);
+      // the one a server without backslash escapes would run as two is asked about, not called a change
+      if (q.includes("it\\'s")) expect(c).toEqual({ what: 'a backslash in a string', sure: false });
+      else expect(c, `${d}: ${q}`).toBeNull();
+    }
+  });
+  it('asks when the database could split the text another way', () => {
+    // standard_conforming_strings off: the string ends at the second quote, and the DELETE runs
+    expect(sqlChange("SELECT 'a\\''; DELETE FROM users; --'", 'postgres')).toEqual({ what: 'a backslash in a string', sure: false });
+    expect(sqlChange("SELECT 'left open; DELETE FROM users", 'mysql')).toEqual({ what: 'a quote left open', sure: false });
+    expect(sqlChange('SELECT 1 /* left open', 'postgres')).toEqual({ what: 'a comment left open', sure: false });
+    expect(sqlChange('SELECT 1 /*M! INTO OUTFILE "/tmp/x" */', 'mysql')?.sure).toBe(false);
   });
 });
 

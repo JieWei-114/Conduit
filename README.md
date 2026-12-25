@@ -141,7 +141,8 @@ Metrics, Config, Diag), **Operate** (Deploy, Commands, Load, Safety), **Tools** 
 <kbd>⌘K</kbd> (or **Go to…**) finds by typing any panel, AI page, task or note (`T12`, `N3` go
 straight to it), skill or agent, saved HTTP request, gRPC call or target, WS/SSE connection, recipe
 or health board, Utils tool (JWT, Random…), Settings, **Reset data**, or item the assistant prepared;
-<kbd>⌘1</kbd> to <kbd>⌘0</kbd> open the first ten panels, in that order. On the tab row, the
+<kbd>⌘1</kbd> to <kbd>⌘0</kbd> open the first ten panels, in that order (Ctrl instead of ⌘ where
+there is none; none of them while a dialog is open). On the tab row, the
 arrow keys move between panels, Home and End to its ends. A panel with nothing open lists what is saved
 there (sources, connections), each a click away. On a phone the panels are one
 **Panel** menu.
@@ -247,8 +248,10 @@ and **Clear history** asks for a second click. ⌘/Ctrl+Enter to send.
 Pick a driver, paste a connection URL, write a query, **Run** (⌘/Ctrl+Enter). A
 query that changes data (INSERT, UPDATE, DELETE, DDL, several statements of which one writes, a
 locking or writing SELECT) asks for a second click that names the server; so does one it cannot
-tell only reads (an unknown first word such as a typo, `pg_sleep()`), and it says so instead of
-calling it a change. Integers
+tell only reads (an unknown first word such as a typo, `pg_sleep()`, a quote left open), and it
+says so instead of calling it a change. When the connection's name, host or database says
+production, that question is a dialog in red instead. A tab's rows and tables go when its
+connection changes, and closing a tab cancels the query it runs. Integers
 beyond what a JavaScript number holds exactly (64-bit ids) and MySQL DECIMALs are
 shown as exact text, so no digit is lost. The JSON export carries
 the same: these values are strings there, not numbers. MongoDB reads and writes
@@ -268,7 +271,8 @@ mixed case and odd characters work), or **Columns** for its columns, types, NULL
 keys (MongoDB: **Fields**, read from the first 100 documents). Results render as a table or
 JSON (a wide result scrolls sideways, each value on one line), NULL shown apart from an empty
 string, with query history and CSV/JSON export (the CSV starts with a UTF-8 byte order mark, so
-Excel shows Chinese and accents right). Capped at 500 rows. A write that returns no rows shows what
+Excel shows Chinese and accents right, and a text cell Excel would run as a formula gets a `'` in
+front). Capped at 500 rows. A write that returns no rows shows what
 it wrote: rows affected (ClickHouse's from its summary, which also counts rows its materialized
 views wrote), and for a MongoDB `$out` or `$merge` the collection and about how many documents it holds (MongoDB's
 estimate from the collection's metadata; if that count fails, the write is still reported, with
@@ -314,7 +318,8 @@ self-signed one (it also stops sending the server's name, SNI). A value or key
 name that is not text is shown escaped (`\xNN`, as `redis-cli` does); such a value
 is read-only, and such a key still opens, takes a TTL and deletes from the list. Commands that empty, delete,
 take out (LPOP, SPOP…), run scripts, block or reconfigure (FLUSHALL, DEL, EVAL, BLPOP,
-CONFIG…) ask for a second click that names the server (FLUSHALL: every database on it);
+CONFIG…) ask for a second click that names the server (FLUSHALL: every database on it), or in a red
+dialog when the connection's name or host says production, as **Delete key** does;
 ordinary writes (SET, HSET, INCR…) run on one. A password the server refuses is said in
 words, with the server's own reply in the details.
 
@@ -403,6 +408,9 @@ Both broker panels alike: each **Connect** starts a fresh feed, so records from 
 its first 1,000 characters and **Show all** opens the whole of it in a dialog with Copy, as a DB
 result cell does (Redis values and fields too). A header or property line without `name: value`
 (or a property named twice) is flagged under the field and blocks Publish, never silently dropped.
+Another connection, or its address edited, clears what was listed and loaded from the old one.
+In Pulsar, **Delete** and **Clear backlog** of a subscription ask for a second click that names the
+admin API's server, or in a red dialog when the connection's name or URLs say production.
 A broker port that refuses connections fails at once, with the same diagnosis as the probe, instead
 of after the client's 10–15 s of retries.
 

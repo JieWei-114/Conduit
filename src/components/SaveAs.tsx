@@ -15,6 +15,8 @@ export function SaveAs({
   placeholder = 'Name to save as',
   suggested = '',
   startOpen = false,
+  existing,
+  current,
   canSave,
   onSave,
   onMessage,
@@ -25,6 +27,10 @@ export function SaveAs({
   suggested?: string;
   /** Open with the name field showing, when naming is the very next step (a first environment). */
   startOpen?: boolean;
+  /** The names already saved: saving under one of them asks once more, since it replaces what is
+   *  there, password and all. `current`, the one open now, is saved over without asking. */
+  existing?: string[];
+  current?: string;
   /** Return a reason saving is not possible yet, or null when it is. */
   canSave?: () => string | null;
   /**
@@ -38,6 +44,8 @@ export function SaveAs({
 }) {
   const [naming, setNaming] = useState(startOpen);
   const [name, setName] = useState(suggested);
+  /** a taken name the user was told of: saving it again replaces it */
+  const [replacing, setReplacing] = useState('');
   const field = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -48,12 +56,18 @@ export function SaveAs({
     const reason = canSave?.();
     if (reason) return onMessage?.(reason, true);
     setName(suggested);
+    setReplacing('');
     setNaming(true);
   };
 
   const commit = () => {
     const trimmed = name.trim();
     if (!trimmed) return onMessage?.('Type a name to save it under', true);
+    if (existing?.includes(trimmed) && trimmed !== current && trimmed !== replacing) {
+      setReplacing(trimmed);
+      return onMessage?.(`"${trimmed}" already exists. Press ${label} again to replace it.`, true);
+    }
+    setReplacing('');
     const confirmation = onSave(trimmed);
     if (typeof confirmation === 'object') return onMessage?.(confirmation.keepOpen, true);
     setNaming(false);
@@ -82,7 +96,10 @@ export function SaveAs({
         placeholder={placeholder}
         value={name}
         spellCheck={false}
-        onChange={(e) => setName(e.target.value)}
+        onChange={(e) => {
+          setName(e.target.value);
+          setReplacing('');
+        }}
         onKeyDown={(e) => {
           if (e.key === 'Enter') commit();
           if (e.key === 'Escape') cancel();

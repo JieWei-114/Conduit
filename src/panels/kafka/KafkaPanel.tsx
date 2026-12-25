@@ -8,6 +8,7 @@ import type { AttemptError, AttemptLog } from '../../lib/types';
 import { reportAiResult, useAiPrepare, type AiTag } from '../../ai/assistant';
 import { AiNote } from '../../ai/AiNote';
 import { looksProd } from '../../components/KubeTarget';
+import { useStaleGuard } from '../../hooks/useStaleGuard';
 import { fmtWhen, isFeedWarning, isLoopback, localInputToMs, type FeedNotice, type FeedWarning } from '../../lib/feed';
 import { plural } from '../../lib/text';
 import { dropKey, useStreamTabs } from '../streams/useStreamTabs';
@@ -358,21 +359,20 @@ export default function KafkaPanel() {
   });
 
   useEffect(() => persistLater(LS_CONN, () => JSON.stringify(conn)), [conn]);
-  const firstBrokers = useRef(true);
-  useEffect(() => {
-    if (firstBrokers.current) {
-      firstBrokers.current = false;
-      return;
-    }
+  const guard = useStaleGuard({ brokers: conn.brokers }, () => {
     setTopics(loadTopics(conn.brokers));
-    // another cluster's groups are not this one's, nor the lag measured there
+    // another cluster's groups are not this one's, nor the lag measured there, what the tabs did
+    // there, or the consent given to join a group and commit its offsets
+    setOutcomes({});
+    setCommit({});
+    setJoinOk({});
     setGroupList(null);
     setLag(null);
     setLagGroup('');
     setLagTopic('');
     setGroupOutcome(undefined);
     setLagOutcome(undefined);
-  }, [conn.brokers]);
+  });
 
   const persistConns = (next: SavedConn[]) => {
     setConns(next);
@@ -430,13 +430,14 @@ export default function KafkaPanel() {
     const brokers = conn.brokers;
     setOutcome(id, 'topics', { ok: true, busy: true, text: `Listing topics on ${brokers.trim()}…` });
     const ctl = startOp(opKey(id, 'topics'));
+    const current = guard.begin('brokers', opKey(id, 'topics'));
     const r = await post('topics', cfg(), ctl.signal);
+    // the brokers' own list is kept for them, shown or not
+    if (r.ok) saveTopics(brokers, r.topics);
+    if (!current()) return;
     if (endOp(id, 'topics', r)) return;
     setOutcome(id, 'topics', settle(r, r.ok ? plural(r.topics.length, 'topic') : ''));
-    if (r.ok) {
-      setTopics(r.topics);
-      saveTopics(brokers, r.topics);
-    }
+    if (r.ok) setTopics(r.topics);
   };
 
   // ── publishing: a second click where a slip would cost ───────────────────
@@ -466,6 +467,7 @@ export default function KafkaPanel() {
     armed.disarm();
     setOutcome(id, 'produce', { ok: true, busy: true, text: `Publishing to ${topic}…` });
     const ctl = startOp(opKey(id, 'produce'));
+    const current = guard.begin('brokers', opKey(id, 'produce'));
     const r = await post(
       'produce',
       {
@@ -479,10 +481,12 @@ export default function KafkaPanel() {
       },
       ctl.signal,
     );
-    if (endOp(id, 'produce', r)) return;
+    if (current() && endOp(id, 'produce', r)) return;
+    if (r.cancelled) return;
     // the tab moved to another topic meanwhile: this result is not about it
     if (tabsRef.current.find((t) => t.id === id)?.topic.trim() !== topic) return;
-    setOutcome(id, 'produce', settle(r, r.ok ? `Published · partition ${r.result.partition} · offset ${r.result.offset}` : ''));
+    // the brokers changed meanwhile: not shown as published there, but still told to the assistant
+    if (current()) setOutcome(id, 'produce', settle(r, r.ok ? `Published · partition ${r.result.partition} · offset ${r.result.offset}` : ''));
     const tag = tabsRef.current.find((t) => t.id === id)?.ai;
     if (tag) {
       reportAiResult(tag, r.ok ? { published: true, topic, partition: r.result.partition, offset: r.result.offset } : { published: false, error: r.error });
@@ -528,7 +532,9 @@ export default function KafkaPanel() {
   const loadGroups = async () => {
     setGroupOutcome({ ok: true, busy: true, text: `Listing the groups on ${conn.brokers.trim()}…` });
     const ctl = startOp('groups');
+    const current = guard.begin('brokers', 'groups');
     const r = await post('groups', cfg(), ctl.signal);
+    if (!current()) return;
     delete aborts.current.groups;
     if (r.cancelled) return setGroupOutcome({ ok: false, text: 'Cancelled: the answer was not waited for.' });
     setGroupOutcome(settle(r, r.ok ? plural(r.groups.length, 'group') : ''));
@@ -541,7 +547,9 @@ export default function KafkaPanel() {
     setLag(null);
     setLagOutcome({ ok: true, busy: true, text: `Reading the offsets of ${group}…` });
     const ctl = startOp('lag');
+    const current = guard.begin('brokers', 'lag');
     const r = await post('group-lag', { ...cfg(), group, topics: topic ? [topic] : [] }, ctl.signal);
+    if (!current()) return;
     delete aborts.current.lag;
     if (r.cancelled) return setLagOutcome({ ok: false, text: 'Cancelled: the answer was not waited for.' });
     setLagOutcome(settle(r, r.ok ? `${plural(r.partitions.length, 'partition')} · total lag ${r.totalLag}` : ''));
@@ -638,6 +646,8 @@ export default function KafkaPanel() {
               ))}
             </select>
             <SaveAs
+              existing={conns.map((c) => c.name)}
+              current={picked}
               canSave={() => (conn.brokers.trim() ? null : 'Enter at least one broker first')}
               onSave={(name) => {
                 // saving again under the same name keeps whether the assistant may read through it,
