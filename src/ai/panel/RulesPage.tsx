@@ -394,7 +394,7 @@ function Tokens() {
   return (
     <section className="rules-section" aria-label="Tokens">
       <h3>Tokens</h3>
-      <div className="hint">The default token (see Connect) may use every tool. A token made here can be for an agent: a connection with it acts as that agent, with only its tools. Only a hash is kept.</div>
+      <div className="hint">A token is a password Conduit makes so that a program on this Mac may use it. It is free, and no account is needed. Slave needs one: name it Slave, leave Every tool, press Make, and paste it in Slave under Settings, Conduit. The default token (see Connect) may use every tool. A token made here can be for an agent: a connection with it acts as that agent, with only its tools. Only a hash is kept.</div>
       <ErrorLine error={tokens.error} />
       {made && (
         <div className="token-once">

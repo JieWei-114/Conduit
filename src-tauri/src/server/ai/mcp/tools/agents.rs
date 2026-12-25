@@ -34,6 +34,16 @@ struct SkillListArgs {
     q: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SkillTestArgs {
+    /// The skill's name.
+    skill: String,
+    /// The request as the user made it, with the facts needed to answer it without tools.
+    ask: String,
+    /// What a good answer has: 1 to 8 points, one a line, each checkable from the answer alone.
+    want: String,
+}
+
 #[tool_router(router = agents_router, vis = "pub(crate)")]
 impl Conduit {
     #[tool(
@@ -117,6 +127,19 @@ impl Conduit {
             assistant::record(&format!("Proposed the skill {name}"));
         }
         result(r.map(|id| json!({ "proposed": id, "status": "waiting for the user in the inbox" })))
+    }
+
+    #[tool(
+        description = "Keep a request as a test of a skill, when following the skill went wrong or the user corrected the outcome. Tests decide whether a rewritten skill is better. It waits on the skill's page for the user's yes."
+    )]
+    async fn skill_test_add(&self, Parameters(a): Parameters<SkillTestArgs>) -> Result<CallToolResult, McpError> {
+        let r = panel::refuse_secret([a.ask.as_str(), a.want.as_str()], &panel::current())
+            .and_then(|_| panel::agents::skill(&a.skill)?.ok_or_else(|| format!("there is no skill named {}", a.skill)))
+            .and_then(|s| panel::evolve::add_case(&s.id, &a.ask, &a.want, false).map(|_| s));
+        if let Ok(s) = &r {
+            assistant::record(&format!("Proposed a test of the skill {}", s.name));
+        }
+        result(r.map(|_| json!({ "status": "waiting for the user on the skill's page" })))
     }
 
     #[tool(

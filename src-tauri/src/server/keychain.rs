@@ -1536,37 +1536,6 @@ mod tests {
         assert_eq!(marker_ids(&again), marker_ids(&file));
     }
 
-    #[test]
-    fn the_http_panels_places_for_a_secret_leave_the_file_too() {
-        let all = store(&[(
-            "conduit.http.tabs.v1",
-            json!([{
-                "query": [{ "key": "api_key", "value": "QK-1" }, { "key": "page", "value": "2" }],
-                "form": [{ "key": "password", "value": "FP-2" }],
-                "headers": "Accept: application/json\nAuthorization: Bearer HB-3\nX-Api-Key: XK-4",
-                "url": "https://h/v1?token=UT-5&page=2",
-                "body": "{\"user\":\"u\",\"password\":\"BP-6\"}",
-                "note": "see https://api.x/s?at=12:30&email=me@x.com",
-            }]),
-        )]);
-        let before = all.to_string();
-        let file = take_out(all, false).unwrap().data.to_string();
-        for secret in ["QK-1", "FP-2", "HB-3", "XK-4", "UT-5", "BP-6"] {
-            assert!(
-                !file.contains(secret),
-                "{secret} stayed in the file: {file}"
-            );
-        }
-        assert!(
-            file.contains("12:30&email=me@x.com"),
-            "a URL's query is not a password: {file}"
-        );
-        assert_eq!(
-            fill(serde_json::from_str(&file).unwrap()).0.to_string(),
-            before
-        );
-    }
-
     /// A request body's secrets with what JSON escapes in them: a quote, a backslash, line breaks
     /// (a PEM key), a tab and a control character.
     const HARD: [&str; 3] = [
@@ -1870,15 +1839,19 @@ mod tests {
             "headers": "X-Webhook-Key: HK-4\nAccept: application/json",
             "body": "{\"key\":\"BK-5\",\"password\":\"BP-6\",\"order\":7}",
             "bodyKind": "json",
+            "form": [{ "key": "password", "value": "FP-7" }],
+            "note": "see https://api.x/s?at=12:30&email=me@x.com",
         } }]);
         let all = store(&[("conduit.http.tabs.v1", tabs.clone())]);
+        let before = all.to_string();
         let out = take_out(all, false).unwrap().data.to_string();
-        for s in ["UK-1", "US-2", "QK-3", "HK-4", "BP-6"] {
+        for s in ["UK-1", "US-2", "QK-3", "HK-4", "BP-6", "FP-7"] {
             assert!(!out.contains(s), "{s} left in the file: {out}");
         }
-        for kept in ["page=2", "Accept: application/json", "order", "BK-5"] {
+        for kept in ["page=2", "Accept: application/json", "order", "BK-5", "12:30&email=me@x.com"] {
             assert!(out.contains(kept), "{kept} is not a secret: {out}");
         }
+        assert_eq!(fill(serde_json::from_str(&out).unwrap()).0.to_string(), before);
         // the window's list is read from the file both share
         for name in [
             "X-Webhook-Key",

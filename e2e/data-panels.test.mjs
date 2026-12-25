@@ -12,7 +12,7 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { launchBrowser, service, startConduit } from './lib/conduit.mjs';
+import { launchBrowser, service, startConduit, until } from './lib/conduit.mjs';
 
 const PG = service('POSTGRES');
 const MY = service('MYSQL');
@@ -33,15 +33,6 @@ after(async () => {
 });
 
 const hook = (path, init = {}) => fetch(`http://127.0.0.1:${c.receiverPort}/api/webhook/in${path}`, init);
-const until = async (fn, ms = 5000) => {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    if (await fn()) return true;
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  return false;
-};
-
 describe('Webhook', () => {
   it('lists new calls live from the start, and answers with the saved response, its headers, delay and rules', async () => {
     const page = await c.page(browser, { tab: 'Webhook' });

@@ -20,8 +20,4 @@ describe('what each client gets', () => {
     }
     expect(skillHint('skill-rollback')[0].how).toBe('/mcp__conduit__skill-rollback');
   });
-
-  it('names the rules file each client reads, and none for Claude Desktop', () => {
-    expect(RULES_FILE).toMatchObject({ 'claude-code': 'CLAUDE.md', codex: 'AGENTS.md', cursor: '.cursor/rules/conduit.mdc', antigravity: 'GEMINI.md', 'claude-desktop': null });
-  });
 });

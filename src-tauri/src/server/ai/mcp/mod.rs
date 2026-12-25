@@ -29,6 +29,7 @@ mod tools;
 
 pub use connect::info_routes;
 pub use hook::publish as publish_hook_file;
+pub use hook::file_routes;
 pub use hook::routes as hook_routes;
 pub(crate) use auth::token as mcp_token;
 pub(crate) use hook::{Client as HookClient, HOOK_FILE};
@@ -945,6 +946,7 @@ impl Conduit {
                 + Self::notes_router()
                 + Self::inbox_router()
                 + Self::agents_router()
+                + Self::sources_router()
                 + Self::summaries_router()
                 + Self::panels_router()
                 + Self::requests_router()
@@ -953,7 +955,10 @@ impl Conduit {
                 + Self::observe_router()
                 + Self::deploy_router()
                 + Self::watch_router()
-                + Self::commands_router(),
+                + Self::commands_router()
+                + Self::code_router()
+                + Self::media_router()
+                + Self::web_router(),
             session: Arc::new(SessionSlot::default()),
         }
     }
@@ -1025,11 +1030,16 @@ impl ServerHandler for Conduit {
                 .insert(s, context.peer.clone());
         }
         let allowed = agent_tools(&who).ok().flatten();
+        let has_key = panel::media::has_key();
+        let has_code = !crate::server::ai::code::folders().is_empty();
         let tools = self
             .tool_router
             .list_all()
             .into_iter()
             .filter(|t| panel::rules::listed(&t.name, allowed.as_deref()))
+            // with no code to look in they would only cost context
+            .filter(|t| has_code || !t.name.starts_with("code_"))
+            .filter(|t| has_key || t.name != "media_prepare")
             .map(slim_tool)
             .collect();
         Ok(rmcp::model::ListToolsResult::with_all_items(tools))
@@ -1707,6 +1717,7 @@ mod tests {
             "get",
             "note_add",
             "note_list",
+            "source_read",
             "ask",
             "agent_get",
             "skill_get",

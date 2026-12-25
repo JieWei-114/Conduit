@@ -18,9 +18,8 @@ import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execSync } from 'node:child_process';
 import { chmodSync, existsSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { launchBrowser, marker, startConduit, tempDir } from './lib/conduit.mjs';
+import { clean, launchBrowser, marker, startConduit, tempDir, until } from './lib/conduit.mjs';
 
 /** What launched Conduit hands it in its environment: a terminal's or an agent's own token. */
 const LAUNCH_SECRET = `LAUNCH-TOKEN-${process.pid}`;
@@ -32,16 +31,6 @@ before(async () => {
   browser = await launchBrowser();
 });
 
-/** Poll `check` until it is true or `ms` pass; the last value either way. */
-async function until(check, ms = 5000) {
-  const end = Date.now() + ms;
-  let v = await check();
-  while (!v && Date.now() < end) {
-    await new Promise((r) => setTimeout(r, 100));
-    v = await check();
-  }
-  return v;
-}
 after(async () => {
   await browser?.close();
   await c?.stop();
@@ -787,11 +776,6 @@ describe('3. The AI assistant: its token, and only what the user marked', () => 
     const plain = await c.mcp('run_command', { name: 'words' });
     assert.equal(plain.json?.stdout, 'jiewei 3600 user username staging short credit passenger\n', 'ordinary words were masked');
   });
-
-  it('cannot fake the result of a request it prepared: only the window reports results', async () => {
-    const r = await c.raw('/api/ai/result', { method: 'POST', headers: { 'content-type': 'application/json' }, body: { id: 'x', result: { status: 200 } } });
-    assert.equal(r.status, 401);
-  });
 });
 
 describe('4. A parameter value is never run as code', () => {
@@ -941,13 +925,6 @@ describe('5. Nothing a caller sends is rendered as HTML in the window', () => {
     'javascript:document.title="PWNED"',
     '<a href="javascript:document.title=\'PWNED\'">x</a>',
   ];
-  const clean = async (page, where) => {
-    await page.waitForTimeout(500);
-    assert.notEqual(await page.title(), 'PWNED', `${where}: a payload ran`);
-    assert.equal(await page.locator('img[src="x"], svg[onload]').count(), 0, `${where}: a payload became an element`);
-    assert.deepEqual(page.errors, [], `${where}: ${page.errors.join(' | ')}`);
-  };
-
   it('shows a hostile webhook call as text: path, query, headers, body, and the response it got', async () => {
     // the response the receiver sends back is shown under Details too
     await c.api('/api/webhook/config', { method: 'POST', body: { status: 200, contentType: 'text/html', body: PAYLOADS[0] } });

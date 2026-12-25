@@ -1,0 +1,115 @@
+// Safety checks: a site and a folder with planted weak spots, and clean ones beside them.
+import assert from 'node:assert/strict';
+import { after, before, describe, it } from 'node:test';
+import { createServer } from 'node:http';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { launchBrowser, startConduit } from './lib/conduit.mjs';
+
+let c, browser, page, panel, weak, sound, osv, asked, root;
+const at = (s) => `http://127.0.0.1:${s.address().port}`;
+const listen = (f) => new Promise((r) => { const s = createServer(f).listen(0, '127.0.0.1', () => r(s)); });
+const check = async (kind, body) => (await c.api(`/api/safety/${kind}`, { method: 'POST', body })).json;
+const put = (dir, files) => {
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, dir, name)), { recursive: true });
+    writeFileSync(join(root, dir, name), text);
+  }
+  execFileSync('/usr/bin/git', ['init', '-q'], { cwd: join(root, dir) });
+  execFileSync('/usr/bin/git', ['add', '-A', '-f'], { cwd: join(root, dir) });
+  return join(root, dir);
+};
+const lock = (all) => JSON.stringify({ packages: Object.fromEntries(all.map(([n, version, from]) => [`node_modules/${n}`, { version, resolved: `https://${from}/${n}.tgz` }])) });
+// written apart, so that this file holds no secret itself
+const KEY = 'AKIA' + 'Q7RZT2MNP4KLWX3V';
+const PASS = 'Tr0ub4dor' + '3x9';
+
+before(async () => {
+  weak = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html', server: 'nginx/1.18.0', 'set-cookie': 'session=1; Path=/', ...(req.headers.origin && { 'access-control-allow-origin': req.headers.origin, 'access-control-allow-credentials': 'true' }) });
+    res.end('<p>hi');
+  });
+  sound = await listen((_, res) => {
+    res.writeHead(200, { 'content-type': 'text/html', 'content-security-policy': "default-src 'self'; frame-ancestors 'self'", 'x-content-type-options': 'nosniff', 'set-cookie': 'session=1; HttpOnly; SameSite=Lax' });
+    res.end('<p>hi');
+  });
+  asked = [];
+  osv = await listen((req, res) => {
+    let body = '';
+    req.on('data', (d) => (body += d));
+    req.on('end', () => {
+      if (req.url === '/v1/querybatch') {
+        asked.push(...JSON.parse(body).queries);
+        return res.end(JSON.stringify({ results: JSON.parse(body).queries.map((q) => (q.package.name === 'lodash' ? { vulns: [{ id: 'GHSA-aa' }, { id: 'GHSA-bb' }] } : {})) }));
+      }
+      const fixed = req.url.endsWith('aa') ? '4.17.19' : '4.17.21';
+      res.end(JSON.stringify({ summary: `Trouble ${fixed}`, database_specific: { severity: req.url.endsWith('aa') ? 'HIGH' : 'LOW' }, affected: [{ package: { name: 'lodash', ecosystem: 'npm' }, ranges: [{ events: [{ introduced: '0' }, { fixed }] }] }] }));
+    });
+  });
+  root = mkdtempSync(join(tmpdir(), 'conduit-safety-'));
+  put('weak', {
+    'src/pay.ts': `const id = '${KEY}';\nconst dbPassword = '${PASS}';\n`,
+    'src/a.controller.ts': "@Controller()\nexport class A {\n  @Get('all')\n  all() {}\n\n  @UseGuards(G)\n  @Get('one')\n  one() {}\n}\n",
+    '.env': 'A=1\n',
+    'package.json': '{"name":"@acme/shop"}',
+    'package-lock.json': lock([['lodash', '4.17.15', 'registry.npmjs.org'], ['ms', '2.1.3', 'registry.npmjs.org'], ['@acme/secret-plan', '1.0.0', 'registry.npmjs.org'], ['inhouse', '1.0.0', 'npm.acme.test']]),
+  });
+  put('sound', {
+    'src/pay.ts': 'const id = process.env.AWS_KEY;\nconst dbPassword = config.get("password");\n',
+    'src/main.ts': 'app.useGlobalGuards(new G());\n',
+    'src/a.controller.ts': "@Controller()\nexport class A {\n  @Get('all')\n  all() {}\n}\n",
+    '.env.example': 'A=\n',
+    'package-lock.json': lock([['ms', '2.1.3', 'registry.npmjs.org']]),
+  });
+  c = await startConduit({ env: { CONDUIT_TEST_OSV: at(osv) } });
+  browser = await launchBrowser();
+  page = await c.page(browser, { tab: 'Safety' });
+  panel = page.getByRole('tabpanel', { name: 'Safety' });
+});
+after(async () => {
+  await browser?.close();
+  await c?.stop();
+  for (const s of [weak, sound, osv]) s?.closeAllConnections(), s?.close();
+  if (root) rmSync(root, { recursive: true, force: true });
+});
+
+describe('Safety', () => {
+  it('names what a site leaves open, and finds nothing on one that is closed off', async () => {
+    const { value } = await check('site', { url: at(weak) });
+    assert.deepEqual(value.found.map((f) => f.level), ['high', 'medium', 'medium', 'low', 'low', 'low']);
+    assert.match(value.found[0].title, /every other site read/);
+    assert.deepEqual((await check('site', { url: at(sound) })).value.found, []);
+    assert.match((await check('site', { url: 'http://127.0.0.1:1' })).error, /could not be reached/);
+  });
+
+  it('finds the planted secrets, the open handler and the kept settings file, and nothing in clean code', async () => {
+    const r = await check('folder', { path: join(root, 'weak') });
+    assert.deepEqual(r.value.found.map((f) => f.where).sort(), ['.env', 'src/a.controller.ts:3', 'src/pay.ts:1', 'src/pay.ts:2']);
+    assert.ok(!JSON.stringify(r).includes(KEY) && !JSON.stringify(r).includes(PASS), 'a secret is repeated');
+    assert.deepEqual((await check('folder', { path: join(root, 'sound') })).value.found, []);
+    assert.match((await check('folder', { path: '~' })).error, /one project/);
+  });
+
+  it('asks about public packages alone, and says the version that mends all of it', async () => {
+    const { value } = await check('packages', { path: join(root, 'weak') });
+    assert.deepEqual(asked.map((q) => q.package.name).sort(), ['lodash', 'ms']);
+    assert.match(value.note, /Not asked about, as they are not public: @acme, inhouse/);
+    assert.equal(value.found.length, 1);
+    assert.equal(value.found[0].level, 'high');
+    assert.match(value.found[0].fix, /4\.17\.21 or later/);
+    assert.deepEqual((await check('packages', { path: join(root, 'sound') })).value.found, []);
+  });
+
+  it('shows it by how urgent it is, and makes one a task', async () => {
+    await panel.getByLabel('Folder').fill(join(root, 'weak'));
+    await panel.getByRole('button', { name: 'Check the code' }).click();
+    const found = panel.getByRole('region', { name: 'The code' });
+    await found.getByRole('button', { name: 'Mend now (2)' }).waitFor();
+    await found.getByRole('button', { name: 'Mend soon (2)' }).click();
+    await found.getByText('all checks nobody').click();
+    await found.getByRole('button', { name: 'Make it a task' }).click();
+    await found.getByText(/Task T\d+ is in the AI panel/).waitFor();
+  });
+});

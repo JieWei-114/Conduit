@@ -77,7 +77,7 @@ function Swatch({ i }: { i: number }) {
 /** Lines over time, with a dashed line at each threshold and the values under the pointer (or,
  *  focused, under the arrow keys). `floor`: the least a value can be (a count's 0), so the axis
  *  never reaches below it; `limitLabel` names the dashed line in the legend. */
-export function LineChart({ lines, above, below, title, floor, limitLabel }: { lines: Line[]; above?: number; below?: number; title: string; floor?: number; limitLabel?: string }) {
+export function LineChart({ lines, above, below, title, floor, from, limitLabel }: { lines: Line[]; above?: number; below?: number; title: string; floor?: number; from?: number; limitLabel?: string }) {
   const [hover, setHover] = useState<number | null>(null);
   // the values under the cursor are read out only while stepped through with the keys: a pointer
   // moving over the chart would have a screen reader announce every move
@@ -97,9 +97,11 @@ export function LineChart({ lines, above, below, title, floor, limitLabel }: { l
     [v0, v1] = valueRange(v0, v1);
     // the room below never goes past what a value can be (a count's 0)
     if (floor != null) v0 = Math.max(floor, v0);
+    // a chart read for its size, not its wiggles, starts at `from`
+    if (from != null) v0 = Math.min(from, v0);
     if (t0 === t1) [t0, t1] = [t0 - 1, t1 + 1];
     return { t0, t1, v0, v1 };
-  }, [lines, above, below, floor]);
+  }, [lines, above, below, floor, from]);
   /** every time a line has a value at, for the arrow keys to step through */
   const times = useMemo(() => [...new Set(lines.flatMap((l) => l.points.filter((p) => Number.isFinite(p.v)).map((p) => p.t)))].sort((a, b) => a - b), [lines]);
   if (!box)

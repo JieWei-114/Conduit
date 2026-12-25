@@ -600,6 +600,53 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE sessions ADD COLUMN chat TEXT;
     INSERT INTO refs (kind, next) VALUES ('chat', 1);
     "#,
+    // 22: skills that are tested and improved (evolve.rs): their tests, the texts they had
+    // before, and the last comparison of an old text with a new one
+    r#"
+    CREATE TABLE skill_cases (
+        id          TEXT PRIMARY KEY,
+        skill_id    TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+        ask         TEXT NOT NULL,
+        want        TEXT NOT NULL,
+        taken       INTEGER NOT NULL,
+        by          TEXT NOT NULL,
+        created_at  TEXT NOT NULL
+    );
+    -- a skill's tests, read whenever it is open or tried
+    CREATE INDEX skill_cases_by_skill ON skill_cases(skill_id);
+    CREATE TABLE skill_versions (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        skill_id    TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+        body        TEXT NOT NULL,
+        replaced_at TEXT NOT NULL
+    );
+    -- a skill's earlier texts, latest first, and their trim
+    CREATE INDEX skill_versions_by_skill ON skill_versions(skill_id, id);
+    CREATE TABLE skill_trials (
+        skill_id    TEXT PRIMARY KEY REFERENCES skills(id) ON DELETE CASCADE,
+        outcome     TEXT NOT NULL
+    );
+    "#,
+    // 23: pictures and video made for money (media.rs), and what they cost, which stays counted
+    // when one is deleted
+    r#"
+    CREATE TABLE media (
+        id          TEXT PRIMARY KEY,
+        wish        TEXT NOT NULL,
+        given       TEXT NOT NULL DEFAULT '[]',
+        files       TEXT NOT NULL DEFAULT '[]',
+        state       TEXT NOT NULL CHECK (state IN ('waiting','making','done','failed')),
+        error       TEXT NOT NULL DEFAULT '',
+        cost        REAL,
+        by          TEXT NOT NULL,
+        created_at  TEXT NOT NULL
+    );
+    CREATE TABLE media_spent (
+        media_id    TEXT PRIMARY KEY,
+        month       TEXT NOT NULL,
+        usd         REAL NOT NULL
+    );
+    "#,
 ];
 
 /// The open store, and the file it is.
@@ -666,6 +713,7 @@ fn open_at(path: &Path) -> Result<Db, String> {
             }
         }
     }
+    copy_before_upgrade(&conn, path);
     migrate(&conn)
         .map_err(|e| format!("{} could not be brought up to date ({e})", path.display()))?;
     register_functions(&conn)
@@ -728,6 +776,65 @@ fn migrate(conn: &Connection) -> Result<(), String> {
 /// How many daily copies of the store are kept.
 const BACKUPS_KEPT: usize = 7;
 
+/// A whole, consistent copy of the store at `file` (owner-only), even while it is written.
+fn copy_whole(c: &Connection, file: &Path) -> Result<(), String> {
+    c.execute("VACUUM INTO ?1", [file.to_string_lossy().to_string()])
+        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+    }
+    // the search indexes find rows by rowid, which a VACUUM may number anew in tables keyed
+    // by text (tasks, notes, skills): built again from the copy's own rows, so a copy put
+    // back finds what it holds
+    let rebuilt = Connection::open(file).and_then(|b| {
+        b.execute_batch(
+            "INSERT INTO tasks_fts(tasks_fts) VALUES ('rebuild');
+             INSERT INTO notes_fts(notes_fts) VALUES ('rebuild');
+             INSERT INTO skills_fts(skills_fts) VALUES ('rebuild');",
+        )
+    });
+    if let Err(e) = rebuilt {
+        eprintln!(
+            "ai panel: the search index of backup {} was not rebuilt ({e}): its rows are whole, but put back, a search may miss some",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
+/// Before a newer Conduit changes the store's form: a copy as it was, `backups/before-<version>-<date>.db`,
+/// since an older Conduit cannot open it afterwards and the day's copy may be hours old. A copy
+/// that cannot be made is told, and does not keep the user out of their store.
+fn copy_before_upgrade(conn: &Connection, path: &Path) {
+    let at = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap_or(0) as usize;
+    if at == 0 || at >= MIGRATIONS.len() {
+        return;
+    }
+    let dir = path.with_file_name("backups");
+    let file = dir.join(format!("before-{}-{}.db", MIGRATIONS.len(), chrono::Local::now().format("%Y-%m-%d")));
+    if file.exists() {
+        return;
+    }
+    let made = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        // under another name until it is whole: one cut short is no copy
+        let part = file.with_extension("part");
+        let _ = std::fs::remove_file(&part);
+        copy_whole(conn, &part)?;
+        std::fs::rename(&part, &file).map_err(|e| e.to_string())
+    });
+    match made {
+        Ok(()) => eprintln!("ai panel: the store as it was (version {at}) is kept in {}", file.display()),
+        Err(e) => eprintln!("ai panel: no copy of the store was made before its upgrade ({e})"),
+    }
+}
+
 /// A copy of the store a day, in `backups/` beside it (owner-only): tasks, notes, rules and all
 /// are the user's long memory, and one disk error should not take them. The newest
 /// [`BACKUPS_KEPT`] are kept. Returns the copy made today, if one was made now.
@@ -748,29 +855,7 @@ pub fn back_up_daily() -> Result<Option<PathBuf>, String> {
     let made = if file.exists() {
         None
     } else {
-        // a whole, consistent copy, even while the store is written
-        with(|c| c.execute("VACUUM INTO ?1", [file.to_string_lossy().to_string()]))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
-        }
-        // the search indexes find rows by rowid, which a VACUUM may number anew in tables keyed
-        // by text (tasks, notes, skills): built again from the copy's own rows, so a copy put
-        // back finds what it holds. On the copy's own connection: the store is not held meanwhile
-        let rebuilt = Connection::open(&file).and_then(|b| {
-            b.execute_batch(
-                "INSERT INTO tasks_fts(tasks_fts) VALUES ('rebuild');
-                 INSERT INTO notes_fts(notes_fts) VALUES ('rebuild');
-                 INSERT INTO skills_fts(skills_fts) VALUES ('rebuild');",
-            )
-        });
-        if let Err(e) = rebuilt {
-            eprintln!(
-                "ai panel: the search index of backup {} was not rebuilt ({e}): its rows are whole, but put back, a search may miss some",
-                file.display()
-            );
-        }
+        with(|c| Ok(copy_whole(c, &file)))??;
         Some(file)
     };
     let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)
@@ -1116,6 +1201,33 @@ mod tests {
             wall.elapsed()
         );
         assert!(took < std::time::Duration::from_millis(2500), "{took:?}");
+    }
+
+    #[test]
+    fn an_older_store_is_kept_as_it_was_before_it_is_upgraded() {
+        // Arrange: a store of the version before this one, with something in it
+        let dir = std::env::temp_dir().join(format!("conduit-upgrade-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("new")).unwrap();
+        let path = dir.join("s.db");
+        let old = MIGRATIONS.len() - 1;
+        {
+            let c = Connection::open(&path).unwrap();
+            MIGRATIONS[..old].iter().for_each(|m| c.execute_batch(m).unwrap());
+            c.pragma_update(None, "user_version", old as i64).unwrap();
+            c.execute("INSERT INTO topics (id, name, created_at) VALUES ('t', 'kept', '2026-12-01')", []).unwrap();
+        }
+        // Act
+        drop(open_at(&path).unwrap());
+        // Assert: the copy is of the old version and whole, and a store already new gets none
+        let kept: Vec<_> = std::fs::read_dir(dir.join("backups")).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(kept.len(), 1, "one copy, nothing half written: {kept:?}");
+        assert!(kept[0].file_name().unwrap().to_string_lossy().starts_with(&format!("before-{}-", MIGRATIONS.len())));
+        let c = Connection::open(&kept[0]).unwrap();
+        assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), old as i64);
+        assert_eq!(c.query_row("SELECT count(*) FROM topics WHERE name = 'kept'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        drop(open_at(&dir.join("new/s.db")).unwrap());
+        assert!(!dir.join("new/backups").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

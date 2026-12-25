@@ -569,6 +569,102 @@ pub fn mask_text_for_ai(text: &str) -> String {
     mask_string(text, &masker(), false)
 }
 
+/// The parts one text was cut into, each as the assistant may read it. They are masked as the one
+/// text they were, so a value is known by its name, and a key by its first line, on whichever part
+/// those stand. What is given back comes from the masked text alone: were a cut found a little off,
+/// a part would begin a little early or late, never show what was masked.
+pub fn mask_parts_for_ai(parts: &[(&str, bool)]) -> Vec<String> {
+    // each part's place in the whole; `true`: its last line goes on in the next part
+    let (mut whole, mut places) = (String::new(), vec![]);
+    for (text, goes_on) in parts {
+        let from = whole.len();
+        whole.push_str(text);
+        places.push((from, whole.len()));
+        if !goes_on && !text.ends_with('\n') {
+            whole.push('\n');
+        }
+    }
+    let m = masker();
+    let masked = mask_string(&whole, &m, false);
+    let kept = kept_in(&whole, &masked);
+    let mut out = vec![String::new(); parts.len()];
+    let mut first = 0;
+    for (from, to, text) in kept {
+        while first + 1 < places.len() && places[first].1 <= from {
+            first += 1;
+        }
+        for (i, (a, b)) in places.iter().enumerate().skip(first) {
+            if *a > from && *a >= to {
+                break;
+            }
+            match text {
+                // as it was: the piece of it that is this part's
+                Some(t) if t.len() == to - from => out[i].push_str(&t[from.max(*a).min(to) - from..to.min(*b).max(from) - from]),
+                // written by the masking itself: whole, on the part it belongs to
+                Some(t) => {
+                    out[i].push_str(t);
+                    break;
+                }
+                None => {
+                    if from.max(*a) < to.min(*b) || from == to {
+                        out[i].push_str(MASK);
+                    }
+                }
+            }
+        }
+    }
+    // a key that goes on after its part has no last line there: read together with another part,
+    // everything after it would be taken for the key
+    static OPEN: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----\s*•••\s*\z").expect("compiles"));
+    out.iter().map(|t| OPEN.replace(&mask_string(t, &m, false), format!("$1: {MASK}\n")).into_owned()).collect()
+}
+
+/// `masked` laid over the text it was made from: each piece's place there, and the piece; `None`
+/// for one masked away. The masking writes nothing but its mask, so every other piece is found in
+/// the text, in order. (One that were not would have no length there, and still be given back.)
+fn kept_in<'a>(text: &str, masked: &'a str) -> Vec<(usize, usize, Option<&'a str>)> {
+    // each search begins where the last piece ended; one that misses reads to the end, so not often
+    let mut misses = 0;
+    let mut find = |piece: &str, at: usize| {
+        let found = (misses < 20).then(|| text[at..].find(piece).map(|i| at + i)).flatten();
+        misses += usize::from(found.is_none());
+        found
+    };
+    let pieces: Vec<&str> = masked.split(MASK).collect();
+    let (mut out, mut at) = (vec![], 0);
+    // the pieces after a mask: where the mask ends is known when they are found
+    let mut hidden = false;
+    let put = |out: &mut Vec<_>, at: &mut usize, hidden: &mut bool, piece: &'a str, found: Option<usize>| {
+        let from = found.unwrap_or(*at);
+        if std::mem::take(hidden) {
+            out.push((*at, from, None));
+        }
+        *at = if found.is_some() { from + piece.len() } else { from };
+        out.push((from, *at, Some(piece)));
+    };
+    for (n, piece) in pieces.iter().enumerate() {
+        if !piece.is_empty() {
+            let last = n + 1 == pieces.len();
+            let ends = text.len().checked_sub(piece.len()).filter(|i| last && *i >= at && text.ends_with(piece));
+            match ends.or_else(|| find(piece, at)) {
+                Some(i) => put(&mut out, &mut at, &mut hidden, piece, Some(i)),
+                None => piece.split_inclusive('\n').for_each(|l| {
+                    let i = find(l, at);
+                    put(&mut out, &mut at, &mut hidden, l, i);
+                }),
+            }
+        }
+        if n + 1 < pieces.len() {
+            // two masks with nothing between them are one
+            hidden = true;
+        }
+    }
+    if hidden {
+        out.push((at, text.len(), None));
+    }
+    out
+}
+
 /// Text the user and the assistant wrote (tasks, notes, summaries, the inbox) as the assistant
 /// reads them: every saved secret, a token after `Bearer`, a JWT and a URL's password masked as
 /// anywhere, but after a credential's name (`token:`, `secret =`) only a value shaped like a
@@ -1033,17 +1129,20 @@ fn secret_data_in_yaml(text: &str) -> std::borrow::Cow<'_, str> {
         if let Some(at) = block {
             if body.is_empty() || indent(line) > at {
                 // `key: value` keeps its key; a line of a multi-line value goes whole
+                // all but the value as it was written, spaces too
+                let until = |rest: &str| &line[..line.trim_end().len() - rest.trim().len()];
+                let after = &line[line.trim_end().len()..];
                 let masked = match body.split_once(':') {
                     Some((k, v))
                         if !k.contains(' ')
                             && !v.trim().is_empty()
                             && !matches!(v.trim(), "|" | ">" | "|-" | ">-") =>
                     {
-                        format!("{}{k}: {MASK}", &line[..indent(line)])
+                        format!("{}{MASK}{after}", until(v))
                     }
                     Some((k, _)) if !k.contains(' ') => line.to_owned(),
                     _ if body.is_empty() => line.to_owned(),
-                    _ => format!("{}{MASK}", &line[..indent(line)]),
+                    _ => format!("{}{MASK}{after}", until(body)),
                 };
                 out.push(masked);
                 continue;
@@ -1095,14 +1194,15 @@ static SAID_PASSWORD: Lazy<regex::Regex> = Lazy::new(|| {
     )
     .expect("compiles")
 });
+// (a long one goes on in the next line only after a `;`)
 static COOKIE: Lazy<regex::Regex> = Lazy::new(|| {
-    regex::Regex::new(r"(?i)\b((?:set-)?cookie\s*:\s*)((?:[^=;\s]+=[^;\s]*;?\s*)+)")
+    regex::Regex::new(r"(?i)\b((?:set-)?cookie[ \t]*:[ \t]*)((?:[^=;\s]+=[^;\s]*(?:;\s*|[ \t]*))+)")
         .expect("compiles")
 });
 // a private key block, its BEGIN and END lines kept (to its end, when the text is cut there)
 static PEM: Lazy<regex::Regex> = Lazy::new(|| {
     regex::Regex::new(
-        r"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)(?s:.*?)(-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
+        r"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----\s*)(?s:.*?)(\s*-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
     )
     .expect("compiles")
 });
@@ -1132,7 +1232,7 @@ static PREFIXED: Lazy<regex::Regex> = Lazy::new(|| {
 /// `notes`, a value after a credential's name only when shaped like one ([`secret_shaped`]).
 fn credentials_in(text: &str, notes: bool) -> String {
     let t = PEM.replace_all(text, |c: &regex::Captures| {
-        format!("{}\n{MASK}\n{}", &c[1], c.get(2).map_or("", |m| m.as_str()))
+        format!("{}{MASK}{}", &c[1], c.get(2).map_or("", |m| m.as_str()))
     });
     // before the key id is masked, which is what finds its secret key
     let t = aws_secret_keys(&t);
@@ -1268,8 +1368,9 @@ fn aws_secret_hits(text: &str) -> Vec<(usize, usize)> {
 }
 
 /// The values of credential-named fields in every JSON object or array inside `s`: the whole
-/// text, one per line (NDJSON, a log), or one inside a line (`body={"password":…}`). Looks at the
-/// first megabyte, and tries at most a thousand starts, so a large text stays quick.
+/// text, one per line (NDJSON, a log), or one inside a line (`body={"password":…}`). In a large
+/// text, after the first megabyte or a thousand starts, only a Kubernetes Secret's values are
+/// taken: a field named as a credential is masked where it stands anyway ([`KEY_VALUE`]).
 fn embedded_json_fields(s: &str, out: &mut Vec<String>) {
     // the megabyte mark may fall inside a character (CJK, emoji): back to where it starts
     let mut limit = s.len().min(1 << 20);
@@ -1278,8 +1379,10 @@ fn embedded_json_fields(s: &str, out: &mut Vec<String>) {
     }
     let mut tries = 0;
     let mut i = 0;
-    while i < limit && tries < 1000 {
-        let Some(off) = s[i..limit].find(['{', '[']) else {
+    // read again and again from each brace of one that never closes, a text would take forever
+    let mut budget = 2 * s.len() + (8 << 20);
+    while i < s.len() && out.len() < 50_000 {
+        let Some(off) = s[i..].find(['{', '[']) else {
             break;
         };
         let start = i + off;
@@ -1287,17 +1390,26 @@ fn embedded_json_fields(s: &str, out: &mut Vec<String>) {
         let mut stream = serde_json::Deserializer::from_str(&s[start..]).into_iter::<Value>();
         match stream.next() {
             Some(Ok(v)) => {
-                fields_to_mask(&v, out);
+                fields_to_mask(&v, out, start < limit && tries <= 1000);
                 i = start + stream.byte_offset().max(1);
             }
-            _ => i = start + 1,
+            Some(Err(e)) => {
+                let lines = s[start..].split_inclusive('\n').take(e.line().saturating_sub(1));
+                let read = lines.map(str::len).sum::<usize>() + e.column();
+                if read > budget {
+                    break;
+                }
+                budget -= read;
+                i = start + 1;
+            }
+            None => break,
         }
     }
 }
 
 /// The values of credential-named fields in `v`, at any depth, as written and as written inside
-/// JSON text.
-fn fields_to_mask(v: &Value, out: &mut Vec<String>) {
+/// JSON text; without `all`, those of a Kubernetes Secret only.
+fn fields_to_mask(v: &Value, out: &mut Vec<String>, all: bool) {
     match v {
         Value::Object(o) => {
             // a Kubernetes Secret (`kubectl get secret -o json`): every value of its data, whatever
@@ -1319,28 +1431,28 @@ fn fields_to_mask(v: &Value, out: &mut Vec<String>) {
             }
             for (k, v) in o {
                 match v {
-                    Value::String(s) if credential_field(k) && !s.trim().is_empty() => {
+                    Value::String(s) if all && credential_field(k) && !s.trim().is_empty() => {
                         out.push(s.clone());
                         out.push(json_escaped(s));
                     }
-                    Value::Number(n) if credential_field(k) => out.push(n.to_string()),
+                    Value::Number(n) if all && credential_field(k) => out.push(n.to_string()),
                     // JSON kept as a string inside JSON (a Secret's `last-applied-configuration`
                     // annotation under `-o json`): its fields are written escaped once more
                     Value::String(s) if s.trim_start().starts_with(['{', '[']) => {
                         if let Ok(inner) = serde_json::from_str::<Value>(s) {
                             let mut found = Vec::new();
-                            fields_to_mask(&inner, &mut found);
+                            fields_to_mask(&inner, &mut found, all);
                             for f in found {
                                 out.push(json_escaped(&f));
                                 out.push(f);
                             }
                         }
                     }
-                    _ => fields_to_mask(v, out),
+                    _ => fields_to_mask(v, out, all),
                 }
             }
         }
-        Value::Array(a) => a.iter().for_each(|v| fields_to_mask(v, out)),
+        Value::Array(a) => a.iter().for_each(|v| fields_to_mask(v, out, all)),
         _ => {}
     }
 }
@@ -1430,6 +1542,70 @@ pub mod fuzz {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn parts_masked_as_one_are_cut_where_they_were() {
+        let words = |n: usize| format!("line {n} says 你好 and é.\n");
+        let key = format!("-----BEGIN {0}-----\n{1}-----END {0}-----\n", "PRIVATE KEY", "MIIEvQIBADANBgkq\n".repeat(20));
+        let whole: String = (0..12).map(|n| match n {
+            3 => "Password: hunter22-Zeb\n".into(),
+            5 => key.clone(),
+            8 => "url: https://bob:s3cret-pw@h.example/x?token=abcd1234efgh\n".into(),
+            9 => "{\"api_key\":\"K1-zz-9981\",\"n\":\"7\"}\n".into(),
+            n => words(n),
+        }).collect();
+        let hidden = ["hunter22", "MIIEv", "s3cret", "abcd1234", "K1-zz", "9981"];
+        let asked = mask_text_for_ai(&whole);
+        // cut in three at every place, inside a character's line or a secret
+        for cut in (1..whole.len()).filter(|i| whole.is_char_boundary(*i)) {
+            let mut to = (cut + 30).min(whole.len());
+            while !whole.is_char_boundary(to) { to += 1; }
+            let parts = [&whole[..cut], &whole[cut..to], &whole[to..]];
+            let out = mask_parts_for_ai(&parts.map(|p| (p, true)));
+            for (part, o) in parts.iter().zip(&out) {
+                assert!(!hidden.iter().any(|h| o.contains(h)), "{cut}: {o}");
+                // every whole line without a secret that stood on the part is on it, and no other
+                for n in [0, 1, 2, 4, 6, 7, 10, 11] {
+                    assert_eq!(o.contains(&words(n)), part.contains(&words(n)), "{cut}, line {n}: {o}");
+                }
+            }
+        }
+        assert!(asked.contains(MASK));
+        // a key written on one line, long before and after it; and one longer than most files
+        let one = |body: &str| format!("{{\"a\":\"{}\",\"pem\":\"-----BEGIN {k}-----{body}-----END {k}-----\",\"z\":\"{}\"}}", "x ".repeat(3000), "y ".repeat(3000), k = "PRIVATE KEY");
+        for text in [one("\\nMIIEvQ\\n"), one("MIIEvQ"), one(&"\nMIIEvQ".repeat(60_000))] {
+            let cuts: Vec<(&str, bool)> = text.as_bytes().chunks(2500).map(|c| (std::str::from_utf8(c).unwrap(), true)).collect();
+            let out = mask_parts_for_ai(&cuts);
+            for ((part, _), o) in cuts.iter().zip(&out) {
+                assert!(!o.contains("MIIEvQ"));
+                assert_eq!((o.matches('x').count(), o.matches('y').count()), (part.matches('x').count(), part.matches('y').count()));
+            }
+        }
+        // the lines after a cookie are not the cookie
+        let after = mask_text_for_ai("Cookie: sid=abc; b=c\nHOST=db\nPORT=5\n");
+        assert!(!after.contains("abc") && after.ends_with("\nHOST=db\nPORT=5\n"), "{after}");
+        assert!(!mask_text_for_ai("Cookie: a=1;\nremember=xyz\n").contains("xyz"));
+        // a Secret as JSON after a long log, cut in two
+        let secret = "{\n \"kind\": \"Secret\",\n \"data\": {\n  \"db-url\": \"dmFsdWUtemVicmE\"\n }\n}\n";
+        let (a, b) = secret.split_at(30);
+        let log = "[INFO] {started\n".repeat(3000) + a;
+        let out = mask_parts_for_ai(&[(&log, true), (b, false)]);
+        assert!(out[1].contains("db-url") && !out[1].contains("dmFsdWU"), "{}", out[1]);
+        // two parts that were two pages: the end of one is no beginning of the next
+        let out = mask_parts_for_ai(&[("Username: admin", false), ("Password: hunter22", false)]);
+        assert!(out[0].contains("admin") && !out[1].contains("hunter22"), "{out:?}");
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_large_text_takes() {
+        let page = "the quick brown fox 12 jumps, password: abc12345 and token=zz99zz99\n".repeat(36);
+        let parts: Vec<(&str, bool)> = (0..8000).map(|_| (page.as_str(), false)).collect();
+        let t = std::time::Instant::now();
+        let out = mask_parts_for_ai(&parts);
+        eprintln!("{} MB in {:?}", (page.len() * 8000) >> 20, t.elapsed());
+        assert!(out.iter().all(|o| *o == out[0]));
+    }
 
     #[test]
     fn notes_keep_setting_names_and_talk_of_tokens_and_lose_real_values() {

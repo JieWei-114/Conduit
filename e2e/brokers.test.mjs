@@ -10,15 +10,13 @@
 
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { launchBrowser, service, startConduit } from './lib/conduit.mjs';
+import { launchBrowser, service, startConduit, unproven, until } from './lib/conduit.mjs';
 import { cleanUp, deleteKafkaGroups, deleteKafkaTopics, deletePulsarTopics } from './lib/brokers.mjs';
 
 const KAFKA = service('KAFKA');
 const PULSAR = service('PULSAR');
 const ADMIN = PULSAR && PULSAR.replace(/^pulsar(\+ssl)?:\/\//, 'http://').replace(/:\d+$/, ':8080');
 const T = `e2e_${process.pid}_${Date.now().toString(36)}`;
-const unproven = (name, what) => `NOT VERIFIED: ${what} (set CONDUIT_E2E_${name} to run it)`;
-
 let c;
 let browser;
 // what the tests create on the brokers, deleted at the end so runs leave nothing behind: only
@@ -93,15 +91,6 @@ async function stream(system, settings, done, ms = 20000) {
   return events;
 }
 const records = (events) => events.filter((e) => e.event === 'message').map((e) => e.data);
-const until = async (check, ms = 15000) => {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    if (await check()) return true;
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  return false;
-};
-
 describe('Kafka', { skip: !KAFKA && unproven('KAFKA', 'the Kafka panel against a broker') }, () => {
   const topic = `${T}-k`;
   const cfg = { brokers: KAFKA };

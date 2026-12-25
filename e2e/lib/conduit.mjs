@@ -3,6 +3,7 @@
 // installed app. Helpers act as each kind of caller: the window (session cookie), a stranger
 // (no cookie, other hosts and origins), and the AI assistant (MCP with its bearer token).
 
+import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
@@ -122,7 +123,8 @@ export async function startConduit({ files = {}, env = {} } = {}) {
       const r = await fetch(base + path, {
         method,
         headers: { cookie, 'content-type': 'application/json', ...headers },
-        body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+        // a file's bytes as they are
+        body: body === undefined ? undefined : typeof body === 'string' || body instanceof Uint8Array ? body : JSON.stringify(body),
       });
       const text = await r.text();
       let json = null;
@@ -349,4 +351,41 @@ export function service(name) {
 export async function reveal(panel) {
   if (await panel.isVisible()) return;
   await panel.page().locator('.ai-arrival').getByRole('button', { name: 'Open' }).click({ timeout: 5000 });
+}
+
+/** Waits until `check` holds, and gives what it answered; fails when it never does. */
+export async function until(check, ms = 10000, what = 'what was waited for did not come') {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await check();
+    if (v) return v;
+    if (Date.now() > end) throw new Error(what);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+/** A skip that says out loud what is left unproven, and how to run it. */
+export const unproven = (name, what) => `NOT VERIFIED: ${what} (set CONDUIT_E2E_${name} to run it)`;
+
+/** A screenshot to look at, where `CONDUIT_SHOTS` names a folder for them. */
+export async function shot(page, name, options = {}) {
+  if (process.env.CONDUIT_SHOTS) await page.screenshot({ path: join(process.env.CONDUIT_SHOTS, `${name}.png`), ...options });
+}
+
+/** No payload on the page ran, became an element, or changed an object all others are made of. */
+export async function clean(page, where) {
+  await page.waitForTimeout(500);
+  assert.notEqual(await page.title(), 'PWNED', `${where}: a payload ran`);
+  const found = await page.evaluate(() => ({
+    elements: [
+      ...document.querySelectorAll(
+        'img[src="x"], svg[onload], iframe, mglyph, [onerror], [onload], [srcdoc], a[href^="javascript:" i], body script',
+      ),
+    ].map((e) => e.outerHTML.slice(0, 120)),
+    // eslint-disable-next-line no-proto
+    polluted: [({}).polluted, Object.prototype.polluted, [].polluted, ({}).html].filter((v) => v !== undefined),
+  }));
+  assert.deepEqual(found.elements, [], `${where}: a payload became an element`);
+  assert.deepEqual(found.polluted, [], `${where}: Object.prototype was polluted`);
+  assert.deepEqual(page.errors, [], `${where}: ${page.errors.join(' | ')}`);
 }

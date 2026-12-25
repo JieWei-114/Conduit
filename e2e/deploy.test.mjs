@@ -9,12 +9,10 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { launchBrowser, service, startConduit, tempDir } from './lib/conduit.mjs';
+import { launchBrowser, service, shot, startConduit, tempDir, unproven } from './lib/conduit.mjs';
 
 const K8S = service('K8S');
-const unproven = (what) => `NOT VERIFIED: ${what} (set CONDUIT_E2E_K8S to a kubeconfig, such as sandbox/k3s/kubeconfig.yaml)`;
 const XSS = '<img src=x onerror="document.title=\'PWNED\'">';
 
 // ---------- a GitHub ----------
@@ -318,7 +316,7 @@ describe('Pipelines', () => {
     // what the provider says is shown as text
     assert.notEqual(await page.title(), 'PWNED');
     assert.equal(await page.locator('img[src="x"]').count(), 0);
-    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-deploy-ci.png'), fullPage: true });
+    await shot(page, 'conduit-e2e-deploy-ci', { fullPage: true });
   });
 
   it('reports a run that started as started, even when finding it fails', async () => {
@@ -609,7 +607,7 @@ describe('Kubernetes', { skip: !K8S && unproven('a rollout, its pods and events,
     await dialog().waitFor({ state: 'detached' });
     await panel().locator('tr.row-current', { hasText: 'nginx:1.27-alpine' }).waitFor({ timeout: 60000 });
     assert.equal(kc('get', 'deploy/web', '-o', 'jsonpath={.spec.template.spec.containers[0].image}'), 'nginx:1.27-alpine');
-    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-deploy-k8s.png'), fullPage: true });
+    await shot(page, 'conduit-e2e-deploy-k8s', { fullPage: true });
   });
 
   it('confirms a change only on the Deployment it was asked for', async () => {

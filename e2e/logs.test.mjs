@@ -5,9 +5,8 @@ import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { execSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { launchBrowser, startConduit, tempDir } from './lib/conduit.mjs';
+import { launchBrowser, shot, startConduit, tempDir } from './lib/conduit.mjs';
 
 const dir = tempDir('conduit-e2e-logs');
 const app = join(dir, 'app.log');
@@ -128,7 +127,7 @@ describe('Logs', () => {
     assert.equal(after.findIndex((t) => t.includes('at handler')), after.findIndex((t) => t.includes('api failed')) + 1, after.join(' | '));
     assert.ok((await lines().locator('.log-time', { hasText: '≈' }).count()) > 0);
     assert.ok((await lines().locator('.log-src').count()) > 0, 'merged lines name their source');
-    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-logs-merged.png') });
+    await shot(page, 'conduit-e2e-logs-merged');
   });
 
   it('shows hostile lines as text', async () => {

@@ -4,9 +4,7 @@
 
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { launchBrowser, reveal, startConduit } from './lib/conduit.mjs';
+import { launchBrowser, reveal, shot, startConduit } from './lib/conduit.mjs';
 let c;
 let browser;
 let page;
@@ -90,7 +88,7 @@ describe('Fields the AI asks you to fill', () => {
     await http.getByText('Prepared by the AI assistant: check the order').waitFor({ timeout: 5000 });
     await pill('your API token').waitFor();
     assert.equal(await http.getByLabel('Headers').getAttribute('data-ai-flag'), 'Authorization');
-    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-aiflags.png') });
+    await shot(page, 'conduit-e2e-aiflags');
     // the first Send says what is left
     await http.getByRole('button', { name: 'Send', exact: true }).click();
     await http.getByText(/Still to fill: Authorization/).waitFor();
@@ -101,7 +99,7 @@ describe('Fields the AI asks you to fill', () => {
     assert.equal(res.json?.sent ?? true, true, res.text);
     // in the dark theme too
     await page.getByRole('button', { name: 'Dark', exact: true }).click();
-    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-aiflags-dark.png') });
+    await shot(page, 'conduit-e2e-aiflags-dark');
     await page.getByRole('button', { name: 'Auto', exact: true }).click();
     // closing the tab takes its marks
     await http.getByRole('tab', { name: /AI · GET/ }).getByRole('button').click().catch(() => {});
@@ -123,7 +121,7 @@ describe('Fields the AI asks you to fill', () => {
     assert.ok(pb.y >= fb.y && pb.y + pb.height <= fb.y + fb.height && pb.x >= fb.x && pb.x + pb.width <= fb.x + fb.width, 'the note is inside its field');
     const pad = await field.evaluate((e) => parseFloat(getComputedStyle(e).paddingRight));
     assert.ok(pad >= pb.width, `room kept for the note: padding ${pad} < note ${pb.width}`);
-    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-aiflags-inside.png') });
+    await shot(page, 'conduit-e2e-aiflags-inside');
     // a menu opened over the field covers its note rather than being drawn under it
     await field.evaluate((e) => {
       const r = e.getBoundingClientRect();
@@ -246,7 +244,7 @@ describe('Fields the AI asks you to fill', () => {
     assert.ok(Math.abs(field.y + field.height / 2 - (x.y + x.height / 2)) < 6, 'the × is on the field’s line');
     const width = await page.evaluate(() => document.documentElement.scrollWidth);
     assert.ok(width <= 390, `the page scrolls sideways: ${width}`);
-    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-aiflags-phone.png') });
+    await shot(page, 'conduit-e2e-aiflags-phone');
     await page.setViewportSize({ width: 1280, height: 860 });
     assert.deepEqual(page.errors, []);
   });

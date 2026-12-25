@@ -18,7 +18,7 @@ import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { launchBrowser, service, startConduit } from './lib/conduit.mjs';
+import { clean, launchBrowser, service, startConduit, unproven, until } from './lib/conduit.mjs';
 import { cleanUp, deleteKafkaTopics, deletePulsarTopics } from './lib/brokers.mjs';
 
 const PG = service('POSTGRES');
@@ -29,8 +29,6 @@ const KAFKA = service('KAFKA');
 const PULSAR = service('PULSAR');
 const GRPC = service('GRPC');
 const T = `e2e_${process.pid}`;
-
-const unproven = (name, what) => `NOT VERIFIED: ${what} (set CONDUIT_E2E_${name} to run it)`;
 
 /** The JSON value a hostile server answers with: HTML strings, a `javascript:` link, keys that
  *  pollute a careless merge, and an integer too big for a number (the exact-integer parser). */
@@ -89,39 +87,10 @@ after(async () => {
   ]);
 });
 
-/** Poll `check` until it is true or `ms` pass; the last value either way. */
-async function until(check, ms = 10000) {
-  const end = Date.now() + ms;
-  let v = await check();
-  while (!v && Date.now() < end) {
-    await new Promise((r) => setTimeout(r, 150));
-    v = await check();
-  }
-  return v;
-}
-
 /** The payload is on screen as text: what makes the clean check below mean something. */
 async function showsText(scope, text, where) {
   const ok = await until(async () => (await scope.getByText(text, { exact: false }).count()) >= 1);
   assert.ok(ok, `${where}: ${JSON.stringify(text.slice(0, 40))} is not shown as text, so the test proves nothing`);
-}
-
-/** Nothing ran, nothing became an element, nothing was polluted. */
-async function clean(page, where) {
-  await page.waitForTimeout(500);
-  assert.notEqual(await page.title(), 'PWNED', `${where}: a payload ran`);
-  const found = await page.evaluate(() => ({
-    elements: [
-      ...document.querySelectorAll(
-        'img[src="x"], svg[onload], iframe, mglyph, [onerror], [onload], [srcdoc], a[href^="javascript:" i], body script',
-      ),
-    ].map((e) => e.outerHTML.slice(0, 120)),
-    // eslint-disable-next-line no-proto
-    polluted: [({}).polluted, Object.prototype.polluted, [].polluted, ({}).html].filter((v) => v !== undefined),
-  }));
-  assert.deepEqual(found.elements, [], `${where}: a payload became an element`);
-  assert.deepEqual(found.polluted, [], `${where}: Object.prototype was polluted`);
-  assert.deepEqual(page.errors, [], `${where}: ${page.errors.join(' | ')}`);
 }
 
 /** Open every collapsed JSON tree node in `scope` (a few rounds: opening one shows more). */
@@ -327,7 +296,7 @@ describe('gRPC: a hostile reply is shown as text', { skip: !GRPC && unproven('GR
   };
   const call = async (panel, method, body, metadata = '') => {
     await panel.getByRole('combobox', { name: 'Method', exact: true }).selectOption(method);
-    await panel.getByRole('textbox', { name: 'Metadata' }).fill(metadata).catch(() => {});
+    if (metadata) await panel.getByRole('textbox', { name: 'Metadata' }).fill(metadata);
     await panel.getByRole('textbox', { name: 'Request body' }).fill(body);
     await panel.getByRole('button', { name: 'Send', exact: true }).click();
     await panel.getByRole('status').first().waitFor({ timeout: 15000 });

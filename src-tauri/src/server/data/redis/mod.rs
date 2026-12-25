@@ -26,7 +26,6 @@ const ELEM_MAX: isize = 500;
 pub fn routes() -> Router {
     Router::new()
         .route("/ping", post(ping))
-        .route("/scan", post(scan))
         .route("/get", post(get_key))
         .route("/set", post(set))
         .route("/del", post(del))
@@ -365,73 +364,6 @@ fn glob_escape(p: &str) -> String {
         out.push(ch);
     }
     out
-}
-
-fn has_glob(p: &str) -> bool {
-    p.contains('*') || p.contains('?') || p.contains('[') || p.contains(']')
-}
-
-#[derive(Deserialize)]
-struct ScanReq {
-    url: Option<String>,
-    #[serde(default)]
-    r#match: Option<String>,
-    #[serde(default)]
-    cursor: Option<String>,
-}
-
-async fn scan(Json(b): Json<ScanReq>) -> Json<Value> {
-    let url = b.url.unwrap_or_default();
-    let pat = b
-        .r#match
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "*".into());
-    let cursor = b.cursor.unwrap_or_else(|| "0".into());
-    let a = begin(&url, "SCAN", json!({ "match": pat, "cursor": cursor }));
-    let mut c = match conn(&url).await {
-        Ok(c) => c,
-        Err(f) => return fail(&a, f).await,
-    };
-
-    if !has_glob(&pat) {
-        let t: String = match redis::cmd("TYPE").arg(&pat).query_async(&mut c).await {
-            Ok(t) => t,
-            Err(e) => return fail(&a, e.into()).await,
-        };
-        let keys = if t == "none" {
-            vec![]
-        } else {
-            vec![json!({ "key": pat, "type": t })]
-        };
-        return done(
-            &a,
-            json!({ "keys": keys.len() }),
-            json!({ "cursor": "0", "keys": keys }),
-        );
-    }
-
-    let limits = ScanLimits {
-        count: 300,
-        want: 200,
-        max_calls: 60,
-    };
-    let (cur, found) = match connection::scan(&mut c, &pat, &cursor, &limits).await {
-        Ok(page) => (page.cursor, page.keys),
-        Err(f) => return fail(&a, f).await,
-    };
-
-    let mut keys = Vec::with_capacity(found.len());
-    for (k, t) in found.iter().zip(key_types(&c, &found).await) {
-        let mut entry = key_entry(k);
-        put_type(&mut entry, t);
-        keys.push(entry);
-    }
-
-    done(
-        &a,
-        json!({ "keys": keys.len(), "cursor": cur }),
-        json!({ "cursor": cur, "keys": keys }),
-    )
 }
 
 /// A page of `key`'s value, its element count, the cursor for the next page, and whether any

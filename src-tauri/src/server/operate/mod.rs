@@ -4,4 +4,5 @@
 pub mod ci;
 pub mod commands;
 pub mod kube;
+pub mod load;
 pub mod recipes;

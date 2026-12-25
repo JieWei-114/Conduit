@@ -1431,7 +1431,7 @@ export default function WsPanel() {
                 Still to fill: {guard.pending.map((f) => f.field).join(', ')}. Press Connect again to connect anyway.
               </span>
             ) : blocked && editable ? (
-              <span className={`hint ${form.url.trim() ? 'text-bad' : ''}`}>{blocked}</span>
+              <span className={`hint ${/^((wss?|https?):\/\/)?$/i.test(form.url.trim()) ? '' : 'text-bad'}`}>{blocked}</span>
             ) : live ? (
               <span className="hint">Connected: fields stay locked until you disconnect.</span>
             ) : (

@@ -15,6 +15,21 @@ export function writesThings(command: string): string | null {
   return shown(command.replace(QUOTED, ' ').replace(WRITES_STRIP, ' ').match(WRITES_OUTSIDE));
 }
 
+/** The `{{name}}` placeholders in `command`, in order, each once: the same rule as the server's. */
+export function placeholders(command: string): string[] {
+  const out: string[] = [];
+  for (const m of command.matchAll(/\{\{[ \t]*([A-Za-z0-9_.-]+)[ \t]*\}\}/g)) if (!out.includes(m[1])) out.push(m[1]);
+  return out;
+}
+
+/** Whether `command` can run a value as code or as a command: the rules the server holds the
+ *  assistant to (`commands::evaluates`), from the same file. */
+const RUNS_VALUES = new RegExp(rules.rules.join('|'), 'i');
+export function runsValues(command: string): boolean {
+  // quotes and backslashes change nothing about what a tool does with its arguments
+  return placeholders(command).length > 0 && RUNS_VALUES.test(command.replace(/["'\\]/g, ''));
+}
+
 /** Escape codes that colour a terminal's output: shown here as the plain text they wrap. */
 const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
 export const stripAnsi = (text: string) => text.replace(ANSI, '');

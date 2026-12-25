@@ -19,9 +19,12 @@ In the order of the panel's nav, in three groups (Work; How it works; What it di
 | Inbox | Questions from the assistant, proposals waiting for approval, fields to fill |
 | Tasks | Work items, by topic, with sub-tasks |
 | Notes | Knowledge, lessons, questions and notes, each a tab; by topic |
+| Sources | Files and web pages the assistant may read and search: PDF, Word, Excel, pictures (their text), Markdown, code |
+| Code | A map of the code folders added: what is defined where, what uses it, the parts most used |
 | Recycle bin | Notes and tasks deleted in the last 30 days, each with why it went and who deleted it; Restore |
-| Skills | Procedures for a kind of work, followed by every session |
+| Skills | Procedures for a kind of work, followed by every session; each with tests, its versions, and Improve |
 | Agents | Specialist roles |
+| Pictures | Pictures and videos made by a paid maker, with the price before and the month's limit |
 | Rules | What it may change by itself, reminders, what is kept, tools, what it may read and run, instructions, usage, tokens, pause |
 | MCP & plugins | Claude Code's MCP servers and plugins in a project: source, on or off and where, reachable, a switch |
 | Sessions | One per conversation of an assistant, with its timeline and its review |
@@ -44,7 +47,8 @@ The index is SQLite's own, kept by plain triggers, and the case folding is a fun
 only in its own queries, so `sqlite3`, DB Browser or an older Conduit on the same folder can still
 write to the store. An older Conduit refuses to start on a newer store, and one already running
 then finds no Chinese in its searches: quit it before starting a newer build (there is no way
-back to an older store version but a daily backup). The daily backups (`backups/`, a week kept)
+back to an older store version but a backup: the daily ones, and `before-<version>-<date>.db`, a copy made
+just before an upgrade). The daily backups (`backups/`, a week kept)
 have their search index built again from their own rows, so a copy put back finds what it holds.
 No embeddings: a person's notes are hundreds to thousands of items. The few notes that bear on a
 task as it starts are picked by the words they share with it (Latin words of three letters or
@@ -217,6 +221,33 @@ worked as an agent) one of that agent's standards; all of it is kept at once, or
 - A skill: a reusable procedure (steps, checks) the assistant lists and reads; also offered as an
   MCP prompt, which Claude Code shows as a slash command. One the assistant proposes is named in
   lowercase words joined by `-`, and refused at once when one like it is there or waits already.
+
+### Testing and improving a skill (`evolve.rs`)
+
+A skill's tests are questions with what a right answer has. **Improve** needs four or more. Some are
+kept apart; the user's own Claude Code or Codex answers the others with the skill, reads why it
+failed, and rewrites the skill, twice at most. The new text is then set against the old on the
+tests kept apart, by a judge who is not told which is which. The page says whether it
+did better, and only the user's yes puts it in use; every older text is kept to go back to. It tests answers, not work
+done with tools. `skill_test_add` proposes a test, which waits for the user.
+
+## Code (`ai/code`)
+
+Definitions and uses are read with tree-sitter (TypeScript, JavaScript, Rust, Go, Java, Python)
+from the folders the user adds, on this Mac, and ranked by how much of the code leads to them. The
+map goes by names, not types: two functions of one name are both shown. `code_find` finds a
+definition by words, `code_map` gives an overview; both stay off the tool list until a folder is
+added.
+
+## Pictures (`media.rs`)
+
+OpenAI (GPT Image) and Google (Gemini image and video), each with the user's own key, kept in the
+Keychain. The price shown is the maker's list price as read on 2026-12-24; nothing is sent until
+the user presses the button that names it. What is spent counts towards a limit a month ($10 unless
+changed), also after a picture is deleted. A request that failed on the way is not sent again by
+itself, since it may have been charged. Google is asked not to keep the request (`store: false`);
+a video at 1080p or 4K can only be fetched from its storage, so that copy is deleted right after.
+`media_prepare` fills the form for the user; it cannot send.
 
 ## Rules
 

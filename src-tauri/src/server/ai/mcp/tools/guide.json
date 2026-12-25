@@ -1554,6 +1554,67 @@
       ]
     },
     {
+      "id": "load",
+      "name": "Load",
+      "purpose": "Load tests of the user's own services: how many requests they take and how slow they get.",
+      "views": "One view: what to send, how much, the result, earlier tests.",
+      "fields": [
+        {
+          "name": "Requests",
+          "kind": "text",
+          "meaning": "Addresses, POST and an address, or curl commands, a blank line between two; {{variables}} are filled in."
+        },
+        {
+          "name": "At the same time",
+          "kind": "number",
+          "meaning": "Users: each sends its next when the last is answered (at most 500; 100 on the internet)."
+        },
+        {
+          "name": "Seconds",
+          "kind": "number",
+          "meaning": "How long (at most 600)."
+        }
+      ],
+      "actions": [
+        "Start, Stop",
+        "A few, A crowd, A rush, Steady (sizes)",
+        "It is ours: start (a private address), Allow production, a proof file for a site on the internet",
+        "Earlier tests: open, Delete"
+      ],
+      "ai": [],
+      "user_only": [
+        "Everything here: no tool starts or prepares a load test. Tell the user what to write and which size; never run one another way for them without being asked."
+      ]
+    },
+    {
+      "id": "safety",
+      "name": "Safety",
+      "purpose": "Weak spots in the user's own sites and code, each with how to mend it. It looks, and never attacks.",
+      "views": "One view: a site, a folder of code, what it depends on.",
+      "fields": [
+        {
+          "name": "Address",
+          "kind": "text",
+          "meaning": "A site or API of the user."
+        },
+        {
+          "name": "Folder",
+          "kind": "text",
+          "meaning": "The folder of one project; ~/… works."
+        }
+      ],
+      "actions": [
+        "Check (a site)",
+        "Check the code (secrets, .env kept in git, NestJS handlers without a guard)",
+        "Check what it depends on (names and versions of public packages go to osv.dev)",
+        "Make it a task (on a finding)"
+      ],
+      "ai": [],
+      "user_only": [
+        "Everything here. A finding the user made a task is one you can work on: read it with get."
+      ]
+    },
+    {
       "id": "utils",
       "name": "Utils",
       "purpose": "Codecs and generators, and Recipes: chains of steps (encode, hash, HMAC, AES, RSA, JWT, JSON, gzip) whose output can be a computed request variable.",
@@ -1599,8 +1660,8 @@
     {
       "id": "ai",
       "name": "AI",
-      "purpose": "Where the user steers you: overview, tasks (with sub-tasks), notes (knowledge, lessons, questions, notes), inbox, recycle bin, skills, agents, rules, sessions, activity, connecting.",
-      "views": "Overview, Inbox, Tasks, Notes (Knowledge, Lessons, Questions, Notes), Recycle bin (notes and tasks deleted by the user or by a proposal they approved, each with why and who; Restore puts one back with its number; purged after 30 days), Skills, Agents, Rules, MCP & plugins (Claude Code's MCP servers and plugins in a project: source, on or off, reachable; a check runs at once only what Claude Code would run itself, shows the user exactly what else it would run and asks first, and runs nothing a project in an untrusted folder defines), Sessions, Activity, Connect (the user connects a client with one click: Claude Code, Codex, Cursor, Claude Desktop, Antigravity, its MCP entry and hooks written into its own files, and sees what each gets; you cannot do it for them: tell them where).",
+      "purpose": "Where the user steers you: overview, tasks (with sub-tasks), notes (knowledge, lessons, questions, notes), inbox, sources, web, code, recycle bin, skills, pictures, agents, rules, sessions, activity, connecting.",
+      "views": "Overview, Inbox, Tasks, Notes (Knowledge, Lessons, Questions, Notes), Sources (files and web pages the user added for you), Web (the user searches and reads pages with your web tools, keeps a site in Sources, and sees every web search and page you opened), Code (a map of the code folders added), Recycle bin (notes and tasks deleted by the user or by a proposal they approved, each with why and who; Restore puts one back with its number; purged after 30 days), Skills (each with tests and Improve), Agents, Pictures (pictures and videos by a paid maker, the price shown before), Rules, MCP & plugins (Claude Code's MCP servers and plugins in a project: source, on or off, reachable; a check runs at once only what Claude Code would run itself, shows the user exactly what else it would run and asks first, and runs nothing a project in an untrusted folder defines), Sessions, Activity, Connect (the user connects a client with one click: Claude Code, Codex, Cursor, Claude Desktop, Antigravity, its MCP entry and hooks written into its own files, and sees what each gets; you cannot do it for them: tell them where).",
       "fields": [],
       "actions": [],
       "ai": [
@@ -1608,13 +1669,20 @@
         "task_update / get: a task's Where it stands (Tasks) is its handoff and, under it, its handoff log, the lines sessions add (handoffAdd) and those Conduit adds when a session is cut off, compacted, cleared or ends (Cut off, Compacted…); get T12 gives the latest lines, section handoff up to 20.",
         "note_delete: notes that repeat, no longer hold, went into another or were answered, proposed for deletion several at once, each with its reason; the user approves them in the Inbox in one go (or leaves some out), and they go to the Recycle bin for 30 days. task_delete waits the same way.",
         "briefing / task_update: the task a session is on (picked with briefing task or continue, else the last it started or handed off) shows under it in Sessions (On T12 …) and in its detail (On task).",
-        "briefing chat: each conversation is a session of its own in Sessions, also when several share one connection (Claude Desktop, Cursor, Antigravity); its key (chat, C12) comes with its first briefing or a Conduit hook's lines; pass it with later briefings, and with every call when the briefing says the connection carries several. briefing folder: the folder you work in, when your client gives Conduit none (the session's project)."
+        "briefing chat: each conversation is a session of its own in Sessions, also when several share one connection (Claude Desktop, Cursor, Antigravity); its key (chat, C12) comes with its first briefing or a Conduit hook's lines; pass it with later briefings, and with every call when the briefing says the connection carries several. briefing folder: the folder you work in, when your client gives Conduit none (the session's project).",
+        "source_list, source_read: the files under Sources, and the web pages the user kept under Web; source_list with q finds the pages that bear on it.",
+        "web_search, web_read, web_check: search the web in several places at once, read the parts of a page that bear on a question, and check that quoted words are on their page. Only the search words and the addresses opened go out.",
+        "code_find, code_map: where something is defined and what uses it, in the folders added under Code (listed only while there is one).",
+        "media_prepare: a picture or a video set up under Pictures; the user sees the price and presses (listed only while a maker key is saved).",
+        "skill_test_add: a test for a skill, proposed; the user approves."
       ],
       "user_only": [
         "Approving proposals",
         "Restoring from the Recycle bin",
         "Rules, tokens, pausing you",
-        "Switching Claude Code's MCP servers and plugins on or off (MCP & plugins)"
+        "Switching Claude Code's MCP servers and plugins on or off (MCP & plugins)",
+        "Paying for a picture or a video",
+        "Improving a skill and taking the better text"
       ]
     }
   ]

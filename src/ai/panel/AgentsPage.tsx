@@ -4,6 +4,7 @@ import { CopyButton } from '../../components/AttemptLog';
 import { call, openAiPage, when, type Agent, type Skill, type ToolInfo, type Topic } from './api';
 import { Blank, ErrorLine, MarkdownField, useDraft, useLoad, useSaver } from './ui';
 import { skillHint } from './clients';
+import SkillTests from './SkillTests';
 
 /** Specialist agents the user names ("use the reviewer"). Skills, the procedures any of them
  *  follows, have a page of their own. */
@@ -338,6 +339,7 @@ function SkillDetail({ s, onBack }: { s: Skill; onBack: () => void }) {
       <textarea id="sk-desc" rows={2} {...description} />
       <label htmlFor="sk-body">The procedure</label>
       <MarkdownField id="sk-body" label="The procedure" value={s.body} save={(v) => save({ body: v })} rows={14} placeholder={'1. …\n2. …\nCheck: …'} />
+      <SkillTests key={s.id} s={s} />
     </div>
   );
 }

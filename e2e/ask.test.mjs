@@ -56,13 +56,13 @@ describe('a question asked of the notes', () => {
     await page.getByRole('navigation', { name: 'AI panel' }).getByRole('button', { name: 'Notes' }).click();
     const box = page.getByLabel('Find notes', { exact: true });
     await box.fill('what happens to a failed message?');
-    await page.getByText('Ask sends your question and the notes it finds to').waitFor();
+    await page.getByText('Ask sends your question and what it finds in your notes and files to Claude').waitFor();
     await box.press('Enter');
     const said = page.getByRole('region', { name: 'Answer' });
     await said.getByText('It is sent again later.').waitFor();
     assert.equal(await said.locator('.ask-unsure').count(), 1);
-    assert.match(await said.locator('.ask-unsure').innerText(), /five times[\s\S]*Not found in your notes/);
-    assert.match(await said.innerText(), /Not in your notes: who is told about it/);
+    assert.match(await said.locator('.ask-unsure').innerText(), /five times[\s\S]*Not found in your notes or files/);
+    assert.match(await said.innerText(), /Not in your notes or files: who is told about it/);
     await said.getByRole('button', { name: 'Show the original words' }).click();
     assert.deepEqual(await said.locator('q').allTextContents(), ['sent again after 30 s']);
     await said.getByRole('button', { name: 'N1' }).first().click();

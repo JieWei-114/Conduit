@@ -4282,7 +4282,7 @@ mod tests {
             .await
             .ok()
             .unwrap();
-            assert_eq!(out.affected, Some(3), "format named: {named}");
+            assert_eq!((out.affected, out.columns.len()), (Some(3), 0), "format named: {named}");
         }
     }
 
@@ -4451,39 +4451,6 @@ mod tests {
         let short = mongo_write_target(&doc! { "$merge": "agg" }).unwrap();
         assert_eq!(short.coll, "agg");
         assert!(mongo_write_target(&doc! { "$match": {} }).is_none());
-    }
-
-    /// ClickHouse's INSERT and CREATE answer with an empty body: shown as rows written, not as a
-    /// SELECT that matched nothing.
-    #[tokio::test]
-    async fn a_clickhouse_write_reports_the_rows_it_wrote() {
-        use axum::routing::post;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = axum::Router::new().route(
-            "/",
-            post(|| async {
-                (
-                    [(
-                        "x-clickhouse-summary",
-                        r#"{"read_rows":"0","written_rows":"3","written_bytes":"24"}"#,
-                    )],
-                    "",
-                )
-            }),
-        );
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let out = ch_run(
-            &format!("http://{addr}/"),
-            "INSERT INTO t VALUES (1),(2),(3)",
-            false,
-            QUERY_TIMEOUT,
-        )
-        .await
-        .ok()
-        .unwrap();
-        assert_eq!((out.affected, out.columns.len()), (Some(3), 0));
-        assert_eq!(ch_written(None), 0);
     }
 
     /// A `SELECT … FORMAT CSV` that matched nothing has an empty body too, and was shown as

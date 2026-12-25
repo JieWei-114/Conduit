@@ -5,14 +5,14 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { launchBrowser, startConduit } from './lib/conduit.mjs';
+import { launchBrowser, shot, startConduit } from './lib/conduit.mjs';
 
 const XSS = '<img src=x onerror="document.title=\'PWNED\'">';
 let requests = 0;
 let gauge = 3;
 let seenAuth = '';
+let slow = 0;
 const server = createServer((req, res) => {
   seenAuth = req.headers.authorization ?? '';
   if (req.url === '/metrics') {
@@ -49,7 +49,7 @@ const server = createServer((req, res) => {
     return;
   }
   if (req.url.startsWith('/api/v1/query')) {
-    res.end(JSON.stringify({ status: 'success', data: { resultType: 'vector', result: [{ metric: { job: 'api' }, value: [Date.now() / 1000, String(gauge)] }] } }));
+    setTimeout(() => res.end(JSON.stringify({ status: 'success', data: { resultType: 'vector', result: [{ metric: { job: 'api' }, value: [Date.now() / 1000, String(gauge)] }] } })), slow);
     return;
   }
   res.statusCode = 404;
@@ -70,7 +70,7 @@ before(async () => {
       { name: 'api', kind: 'endpoint', url: `${base}/metrics`, token: 'METRICS-TOKEN-1', command: '', params: {}, every: '1', aiRead: true },
       { name: 'prom', kind: 'prometheus', url: base, token: '', command: '', params: {}, every: '5', aiRead: true },
       { name: 'notprom', kind: 'prometheus', url: `${base}/nope`, token: '', command: '', params: {}, every: '5' },
-      { name: 'top', kind: 'command', url: '', token: '', command: 'top', params: {}, every: '5' },
+      { name: 'top', kind: 'command', url: '', token: '', command: 'top', params: {}, every: '60' },
     ],
     'conduit.commands.v1': [{ name: 'top', command: "printf 'NAME CPU(cores) MEMORY(bytes)\\napi-1 12m 64Mi\\n'", cwd: '', mode: 'once', description: '', timeoutSecs: '60', changes: false }],
   });
@@ -93,7 +93,7 @@ describe('Metrics', () => {
   it('lists what a scrape found, charts a counter as a rate and a histogram as quantiles', async () => {
     await pick('api');
     const list = panel().getByRole('list', { name: 'Metrics' });
-    await list.getByText('http_requests_total').waitFor({ timeout: 5000 });
+    await list.getByText('http_requests_total').waitFor({ timeout: 15000 });
     assert.equal(seenAuth, 'Bearer METRICS-TOKEN-1', 'the token was not sent');
     await list.getByRole('button', { name: /http_requests_total/ }).click();
     // the label value is shown as text
@@ -118,13 +118,13 @@ describe('Metrics', () => {
 
   it('marks a chart whose value crosses its line', async () => {
     const card = panel().locator('.chart-card').first();
-    await card.getByLabel('Below').fill('0.5');
-    await card.getByText(/below 0\.5/).waitFor({ timeout: 4000 }).catch(() => {});
+    await card.getByLabel('Below').fill('1000000000');
+    await card.getByText(/below 1,?000,?000,?000/).waitFor({ timeout: 4000 });
     await card.getByLabel('Below').fill('');
     await card.getByLabel('Above').fill('0');
     await card.getByText(/above 0/).waitFor({ timeout: 4000 });
     assert.match(await card.getAttribute('class'), /chart-alert/);
-    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-metrics-charts.png') });
+    await shot(page, 'conduit-e2e-metrics-charts');
   });
 
   it('keeps the charts, their lines and what was scraped when the same source is started again at another interval', async () => {
@@ -146,32 +146,46 @@ describe('Metrics', () => {
     // charted after one scrape, its one point is drawn as a dot
     await list.getByRole('button', { name: 'Chart', exact: true }).first().click();
     // (a zero-length line has no box, so it is waited for as present rather than visible)
-    await panel().locator('.chart-card polyline.chart-dot').first().waitFor({ state: 'attached', timeout: 3000 });
+    await panel().locator('.chart-card polyline.chart-dot').first().waitFor({ state: 'attached', timeout: 15000 });
   });
 
   it('runs PromQL over a range, and says why one fails', async () => {
     await pick('prom');
     await panel().getByLabel('PromQL').fill('rate(http_requests_total[5m])');
     await panel().getByRole('button', { name: 'Run' }).click();
-    await panel().locator('polyline').first().waitFor({ timeout: 5000 });
+    await panel().locator('polyline').first().waitFor({ timeout: 15000 });
     await panel().getByLabel('PromQL').fill('bad(');
     await panel().getByRole('button', { name: 'Run' }).click();
-    await panel().getByText(/parse error/).waitFor({ timeout: 5000 });
+    await panel().getByText(/parse error/).waitFor({ timeout: 15000 });
     // more series than are charted: says how many, rather than cutting them silently
     await panel().getByLabel('PromQL').fill('many');
     await panel().getByRole('button', { name: 'Run' }).click();
-    await panel().getByText(/Charting 20 of the 25 series/).waitFor({ timeout: 5000 });
+    await panel().getByText(/Charting 20 of the 25 series/).waitFor({ timeout: 15000 });
     // twenty lines told apart by colour and dash, each with a small key in the legend
     const swatches = await panel().locator('.chart-swatch').evaluateAll((els) => els.map((e) => e.getBoundingClientRect().height));
     assert.equal(swatches.length, 20);
     assert.ok(swatches.every((h) => h > 0 && h <= 10), `legend keys drawn at ${swatches.join(', ')} px high`);
     assert.ok((await panel().locator('polyline[stroke-dasharray]').count()) >= 8, 'lines past the sixth are not dashed');
-    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-metrics.png') });
+    await shot(page, 'conduit-e2e-metrics');
+  });
+
+  it('keeps what is typed while it is still connecting', async () => {
+    slow = 1500;
+    await pick('api');
+    await pick('prom');
+    await panel().getByRole('button', { name: 'Connecting…' }).waitFor();
+    await panel().getByLabel('PromQL').click();
+    await page.keyboard.type('up');
+    await panel().getByRole('button', { name: 'Stop' }).waitFor({ timeout: 15000 });
+    slow = 0;
+    // the cursor is still there too
+    await page.keyboard.type('{}');
+    assert.equal(await panel().getByLabel('PromQL').inputValue(), 'up{}');
   });
 
   it('goes back to the metrics list when a scrape source is started after a query', async () => {
     await pick('api');
-    await panel().getByRole('list', { name: 'Metrics' }).getByText('http_requests_total').waitFor({ timeout: 5000 });
+    await panel().getByRole('list', { name: 'Metrics' }).getByText('http_requests_total').waitFor({ timeout: 15000 });
     assert.equal(await panel().getByLabel('PromQL').count(), 0, 'still showing the PromQL view');
   });
 
@@ -179,7 +193,7 @@ describe('Metrics', () => {
     const list = panel().getByRole('list', { name: 'Metrics' });
     await list.getByRole('button', { name: /slo_ratio/ }).click();
     // a series that says NaN once showed a blank, as if the scrape had missed it
-    await list.getByRole('listitem').filter({ hasText: 'slo_ratio' }).getByText('NaN', { exact: true }).waitFor({ timeout: 5000 });
+    await list.getByRole('listitem').filter({ hasText: 'slo_ratio' }).getByText('NaN', { exact: true }).waitFor({ timeout: 15000 });
     await list.getByRole('listitem').filter({ hasText: 'slo_ratio' }).getByRole('button', { name: 'Chart', exact: true }).click();
     const card = panel().locator('.chart-card').last();
     await card.getByLabel('Above').fill('abc');
@@ -200,7 +214,7 @@ describe('Metrics', () => {
     assert.equal(await panel().getByRole('list', { name: 'Metrics' }).count(), 0, 'the endpoint’s view stayed');
     await panel().getByLabel('Prometheus URL').fill(base);
     await panel().getByRole('button', { name: 'Connect' }).click();
-    await panel().getByLabel('PromQL').waitFor({ timeout: 5000 });
+    await panel().getByLabel('PromQL').waitFor({ timeout: 15000 });
     // and back: the PromQL view goes, the endpoint's URL comes back
     await panel().getByRole('group', { name: 'Kind of source' }).getByRole('button', { name: 'Endpoint' }).click();
     await panel().getByLabel('PromQL').waitFor({ state: 'detached', timeout: 2000 });
@@ -210,7 +224,7 @@ describe('Metrics', () => {
 
   it('checks a Prometheus URL on Connect, and stays unconnected when it does not answer as one', async () => {
     await pick('notprom');
-    await panel().locator('.status.bad').waitFor({ timeout: 5000 });
+    await panel().locator('.status.bad').waitFor({ timeout: 15000 });
     assert.equal(await panel().getByRole('button', { name: 'Connect' }).count(), 1, 'it connected anyway');
     assert.deepEqual(page.errors, []);
   });

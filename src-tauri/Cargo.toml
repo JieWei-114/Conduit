@@ -1,6 +1,6 @@
 [package]
 name = "conduit-tauri"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 rust-version = "1.95"
 default-run = "conduit-app"
@@ -29,6 +29,23 @@ yaml-rust2 = "0.10"
 toml = "0.8"
 toml_edit = "0.25"
 aho-corasick = "1"
+# Word and Excel files (server/ai/files/office.rs)
+calamine = { version = "0.40", features = ["chrono"] }
+quick-xml = "0.41"
+# a map of the user's code (server/ai/code): what is defined where, and what uses it
+ignore = "0.4"
+tree-sitter = "0.27"
+tree-sitter-go = "0.25"
+tree-sitter-java = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+# web pages (server/ai/files/web.rs): the main text of one, as Firefox's reader view finds it
+dom_smoothie = "0.20"
+dom_query = { version = "0.30", features = ["markdown"] }
+encoding_rs = "0.8"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # the AI panel's store (tasks, memory, inbox, agents, sessions): SQLite built in, with FTS5 search
 rusqlite = { version = "0.43", features = ["bundled", "functions"] }
 # the Deploy panel's Kubernetes side: the user's kubeconfig (exec plugins included), watches.
@@ -132,6 +149,17 @@ devserve = []
 security-framework = "3"
 # a quit from the Dock, an AppleEvent or logout waits for the page to save (main.rs)
 objc2 = "0.6"
+# files read on this Mac (server/ai/files/mac.rs): a PDF's own text, and what a scan or photo says
+objc2-foundation = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-image-io = "0.3"
+objc2-pdf-kit = "0.3"
+objc2-vision = "0.3"
+# pages drawn by a program, drawn by macOS's WebKit (server/ai/files/draw.rs)
+objc2-app-kit = "0.3"
+objc2-web-kit = "0.3"
+block2 = "0.6"
 
 # search by meaning (server/ai/panel/meaning.rs): the model's runtime and its tokenizer. Apple
 # Silicon alone: ONNX Runtime publishes no build for Intel Macs any more, so there Conduit is

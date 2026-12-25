@@ -37,6 +37,24 @@ pub fn routes() -> Router {
         .route_layer(middleware::from_fn(require_hook_token))
 }
 
+/// Files given to a chat in Slave (`/api/ai/files/…`): with a token the user made (Rules, Tokens),
+/// as far as it may read files. Never with the hooks', nor the default one: that one is in the
+/// settings of every assistant, which could then add to the user's files unasked.
+pub fn file_routes() -> Router {
+    async fn may(Extension(who): Extension<panel::rules::TokenIdentity>, request: Request, next: middleware::Next) -> Response {
+        let refused = match agent_tools(&who) {
+            _ if who.token_id.is_none() => Some("files are taken with a token of their own: make one for Slave in Conduit (AI, Rules, Tokens)".to_string()),
+            Ok(tools) => panel::rules::refusal("source_read", tools.as_deref()),
+            Err(why) => Some(why),
+        };
+        match refused {
+            Some(why) => (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": why }))).into_response(),
+            None => next.run(request).await,
+        }
+    }
+    panel::sources::chat_routes().layer(middleware::from_fn(may)).layer(middleware::from_fn(super::auth::require_token))
+}
+
 /// The file Conduit's hook helper reads to find the running Conduit: its port, and the hook token
 /// (made once, kept across starts). Beside the settings, owner-only.
 pub const HOOK_FILE: &str = "conduit-hook.json";

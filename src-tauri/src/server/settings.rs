@@ -20,11 +20,16 @@ const MIN_PORT: u16 = 1024;
 /// The files kept in the data folder, moved together when it changes (the token file and the
 /// development keychain only where the development server keeps them). The AI panel's store
 /// moves with its write-ahead log; a to-do list not yet imported into it moves too.
-const DATA_FILES: [&str; 8] = [
+const DATA_FILES: [&str; 11] = [
     "conduit-data.json",
     "conduit-ai.db",
     "conduit-ai.db-wal",
     "conduit-ai.db-shm",
+    // the user's files and what was read of them, a folder
+    "conduit-files",
+    // the pictures and videos made, a folder
+    "conduit-media",
+    "conduit-load.json",
     "conduit-todo.json",
     "conduit-todo.json.imported",
     "conduit-mcp-token",
@@ -361,6 +366,22 @@ fn move_file(a: &Path, b: &Path) -> std::io::Result<()> {
     if std::fs::rename(a, b).is_ok() {
         return Ok(());
     }
+    copy_over(a, b)
+}
+
+/// To another disk: copied, then the old one deleted.
+fn copy_over(a: &Path, b: &Path) -> std::io::Result<()> {
+    if a.is_dir() {
+        if let Err(e) = copy_folder(a, b) {
+            let _ = std::fs::remove_dir_all(b);
+            return Err(e);
+        }
+        // the copy is whole: it is the one used from here on, whatever is left of the old one
+        if let Err(e) = std::fs::remove_dir_all(a) {
+            eprintln!("settings: {} was copied to its new place, but the old one could not be deleted whole ({e})", a.display());
+        }
+        return Ok(());
+    }
     let copied = std::fs::copy(a, b)
         .and_then(|_| std::fs::File::open(b)?.sync_all())
         .and_then(|_| std::fs::remove_file(a));
@@ -368,6 +389,22 @@ fn move_file(a: &Path, b: &Path) -> std::io::Result<()> {
         let _ = std::fs::remove_file(b);
     }
     copied
+}
+
+/// A folder with all that is in it, each file and folder with its permissions.
+fn copy_folder(a: &Path, b: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(b)?;
+    for e in std::fs::read_dir(a)? {
+        let e = e?;
+        let to = b.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_folder(&e.path(), &to)?;
+        } else {
+            std::fs::copy(e.path(), &to)?;
+            std::fs::File::open(&to)?.sync_all()?;
+        }
+    }
+    std::fs::set_permissions(b, std::fs::metadata(a)?.permissions())
 }
 
 /// Whether `port` can be bound on loopback, both stacks, as the server binds it.
@@ -702,6 +739,29 @@ async fn restart() -> Json<Value> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_copied_whole_stays_in_its_new_place_when_the_old_one_cannot_be_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        // Arrange: a folder that can be read, though nothing in it deleted
+        let dir = crate::server::scratch::Scratch::new("move", "");
+        let (a, b) = (dir.join("old"), dir.join("new"));
+        std::fs::create_dir_all(a.join("in")).unwrap();
+        std::fs::write(a.join("in/kept.txt"), "everything").unwrap();
+        std::fs::write(a.join("loose.txt"), "this too").unwrap();
+        let lock = |p: &std::path::Path, mode| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        lock(&a.join("in"), 0o500);
+        // Act
+        let moved = super::copy_over(&a, &b);
+        // Assert
+        assert!(moved.is_ok(), "{moved:?}");
+        assert!(a.join("in/kept.txt").exists(), "the old one was to be impossible to delete");
+        assert_eq!(std::fs::read_to_string(b.join("in/kept.txt")).unwrap(), "everything");
+        assert_eq!(std::fs::read_to_string(b.join("loose.txt")).unwrap(), "this too");
+        lock(&a.join("in"), 0o700);
+        lock(&b.join("in"), 0o700);
+    }
+
     #[test]
     fn the_login_agent_opens_the_app_it_belongs_to() {
         let app = super::PathBuf::from("/Applications/conduit.app");
@@ -760,6 +820,10 @@ pub(crate) mod tests {
         }
         std::fs::write(from.join("conduit-mcp-token"), "t").unwrap();
         std::fs::write(from.join("conduit-keychain-dev.json"), "{}").unwrap();
+        std::fs::create_dir_all(from.join("conduit-media")).unwrap();
+        std::fs::write(from.join("conduit-load.json"), "{}").unwrap();
+        std::fs::create_dir_all(from.join("conduit-files/ab")).unwrap();
+        std::fs::write(from.join("conduit-files/ab/a.txt"), "a").unwrap();
         let err = move_data(&from, &to).unwrap_err();
         assert!(err.contains("both folders have conduit-data.json"), "{err}");
         assert_eq!(
@@ -769,6 +833,9 @@ pub(crate) mod tests {
                 "conduit-ai.db",
                 "conduit-ai.db-wal",
                 "conduit-ai.db-shm",
+                "conduit-files",
+                "conduit-media",
+                "conduit-load.json",
                 "conduit-todo.json.imported",
                 "conduit-mcp-token",
                 "conduit-keychain-dev.json"
@@ -784,6 +851,10 @@ pub(crate) mod tests {
         move_data(&from, &to).unwrap();
         assert_eq!(files_in(&to), DATA_FILES.to_vec());
         assert!(files_in(&from).is_empty());
+
+        // to another disk a folder is copied whole
+        copy_folder(&to.join("conduit-files"), &to.join("copy")).unwrap();
+        assert_eq!(std::fs::read(to.join("copy/ab/a.txt")).unwrap(), b"a");
     }
 
     #[test]

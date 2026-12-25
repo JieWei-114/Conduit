@@ -8,8 +8,7 @@ import { SecretField } from '../../components/SecretField';
 import { looksProd } from '../../components/KubeTarget';
 import { isSensitiveHeader, MASK } from '../../lib/share';
 import { AiReadToggle, Empty, PanelHead, Section } from '../../components/ui';
-import rules from './command-rules.json';
-import { stripAnsi, writesThings } from './commandRules';
+import { placeholders, runsValues, stripAnsi, writesThings } from './commandRules';
 import { StreamSource } from '../../lib/streams';
 
 const LS_SAVED = 'conduit.commands.v1';
@@ -52,21 +51,6 @@ function load<T>(key: string, fallback: T): T {
   } catch {
     return fallback;
   }
-}
-
-/** The `{{name}}` placeholders in `command`, in order, each once: the same rule as the server's. */
-function placeholders(command: string): string[] {
-  const out: string[] = [];
-  for (const m of command.matchAll(/\{\{[ \t]*([A-Za-z0-9_.-]+)[ \t]*\}\}/g)) if (!out.includes(m[1])) out.push(m[1]);
-  return out;
-}
-
-/** Whether `command` can run a value as code or as a command: the rules the server holds the
- *  assistant to (`commands::evaluates`), from the same file. */
-const RUNS_VALUES = new RegExp(rules.rules.join('|'), 'i');
-function runsValues(command: string): boolean {
-  // quotes and backslashes change nothing about what a tool does with its arguments
-  return placeholders(command).length > 0 && RUNS_VALUES.test(command.replace(/["'\\]/g, ''));
 }
 
 /** The values kept before they were kept by command: each saved command takes those of its own

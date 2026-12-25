@@ -23,6 +23,8 @@ Postman for the things Postman is awkward at.
 | **Deploy** | Follow a Kubernetes rollout live (its pods, revisions and events, with the pods that keep failing called out) and restart, scale or roll it back; start and follow a GitHub Actions, GitLab CI or Jenkins pipeline, its jobs and live logs. Every change asks you first, in red for production; a pipeline that succeeds can hand over to the rollout it deploys. |
 | **Config** | Read settings from files (`.env`, `.properties`, YAML, JSON, TOML) or a registered command (`kubectl get configmap -o yaml`, `vault kv get -format=json`) and compare them key by key (missing keys, differing values) or line by line. Read only; values that look like secrets are masked until you show them. |
 | **Commands** | Shell commands you save with `{{parameters}}` and run here, once (exit code and output) or streamed line by line (`tail -f`, `kubectl logs -f`) until you stop it. Runs in your login shell; a value is always one quoted argument; a command that changes things asks before it runs. |
+| **Load** | How many requests a service of yours takes and how slow it gets: so many at a time or so many a second, live charts, p50/p95/p99, compared with the last test like it. Only addresses shown to be yours, with ceilings and limits it stops at by itself. |
+| **Safety** | Weak spots in your own sites and code, each with how to mend it: certificates, headers and cookies of a site; secrets in code, settings files kept in git, NestJS handlers without a guard, known weaknesses of npm and Rust packages. It looks, and never attacks. |
 | **AI** | Work with an AI assistant (Claude Code, Codex, Cursor or any MCP client) over Conduit's MCP endpoint, and steer it from one place: tasks by topic with priority and due dates, notes (what the assistant learned and its mistakes, kept as knowledge and lessons, and its open questions), an inbox for its questions and the changes it may not make alone, specialist agents and skills, rules (pause, tools on and off, tokens), every session and call it made, and summaries of where work stands. The assistant prepares what changes anything (requests, queries, Redis commands, messages, the webhook's response, checks, recipes, deploys) in its panel for you to run, reads the results, and runs read-only queries and waits through what you mark **AI can read**. |
 
 ## Download
@@ -135,7 +137,7 @@ on the way back up.
 
 The tab row keeps the panels in groups, a thin line between each: **Requests** (HTTP, gRPC,
 WS/SSE, Webhook), **Data** (DB, Redis), **Messaging** (Kafka, Pulsar), **Observe** (Logs,
-Metrics, Config, Diag), **Operate** (Deploy, Commands), **Tools** (Utils), and the AI panel.
+Metrics, Config, Diag), **Operate** (Deploy, Commands, Load, Safety), **Tools** (Utils), and the AI panel.
 <kbd>⌘K</kbd> (or **Go to…**) finds by typing any panel, AI page, task or note (`T12`, `N3` go
 straight to it), skill or agent, saved HTTP request, gRPC call or target, WS/SSE connection, recipe
 or health board, Utils tool (JWT, Random…), Settings, **Reset data**, or item the assistant prepared;
@@ -664,6 +666,47 @@ takes (a required one left out stops it; a password input is hidden). Until that
 every value is hidden and **Run it** waits; if it cannot be read, the values stay hidden until you
 press **Show values**.
 
+### Load
+
+Write the requests in the box, a blank line between two: an address, `POST` and an address, or a
+pasted curl command; `{{variables}}` of the active environment are filled in. They are sent in
+turn. A credential written out in the box is not kept when Conduit closes; write it as a variable.
+
+- **How much.** By users: each sends its next request when the last is answered. By rate (**A
+  second** above 0): so many whatever the answers take, the time counted from when each was due, so
+  a slow service cannot hide its delay; one that finds every user busy is counted as not sent.
+- **Whose.** This Mac: at once. A private network (10/8, 172.16/12, 192.168/16, 100.64/10): once
+  you confirm the address is yours. The internet: only while the site shows a word Conduit made up
+  for it at `/.well-known/conduit-load-test.txt`, looked for at each start. A name with `prod`,
+  `production`, `prd` or `live` in it is refused until you allow production. Link-local addresses
+  (a cloud's metadata) never. Redirects are not followed, and the addresses looked up at the start
+  are the ones used throughout.
+- **Ceilings.** 500 users and 5,000 a second at home and on private networks, 100 and 500 on the
+  internet; 10 minutes; 20 requests; one test at a time.
+- **It stops by itself** when, over the last 5 seconds, more than the % you set fail, or one in
+  twenty takes longer than the ms you set in each of them. **Stop** lets go of what is under way.
+- A status of 400 and up, no answer in time and a broken connection count as failed. The last 30
+  tests are kept (`conduit-load.json`), with each request's method and address without its query,
+  never headers or bodies.
+
+### Safety
+
+- **A site or an API**: whether its certificate is trusted and how long it lasts, whether plain
+  http leads to https, HSTS, script policy, framing, `nosniff`, cookies' Secure, HttpOnly and
+  SameSite, versions it tells, and whether it lets any origin read its answers.
+- **A folder of code**, read on this Mac: credentials written in it (known forms, or a value given
+  to something named a password, secret, token or key), shown by file and line and never repeated;
+  `.env` files kept in git; NestJS handlers with no guard on them, their class or the app. What git
+  ignores is not read. A gateway may check what the code does not: it is a place to look at.
+- **What it depends on**: the packages of `package-lock.json`, `pnpm-lock.yaml` and `Cargo.lock`
+  asked about at [osv.dev](https://osv.dev), which is told the names and versions of public ones
+  alone. Left out: those from another registry, those in a scope an `.npmrc` sends to one, and
+  those in the project's own scope. A private package whose lock file does not say where it came
+  from, in no such scope, cannot be told from a public one.
+
+Each finding says why it matters and how to mend it, and can be made a task. Nothing found is a
+good sign, not a proof.
+
 ### Fields the AI asks you to fill
 
 When the AI assistant cannot fill something (a value it does not know, a secret), it marks the
@@ -732,6 +775,10 @@ Where you work with an AI assistant and decide what it may do. Its pages:
 | **Tasks** | Your tasks and the assistant's, by topic (A to Z, no topic last); in each, open ones by priority, then due date, then the order they were added, so a task you edit stays where it is; closed ones last, each with a short number (`T12`; a note has `N3`) to tell the assistant which one ("close T12"): status (open, in progress, blocked and by what, done, won't do), priority, due date, tags, steps, links, how it was solved, and its history (deletable). Untick **The AI assistant may change it** to lock one, or close it yourself: its changes then wait in the inbox. Pick a topic to rename it, merge it into another (give that one's name: its tasks, notes and instructions go along, its summaries only if you keep them), or delete it (its tasks stay); a topic with no tasks is listed apart, with what it holds. **Sub-tasks**: split a task into parts with their own number and status (three levels: topic, task, sub-task; steps stay the checklist inside any of them). They show under their task, folded or not, with its progress (2/3); closing a task with open ones asks first, closing the last offers to close the task too, and deleting a task asks whether its sub-tasks go too or stay as tasks of their own. **Where it stands** (the handoff): what is done, the next step, files, branch, which the assistant keeps current as it works, so any session can end at any time and the next picks it up (`/mcp__conduit__continue T12`); a task in progress shows its next step on its row. Under it, the **handoff log**: the lines each session adds (none overwrites another's) and the ones Conduit adds itself when a session is cut off, compacted or ends without wrapping up (when, why, what it was doing). With the hooks Connect sets up (Conduit's built-in hook helper, for Claude Code, Codex, Cursor and Antigravity; docs/AI.md), every new, compacted or cleared session is told to call the briefing again and starts knowing which task it is on and where it stopped. Closed tasks are deleted after 30 days (Rules → What is kept). A task overdue, urgent and untouched, or with where it stands gone stale **needs a look**: in Overview, on the task, asked about by the assistant once a session, and in one notification a day; "Still on it" puts it off for 3 days |
 | **Inbox** | The assistant's questions (options, its recommendation; a blocking one notifies you) and its proposals: a change to a locked task, knowledge or a lesson, a delete (notes it asks to delete come several at once, each with its reason, knowledge and lessons with their whole text: untick one to keep it), its look back on a session. Approve, edit then approve, or reject with why (it reads why); find by words, kind and topic (grouped by topic, each card naming the session it came from); tick several (any kind) to approve, reject, answer as recommended or dismiss them together, the bar staying in view; the keyboard: j/k move, x picks, a approves or answers, r rejects, / finds. The assistant can take back its own (shown as withdrawn, with why). The AI tab counts what waits, red when the assistant cannot go on without it. A proposal shows the task or note as it is now, and says when it changed since |
 | **Notes** | What you and the assistant know and keep, in four tabs: **Knowledge** (how a system or the business works, where something is), **Lessons** (a mistake and the rule it became; learned again, it counts up), **Questions** (open ones above answered ones, in one list) and **Notes** (records, reports, decisions). Each is written in Markdown and shown formatted (headings, bold, lists, numbered steps, tables, code; **Edit** or a double click to change it); the same goes for a task's details, the inbox's questions and the summaries. A topic is a label on any of them: filter by it, sort (newest, oldest, last changed, A to Z), search; a topic is listed where it has something (Notes for one with notes, Tasks for one with tasks), and renamed, merged or deleted from either; adding puts it in the tab shown, with a topic picked right there. **Hide it from the AI assistant** keeps one yours alone. None is given to the assistant every session: it is told how many there are, and the few that bear on a task come with it as it starts the task. What it learns waits in the inbox for your yes (or, if you let it in Rules, is kept at once). **Move to instructions** makes a standing order an instruction; **Make it a skill** a procedure a skill. Notes that may say the same are pointed out in their tab, in groups where each is like every other (one like two others that are not alike is shown with each of them apart): tick the ones that go into the note kept (the newest, or pick another), and only those merge; or set the group aside as different. A merged note is kept, and **Merged recently** takes a merge back: the note returns with its number, and its text comes out of the one it went into (if that was changed since, its text is left there too, and you are told). Every question the assistant asks is kept here with its answer |
+| **Sources** | Files you add (PDF, scans, Word, Excel, text) and web pages you kept, read on this Mac. **Ask** in Notes answers from them too, with the page. |
+| **Web** | Search the web in several places at once and read whole pages; choose the search engines and how they are asked; keep a site (up to 50 pages) so an assistant can search it; see all that the assistants looked up. |
+| **Code** | A map of a code folder you add: find a function by its name or by what it does, and see what uses it. |
+| **Pictures** | Pictures and video from OpenAI or Google, with your own key. An assistant fills in the form; you see the price and press the button. |
 | **Recycle bin** | Notes and tasks deleted in the last 30 days, by you or by a proposal of the assistant you approved, each with why it went ("Duplicate of N3", "Stale", "Moved to your instructions") and who deleted it. **Restore** puts one back with its number, dates and (a lesson) its count; after 30 days it is purged |
 | **Skills** | Procedures for a kind of work (the tools, the steps in order, the pitfalls), which every session follows when that work comes up; called in Claude Code as `/mcp__conduit__skill-<name>`, in Claude Desktop from its + menu, elsewhere by asking for it. The assistant can propose one (it waits in the inbox) |
 | **Agents** | Specialist roles (start from Reviewer, Debugger, Deployer, Writer, or blank): what it does, how it works, its standards, your instructions, its skills, the tools it may use. "Use the reviewer agent" and it works by it. Copy one as a Claude Code agent file |

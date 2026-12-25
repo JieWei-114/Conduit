@@ -226,6 +226,14 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v)
 }
 
+/// What a route of the window's answers: `{ ok, value }`, or `{ ok: false, error }`.
+pub(crate) fn answer<T: serde::Serialize>(r: Result<T, String>) -> axum::Json<serde_json::Value> {
+    axum::Json(match r {
+        Ok(v) => serde_json::json!({ "ok": true, "value": v }),
+        Err(e) => serde_json::json!({ "ok": false, "error": e }),
+    })
+}
+
 /// Whether the request carries this launch's session key. Compared in constant time.
 fn has_session(headers: &HeaderMap) -> bool {
     cookie(headers, SESSION_COOKIE).is_some_and(|given| {
@@ -244,8 +252,8 @@ fn has_session(headers: &HeaderMap) -> bool {
 /// nothing private) and the MCP endpoint (it has its own token) do not. Webhooks are captured on
 /// the receiver port only.
 pub(crate) fn needs_session(path: &str) -> bool {
-    // what Claude Code's hooks call: they carry the MCP token instead (see `ai::mcp::hook`)
-    path.starts_with("/api/") && !matches!(path, "/api/ai/now" | "/api/ai/event")
+    // what Claude Code's hooks and Slave call: they carry an MCP token instead (see `ai::mcp::hook`)
+    path.starts_with("/api/") && !matches!(path, "/api/ai/now" | "/api/ai/event") && !path.starts_with("/api/ai/files/")
 }
 
 /// Log a refused request: a few lines every ten seconds, then one line counting the rest, so a
@@ -323,10 +331,11 @@ async fn guard(request: Request, next: Next) -> Response {
 
 /// A request that would send a secret the keychain did not give (the window holds a locked
 /// stand-in for it) is refused, so the stand-in never goes out as a password. The store's own
-/// routes take it, to keep it saved.
+/// routes take it, to keep it saved. A file for the AI panel is kept as it is and sent nowhere:
+/// it goes through unread (it may be hundreds of MB, and this holds a body whole).
 async fn locked_secret(request: Request) -> Result<Request, Response> {
     let path = request.uri().path();
-    if !path.starts_with("/api/") || path.starts_with("/api/store") {
+    if !path.starts_with("/api/") || path.starts_with("/api/store") || matches!(path, "/api/ai-panel/sources" | "/api/ai/files/add") {
         return Ok(request);
     }
     let refuse = || {
@@ -369,6 +378,8 @@ pub fn app() -> Router {
             "/api/http",
             protocols::http::routes().layer(axum::extract::DefaultBodyLimit::max(48 * 1024 * 1024)),
         )
+        .nest("/api/safety", observe::safety::routes())
+        .nest("/api/load", operate::load::routes())
         .nest("/api/kafka", data::kafka::routes())
         .nest("/api/logs", observe::logs::routes())
         .nest("/api/metrics", observe::metrics::routes())
@@ -385,11 +396,13 @@ pub fn app() -> Router {
             "/api/ai",
             ai::assistant::routes().merge(ai::mcp::hook_routes()),
         )
+        .nest("/api/ai/files", ai::mcp::file_routes())
         .nest("/api/commands", operate::commands::routes())
         .nest("/api/config", observe::config::routes())
         .nest("/api/settings", settings::routes())
         .nest("/api/store", store::routes())
         .nest("/api/ai-panel", ai::panel::routes())
+        .nest("/api/code", ai::code::routes())
         .nest("/api/claude", ai::claude::routes())
         .nest("/api/clients", ai::clients::routes())
         .nest("/api/webhook", protocols::webhook::routes())
@@ -478,6 +491,9 @@ pub async fn serve(port: u16) -> std::io::Result<()> {
     if let Err(e) = ai::panel::sessions::end_left_open() {
         eprintln!("ai panel: sessions left open were not ended ({e})");
     }
+    if let Err(e) = ai::panel::media::cut_short() {
+        eprintln!("ai panel: pictures left half made were not marked ({e})");
+    }
     tokio::spawn(async {
         let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
         loop {
@@ -487,6 +503,7 @@ pub async fn serve(port: u16) -> std::io::Result<()> {
     });
     // notes found by meaning: what changed is read again (nothing while the user has it off)
     tokio::spawn(ai::panel::meaning::follow());
+    ai::panel::sources::read_on();
     // an assistant whose client went away without closing its connection (killed, cut off):
     // its session ends within a minute or so, not after the idle limit
     tokio::spawn(async {

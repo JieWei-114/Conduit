@@ -100,7 +100,7 @@ pub(super) fn attention_news(session: &str, tool: &str) -> Option<String> {
 /// is data from somewhere else, masked strictly.
 pub(super) fn answers_notes(tool: &str) -> bool {
     [
-        "task_", "topic_", "note_", "inbox_", "agent_", "skill_", "summary_", "session_",
+        "task_", "topic_", "note_", "inbox_", "agent_", "skill_", "summary_", "session_", "code_",
     ]
     .iter()
     .any(|p| tool.starts_with(p))

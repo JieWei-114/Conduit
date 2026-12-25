@@ -1,11 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import rules from './command-rules.json';
-import { stripAnsi, writesThings } from './commandRules';
+import { runsValues, stripAnsi, writesThings } from './commandRules';
 
 // The panel reads these rules with JavaScript's regular expressions and the server with Rust's;
 // both must flag the same commands (the server's list is in commands.rs).
-const flags = (command: string) => new RegExp(rules.rules.join('|'), 'i').test(command.replace(/["'\\]/g, ''));
-
 describe('command rules', () => {
   it('flag the commands that can run a value', () => {
     for (const c of [
@@ -24,7 +21,7 @@ describe('command rules', () => {
       'sed {{x}} file',
       'kubectl exec p -- {{x}}',
     ])
-      expect(flags(c), c).toBe(true);
+      expect(runsValues(c), c).toBe(true);
   });
 
   it('leave ordinary commands alone', () => {
@@ -36,8 +33,9 @@ describe('command rules', () => {
       'kubectl get pods --watch -n {{ns}}',
       'cat ~/.ssh/{{f}}',
       'ping -c {{n}} host',
+      'eval echo done', // no value in it
     ])
-      expect(flags(c), c).toBe(false);
+      expect(runsValues(c), c).toBe(false);
   });
 });
 

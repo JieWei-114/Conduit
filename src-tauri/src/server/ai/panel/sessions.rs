@@ -8,11 +8,12 @@ use axum::{
     routing, Json, Router,
 };
 use rusqlite::{params, OptionalExtension};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::changed;
 use super::db::{self, new_id, now};
+use crate::server::answer;
 
 /// The most of a call's arguments and answer kept, each.
 const KEEP_TEXT: usize = 8 * 1024;
@@ -550,6 +551,8 @@ const CHANGING_TOOLS: &[&str] = &[
     "summary_write",
     "session_review",
     "skill_propose",
+    "skill_test_add",
+    "media_prepare",
     "flag_fields",
     "recipe_run",
     "run_command",
@@ -1059,7 +1062,9 @@ pub fn calls(f: &Filter) -> Result<Vec<Value>, String> {
             args.push(f.session.clone().into());
         }
         if !f.tool.is_empty() {
-            wh.push("k.tool = ?");
+            // `web_`: every tool that begins so
+            wh.push(if f.tool.ends_with('_') { "substr(k.tool, 1, length(?)) = ?" } else { "k.tool IN (?, ?)" });
+            args.push(f.tool.clone().into());
             args.push(f.tool.clone().into());
         }
         if !f.agent.is_empty() {
@@ -1557,13 +1562,6 @@ pub fn routes() -> Router {
         .route("/:id/end", routing::post(end_route))
         .route("/:id/pause", routing::post(pause_route))
         .route("/:id/export", routing::get(export_route))
-}
-
-fn answer<T: Serialize>(r: Result<T, String>) -> Json<Value> {
-    match r {
-        Ok(v) => Json(json!({ "ok": true, "value": v })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
 }
 
 async fn list_route() -> Json<Value> {

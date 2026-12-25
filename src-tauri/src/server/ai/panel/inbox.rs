@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use super::db::{self, new_id, now};
 use super::{changed, tasks, Actor};
+use crate::server::answer;
 
 /// How long a handled item is kept.
 const KEEP_DAYS: i64 = 30;
@@ -808,13 +809,6 @@ async fn answer_route(Path(id): Path<String>, Json(a): Json<Answer>) -> Json<Val
 }
 async fn dismiss_route(Path(id): Path<String>) -> Json<Value> {
     answer(dismiss(&id))
-}
-
-fn answer<T: Serialize>(r: Result<T, String>) -> Json<Value> {
-    match r {
-        Ok(v) => Json(json!({ "ok": true, "value": v })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
 }
 
 async fn list_route(Query(f): Query<Filter>) -> Json<Value> {

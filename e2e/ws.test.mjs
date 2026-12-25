@@ -5,7 +5,7 @@ import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { launchBrowser, reveal, startConduit } from './lib/conduit.mjs';
+import { launchBrowser, reveal, startConduit, until } from './lib/conduit.mjs';
 
 let c;
 let browser;
@@ -111,15 +111,6 @@ async function onWs(seed, fn) {
     await page.context().close();
   }
 }
-async function until(check, what, ms = 8000) {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    if (await check()) return;
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  assert.fail(`timed out waiting for ${what}`);
-}
-
 describe('WS/SSE', () => {
   it('fills variables, lets the Auth box win, sends binary, keeps the connection alive and keeps no credential in the draft', async () => {
     const vars = { vars: [{ name: 'tok', value: 'tok-value-1', secret: false }], computed: [], extract: [] };
@@ -141,9 +132,9 @@ describe('WS/SSE', () => {
       assert.equal(h['x-token'], 'tok-value-1');
       await panel.getByLabel('Message').fill('48 69');
       await panel.getByRole('button', { name: 'Send', exact: true }).click();
-      await until(async () => (await panel.locator('.feed-item', { hasText: 'SGk=' }).count()) > 0, 'the echoed binary frame');
+      await until(async () => (await panel.locator('.feed-item', { hasText: 'SGk=' }).count()) > 0, 8000, 'timed out waiting for the echoed binary frame');
       assert.ok(seen.frames.some((f) => f.opcode === 2 && f.text === 'Hi'), JSON.stringify(seen.frames));
-      await until(async () => seen.pings >= 1, 'a keepalive ping', 4000);
+      await until(async () => seen.pings >= 1, 4000, 'timed out waiting for a keepalive ping');
       await panel.getByRole('button', { name: 'Disconnect' }).click();
       // a credential typed now is not kept in the draft
       await panel.getByLabel('Token').fill('typed-secret-9');
@@ -230,7 +221,7 @@ describe('WS/SSE', () => {
       await page.getByRole('button', { name: /Go to/ }).click();
       await page.locator('.switcher-input').fill('other conn');
       await page.keyboard.press('Enter');
-      await until(async () => (await panel.getByLabel('URL').inputValue()).endsWith('/other'), 'the connection opened');
+      await until(async () => (await panel.getByLabel('URL').inputValue()).endsWith('/other'), 8000, 'timed out waiting for the connection opened');
       assert.equal(await tabs.count(), before, 'opened in this tab');
       // changed, the tab keeps its change: the next one opens beside it
       await panel.getByLabel('URL').fill(`ws://127.0.0.1:${port()}/mine`);
@@ -257,10 +248,10 @@ describe('WS/SSE', () => {
       await page.waitForTimeout(1500); // the store is written a moment after
       await page.reload();
       await page.getByRole('tab', { name: 'WS/SSE', exact: true }).click();
-      await until(async () => (await panel.getByRole('combobox', { name: 'Saved connections' }).inputValue()) === 'echo conn', 'the link survived the reload');
+      await until(async () => (await panel.getByRole('combobox', { name: 'Saved connections' }).inputValue()) === 'echo conn', 8000, 'timed out waiting for the link survived the reload');
       await panel.getByRole('button', { name: 'Rename', exact: true }).waitFor();
       await panel.getByRole('combobox', { name: 'Saved connections' }).selectOption('other conn');
-      await until(async () => (await panel.getByLabel('URL').inputValue()).endsWith('/other'), 'the connection opened');
+      await until(async () => (await panel.getByLabel('URL').inputValue()).endsWith('/other'), 8000, 'timed out waiting for the connection opened');
       assert.equal(await tabs.count(), before + 1, 'opened in place');
       assert.deepEqual(page.errors, []);
     });

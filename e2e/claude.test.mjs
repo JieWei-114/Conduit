@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
-import { launchBrowser, startConduit, tempDir } from './lib/conduit.mjs';
+import { launchBrowser, startConduit, tempDir, until } from './lib/conduit.mjs';
 
 const SECRETS = ['tok-SECRET-orders-123456789', 'SECRET-search-abcdefghijkl', 'SECRET-db-pass-0000', 'sk-SECRET-arg-0123456789abcdef'];
 
@@ -175,14 +175,6 @@ async function open() {
   await panel().getByRole('heading', { name: 'Claude Code: MCP servers and plugins' }).waitFor();
 }
 
-async function waitFor(ok, timeout = 8000) {
-  const end = Date.now() + timeout;
-  while (!(await ok())) {
-    if (Date.now() > end) throw new Error('it did not come to hold');
-    await new Promise((r) => setTimeout(r, 100));
-  }
-}
-
 describe('MCP & plugins', () => {
   it('lists every server and plugin of a project added by its folder, with where each is set', async () => {
     await open();
@@ -233,7 +225,7 @@ describe('MCP & plugins', () => {
 
   it('switches a plugin off in the local file by default: one key added, the team file untouched, a copy kept', async () => {
     await row('designer').getByRole('switch', { name: 'designer@market: on' }).click();
-    await waitFor(async () => /designer@market turned off/.test(await flash().innerText()));
+    await until(async () => /designer@market turned off/.test(await flash().innerText()));
     assert.match(await flash().innerText(), /Takes effect when Claude Code restarts\./);
     assert.equal(read(files.local), '{\n  "permissions": {\n    "allow": ["Bash(pnpm test)"]\n  },\n  "enabledPlugins": {\n    "designer@market": false\n  }\n}\n');
     assert.equal(read(files.team), files[files.team], 'the team file changed');
@@ -249,7 +241,7 @@ describe('MCP & plugins', () => {
   it('switches a user server off for this project only, in ~/.claude.json, as /mcp does', async () => {
     const before = JSON.parse(read(files.global));
     await row('orders').getByRole('switch', { name: 'orders: on' }).click();
-    await waitFor(async () => /orders turned off/.test(await flash().innerText()));
+    await until(async () => /orders turned off/.test(await flash().innerText()));
     assert.match(await flash().innerText(), /or \/mcp in a running session/);
     const now = JSON.parse(read(files.global));
     assert.deepEqual(now.projects[proj].disabledMcpServers, ['orders']);
@@ -264,7 +256,7 @@ describe('MCP & plugins', () => {
     await panel().getByRole('button', { name: 'Project (shared)' }).click();
     assert.match(await panel().getByRole('region', { name: 'Where switches are written' }).innerText(), /shared with the team/);
     await row('helper').getByRole('switch', { name: 'helper@market: on' }).click();
-    await waitFor(async () => /helper@market turned off/.test(await flash().innerText()));
+    await until(async () => /helper@market turned off/.test(await flash().innerText()));
     assert.deepEqual(JSON.parse(read(files.team)).enabledPlugins, { 'designer@market': true, 'helper@market': false });
     assert.ok(read(files.team).startsWith('{\n    "enabledPlugins": { "designer@market": true, "helper@market": false },\n    "permissions"'), read(files.team));
     assert.equal(JSON.parse(read(files.local)).enabledPlugins['helper@market'], undefined);
@@ -272,7 +264,7 @@ describe('MCP & plugins', () => {
     await panel().getByRole('button', { name: 'User', exact: true }).click();
     const userBefore = read(files.user);
     await row('designer').getByRole('switch', { name: 'designer@market: off' }).click();
-    await waitFor(async () => /would stay off/.test(await flash().innerText()));
+    await until(async () => /would stay off/.test(await flash().innerText()));
     assert.match(await flash().innerText(), /settings\.local\.json/);
     assert.equal(read(files.user), userBefore);
     await panel().getByRole('button', { name: 'Local', exact: true }).click();
@@ -426,7 +418,7 @@ describe('MCP & plugins', () => {
     assert.ok(await row('team-db').isVisible());
     await panel().getByRole('button', { name: 'Project (shared)' }).click();
     await row('helper').getByRole('switch').click();
-    await waitFor(async () => /Fix it first/.test(await flash().innerText()));
+    await until(async () => /Fix it first/.test(await flash().innerText()));
     assert.equal(read(files.team), '{ "enabledPlugins": { }, }');
     await panel().getByRole('button', { name: 'Local', exact: true }).click();
     writeFileSync(files.team, files[files.team]);

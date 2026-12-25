@@ -51,6 +51,8 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         }
         // Claude Desktop's MCP server: see `stdio_bridge`
         Some("stdio") => Some(crate::stdio_bridge::run()),
+        // a web page drawn in a process of its own: see `files/draw.rs`
+        Some(crate::server::ai::files::draw::DRAW) => Some(crate::server::ai::files::draw::run()),
         _ => None,
     }
 }

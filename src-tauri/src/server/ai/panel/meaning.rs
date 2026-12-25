@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::notes::{self, Filter, Note};
+use super::sources::{self, Leaf};
 use super::{changed, rules};
 
 /// Goes into every part's fingerprint: change it when the model or the way a note is cut changes,
@@ -189,8 +190,16 @@ fn let_go_when_idle() {
 /// A note in parts, each read on its own: its title with how it begins (what most questions are
 /// about), then its text cut at headings and paragraphs, each part under the title.
 fn parts(n: &Note) -> Vec<String> {
-    let whole = [n.answer.trim(), n.body.trim()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join("\n");
-    let mut out = vec![super::clip(&whole, 300)];
+    cut(&whole(n))
+}
+
+/// A note's text: a question's answer first.
+fn whole(n: &Note) -> String {
+    [n.answer.trim(), n.body.trim()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join("\n")
+}
+
+fn cut(whole: &str) -> Vec<String> {
+    let mut out = vec![super::clip(whole, 300)];
     if whole.chars().count() > 300 {
         let mut part = String::new();
         let mut size = 0;
@@ -221,8 +230,12 @@ fn parts(n: &Note) -> Vec<String> {
 }
 
 fn fingerprint(n: &Note) -> String {
+    made_of(&[&n.title, &n.body, &n.answer])
+}
+
+fn made_of(texts: &[&str]) -> String {
     let mut h = Sha256::new();
-    for t in [VERSION, &n.title, &n.body, &n.answer] {
+    for t in [VERSION].iter().chain(texts) {
         h.update((t.len() as u64).to_le_bytes());
         h.update(t.as_bytes());
     }
@@ -286,12 +299,33 @@ fn open_kept(path: &std::path::Path) -> rusqlite::Result<Kept> {
     Ok(Kept { path: path.to_path_buf(), conn, notes })
 }
 
-/// Read the notes that are new or changed since they were last read, and forget those deleted.
+/// What a sheet's rows are about: their words, each once, without the numbers.
+fn names(rows: &str) -> String {
+    let mut out: Vec<&str> = vec![];
+    for w in rows.split([' ', '\n', '|', ',', ':']).filter(|w| w.chars().any(char::is_alphabetic)) {
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    super::clip(&out.join(" "), 400)
+}
+
+/// A note, or a file's page, as it is read: what it is kept under, what it was made from, its
+/// title and its parts.
+struct Due {
+    id: String,
+    print: String,
+    title: String,
+    parts: Vec<String>,
+}
+
+/// Read the notes and pages that are new or changed since they were last read, and forget those deleted.
 /// One at a time, so a search in between waits for one part, not for them all.
 fn refresh() -> Result<(), String> {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let all = every_note(&Filter::default())?;
+    let mut all: Vec<Due> = every_note(&Filter::default())?.iter().map(|n| Due { id: n.id.clone(), print: fingerprint(n), title: n.title.clone(), parts: parts(n) }).collect();
+    all.extend(sources::leaves(false)?.iter().map(|l| Due { id: l.short(), print: made_of(&[&l.name, &l.label, &l.text]), title: format!("{}, {}", l.name, l.label), parts: if l.rows { vec![names(&l.text)] } else { cut(&l.text) } }));
     let ids: std::collections::HashSet<&str> = all.iter().map(|n| n.id.as_str()).collect();
     let made: HashMap<String, String> = with_kept(|k| {
         let gone: Vec<String> = k.notes.keys().filter(|i| !ids.contains(i.as_str())).cloned().collect();
@@ -301,7 +335,7 @@ fn refresh() -> Result<(), String> {
         }
         Ok(k.notes.iter().map(|(i, (f, _))| (i.clone(), f.clone())).collect())
     })?;
-    let due: Vec<&Note> = all.iter().filter(|n| made.get(&n.id) != Some(&fingerprint(n))).collect();
+    let due: Vec<&Due> = all.iter().filter(|n| made.get(&n.id) != Some(&n.print)).collect();
     TO_READ.store(due.len() as u64, Ordering::Relaxed);
     READ.store(0, Ordering::Relaxed);
     let mut told = Instant::now();
@@ -312,11 +346,12 @@ fn refresh() -> Result<(), String> {
         if !on() {
             break;
         }
-        let v = parts(n)
+        let v = n
+            .parts
             .iter()
             .map(|p| read(&format!("title: none | text: {}\n{p}", n.title)))
             .collect::<Result<Vec<_>, _>>()?;
-        let made_from = fingerprint(n);
+        let made_from = n.print.clone();
         with_kept(|k| {
             let tx = k.conn.transaction()?;
             tx.execute("DELETE FROM parts WHERE note = ?1", [&n.id])?;
@@ -401,12 +436,12 @@ fn terms(s: &str) -> Vec<String> {
 }
 
 /// How much of `q`'s words each text holds, rare words counting more (BM25), 0 to 1.
-fn by_words(q: &str, texts: &[String]) -> Vec<f32> {
+fn by_words<T: AsRef<str>>(q: &str, texts: &[T]) -> Vec<f32> {
     let want: std::collections::BTreeSet<String> = terms(q).into_iter().collect();
     let docs: Vec<(HashMap<String, f32>, f32)> = texts
         .iter()
         .map(|t| {
-            let all = terms(t);
+            let all = terms(t.as_ref());
             let mut n = HashMap::new();
             for w in &all {
                 if want.contains(w) {
@@ -447,15 +482,30 @@ pub fn near(f: &Filter, most: usize) -> Result<Vec<Near>, String> {
         return Ok(vec![]);
     }
     let all = every_note(f)?;
+    let texts: Vec<(&str, String)> = all.iter().map(|n| (n.id.as_str(), format!("{}\n{}\n{}", n.title, n.answer, n.body))).collect();
+    Ok(closest(q, &texts, most, 1.1)?
+        .into_iter()
+        .map(|(i, best, c)| {
+            let n = all[i].clone();
+            let passage = parts(&n).get(best[0]).map(|p| super::clip(&plain(p), 200)).unwrap_or_default();
+            Near { note: n, passage, closeness: (c * 100.0).round() / 100.0, best }
+        })
+        .collect())
+}
+
+/// Of these (each what it is kept under, and its text), the `most` closest in meaning to `q`,
+/// best first: its place among them, its closest parts, how close. One that holds at least
+/// `enough` of the words asked for (0 to 1) is found whatever its meaning.
+fn closest(q: &str, all: &[(&str, String)], most: usize, enough: f32) -> Result<Vec<(usize, Vec<usize>, f32)>, String> {
     // a very long text searched for: its beginning says what it is about
     let asked = read(&format!("task: search result | query: {}", super::clip(q, 2000)))?;
-    let words = by_words(q, &all.iter().map(|n| format!("{}\n{}\n{}", n.title, n.answer, n.body)).collect::<Vec<_>>());
+    let words = by_words(q, &all.iter().map(|x| x.1.as_str()).collect::<Vec<_>>());
     let mut found: Vec<(usize, Vec<usize>, f32)> = with_kept(|k| {
         Ok(all
             .iter()
             .enumerate()
-            .filter_map(|(i, n)| {
-                let (_, v) = k.notes.get(&n.id)?;
+            .filter_map(|(i, (id, _))| {
+                let (_, v) = k.notes.get(*id)?;
                 let mut by: Vec<(usize, f32)> = v
                     .iter()
                     .enumerate()
@@ -471,17 +521,42 @@ pub fn near(f: &Filter, most: usize) -> Result<Vec<Near>, String> {
     let mean = found.iter().map(|x| x.2).sum::<f32>() / n;
     let spread = (found.iter().map(|x| (x.2 - mean).powi(2)).sum::<f32>() / n).sqrt().max(0.01);
     let score = |x: &(usize, Vec<usize>, f32)| (x.2 - mean) / spread + WORDS_WEIGHT * words[x.0];
-    found.retain(|x| x.2 >= LEAST);
+    found.retain(|x| x.2 >= LEAST || words[x.0] >= enough);
     found.sort_by(|a, b| score(b).total_cmp(&score(a)));
-    Ok(found
-        .into_iter()
-        .take(most)
-        .map(|(i, best, c)| {
-            let n = all[i].clone();
-            let passage = parts(&n).get(best[0]).map(|p| super::clip(&plain(p), 200)).unwrap_or_default();
-            Near { note: n, passage, closeness: (c * 100.0).round() / 100.0, best }
-        })
-        .collect())
+    found.truncate(most);
+    Ok(found)
+}
+
+/// The files' pages closest to what several searches ask, at most `most`, the best first; by
+/// their words where search by meaning is off or has not read them yet. The first search counts
+/// double.
+pub fn pages(searches: &[String], most: usize) -> Result<Vec<Leaf>, String> {
+    pages_among(sources::leaves(true)?, searches, most)
+}
+
+/// [`pages`], of these.
+pub fn pages_among(all: Vec<Leaf>, searches: &[String], most: usize) -> Result<Vec<Leaf>, String> {
+    if all.is_empty() {
+        return Ok(vec![]);
+    }
+    let ids: Vec<String> = all.iter().map(Leaf::short).collect();
+    let texts: Vec<(&str, String)> = all.iter().zip(&ids).map(|(l, id)| (id.as_str(), format!("{}\n{}\n{}", l.name, l.label, l.text))).collect();
+    let mut score = vec![0f32; all.len()];
+    for (i, q) in searches.iter().enumerate() {
+        let near: Vec<usize> = if on() && have_model() { closest(q, &texts, most, 0.4)?.into_iter().map(|x| x.0).collect() } else { vec![] };
+        // by their words: those not read by meaning yet, or all when none was close
+        let read = if near.is_empty() { vec![false; all.len()] } else { with_kept(|k| Ok(texts.iter().map(|(id, _)| k.notes.contains_key(*id)).collect()))? };
+        let words = by_words(q, &texts.iter().map(|x| x.1.as_str()).collect::<Vec<_>>());
+        let mut rest: Vec<usize> = (0..all.len()).filter(|i| !read[*i] && words[*i] > 0.0).collect();
+        rest.sort_by(|a, b| words[*b].total_cmp(&words[*a]));
+        // two lists of equal weight: neither can push the other out
+        for (place, x) in near.into_iter().enumerate().chain(rest.into_iter().take(most).enumerate()) {
+            score[x] += (if i == 0 { 2.0 } else { 1.0 }) / (place as f32 + 3.0);
+        }
+    }
+    let mut by: Vec<usize> = (0..all.len()).filter(|i| score[*i] > 0.0).collect();
+    by.sort_by(|a, b| score[*b].total_cmp(&score[*a]));
+    Ok(by.into_iter().take(most).map(|i| all[i].clone()).collect())
 }
 
 /// The notes that share words with `q`, the most first: what there is while search by meaning is
@@ -532,7 +607,7 @@ pub fn gather(searches: &[String], f: &Filter, most: usize) -> Result<Vec<(Note,
         .into_iter()
         .take(most)
         .map(|(n, _)| {
-            let whole = [n.note.answer.trim(), n.note.body.trim()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join("\n");
+            let whole = whole(&n.note);
             if whole.chars().count() <= WHOLE {
                 return (n.note, whole);
             }
@@ -746,7 +821,7 @@ pub async fn follow() {
     catch_up();
     loop {
         match changes.recv().await {
-            Ok("notes" | "all") | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Ok("notes" | "sources" | "all") | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
             Ok(_) => continue,
             Err(_) => return,
         }
@@ -845,6 +920,11 @@ mod tests {
     }
 
     #[test]
+    fn the_rows_of_a_sheet_are_known_by_their_names_not_their_numbers() {
+        assert_eq!(names("Country Name: Malawi, 1990: 9,6\nCountry Name: Malaysia, 2020: 33889558"), "Country Name Malawi Malaysia");
+    }
+
+    #[test]
     fn a_note_changed_is_read_again_and_one_deleted_is_never_found() {
         let _g = fresh();
         let n = note(json!({ "title": "Garage rules", "body": "Park the vehicle inside." }));
@@ -870,6 +950,19 @@ mod tests {
         refresh().unwrap();
         let of = |for_assistant| near(&Filter { q: "vehicle".into(), for_assistant, ..Default::default() }, 8).unwrap().len();
         assert_eq!((of(false), of(true)), (1, 0));
+    }
+
+    #[test]
+    fn a_file_just_added_is_found_by_its_words_before_it_is_read_by_meaning() {
+        let _g = fresh();
+        sources::tests::put("old.txt", b"The vehicle stands in the yard.");
+        turn_on();
+        refresh().unwrap();
+        sources::tests::put("new.txt", b"The car wash opens on Fridays.");
+        let found = pages(&["when does the car wash open".into()], 8).unwrap();
+        assert_eq!(found.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["old.txt", "new.txt"]);
+        // and is not pushed out by as many close ones as fit
+        assert_eq!(pages(&["when does the car wash open".into()], 2).unwrap().len(), 2);
     }
 
     #[test]

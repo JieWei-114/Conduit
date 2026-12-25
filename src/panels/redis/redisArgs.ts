@@ -48,13 +48,6 @@ export function splitArgs(line: string): { args: string[] } | { error: string } 
   return { args: out };
 }
 
-/** `line`'s arguments; a line `splitArgs` refuses throws its reason. */
-export function tokenize(line: string): string[] {
-  const r = splitArgs(line);
-  if ('error' in r) throw new Error(r.error);
-  return r.args;
-}
-
 /** What a batch acts on, for its confirmation: `target` (host, port and database), or the whole
  *  server when a command there ignores the database (FLUSHALL empties every one of them). */
 export function scopeOf(target: string, argvs: string[][]): string {

@@ -20,6 +20,25 @@ import {
 } from 'react';
 import { LongValue } from './LongValue';
 
+/** For a list of pages that becomes a sideways row on a narrow window: the picked one is brought
+ *  into view, when it changes and when the row appears. */
+export function useActiveInView(picked: string) {
+  const list = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const row = list.current;
+    if (!row) return;
+    const show = () => {
+      const on = row.querySelector<HTMLElement>('.navitem.active');
+      if (on && row.scrollWidth > row.clientWidth) row.scrollLeft = on.offsetLeft - row.offsetLeft - (row.clientWidth - on.offsetWidth) / 2;
+    };
+    show();
+    const seen = new ResizeObserver(show);
+    seen.observe(row);
+    return () => seen.disconnect();
+  }, [picked]);
+  return list;
+}
+
 export function PanelHead({
   title,
   tagline,

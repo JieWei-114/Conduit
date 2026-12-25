@@ -323,41 +323,16 @@ fn codex_trust_is_written_for_conduits_hooks_and_follows_the_owners_when_they_mo
 }
 
 #[test]
-fn the_rules_block_is_added_once_shown_first_and_removed_leaving_the_file() {
-    let t = t();
-    let proj = t.home.join("proj");
-    std::fs::create_dir_all(&proj).unwrap();
-    std::fs::write(proj.join("AGENTS.md"), "# Team\n").unwrap();
-    let f = rules::file_for("codex", &proj).unwrap();
-    let s = rules::state(&f);
-    assert!(!s.has && !s.creates && s.adds == rules::block());
-    write_rules(&f, true, &t.backups).unwrap();
-    assert!(write_rules(&f, true, &t.backups).unwrap().is_none(), "added twice");
-    assert!(rules::state(&f).has);
-    write_rules(&f, false, &t.backups).unwrap();
-    assert_eq!(std::fs::read_to_string(&f).unwrap(), "# Team\n");
-    // a Cursor rule Conduit makes goes whole
-    let m = rules::file_for("cursor", &proj).unwrap();
-    assert!(rules::state(&m).creates);
-    write_rules(&m, true, &t.backups).unwrap();
-    assert!(std::fs::read_to_string(&m).unwrap().contains("alwaysApply: true"));
-    write_rules(&m, false, &t.backups).unwrap();
-    assert!(!m.exists());
-    assert!(rules::file_for("claude-desktop", &proj).is_none());
-}
-
-#[test]
-fn the_routes_need_the_windows_session_key_and_no_assistant_tool_reaches_them() {
-    for path in ["/api/clients", "/api/clients/connect", "/api/clients/remove", "/api/clients/rules"] {
-        assert!(crate::server::needs_session(path), "{path}");
-    }
-    // the assistant's side (its MCP tools and endpoint) never writes a client's settings
+fn no_assistant_tool_reaches_what_sets_up_or_switches_the_clients() {
+    // the assistant's side (its MCP tools and endpoint) never writes a client's settings, nor
+    // switches or checks Claude Code's servers; a program without the window's key is refused
+    // these routes with all the others (e2e/security.test.mjs)
     fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
         for e in std::fs::read_dir(dir).unwrap().flatten() {
             let p = e.path();
             if p.is_dir() {
                 sources(&p, out);
-            } else if p.extension().is_some_and(|x| x == "rs") {
+            } else if p.extension().is_some_and(|x| x == "rs" || x == "json") {
                 out.push((p.display().to_string(), std::fs::read_to_string(&p).unwrap()));
             }
         }
@@ -366,7 +341,7 @@ fn the_routes_need_the_windows_session_key_and_no_assistant_tool_reaches_them() 
     sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server/ai/mcp"), &mut all);
     assert!(all.len() > 5);
     for (file, text) in all {
-        for used in ["clients::", "/api/clients"] {
+        for used in ["clients::", "/api/clients", "claude::check", "claude::write", "check_route", "/api/claude"] {
             assert!(!text.contains(used), "{file} uses {used}");
         }
     }

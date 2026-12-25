@@ -143,10 +143,13 @@ describe('AI: prepare, send, read', () => {
     assert.ok(both.every((b) => b.json?.id));
     await page.waitForTimeout(1500);
     await reveal(http());
-    await http().getByText('Prepared by the AI assistant: twin two').waitFor().catch(() => {});
     // each its own tab, both still the assistant's (neither sent yet)
-    const labels = await page.locator('[role="tab"]').allTextContents();
-    assert.ok(labels.filter((l) => l.startsWith('AI · GET')).length >= 2, labels.join(' | '));
+    const notes = [];
+    for (const tab of await http().getByRole('tab', { name: /^AI · GET/ }).all()) {
+      await tab.click();
+      notes.push(await http().getByText(/Prepared by the AI assistant: /).first().textContent());
+    }
+    for (const n of ['twin one', 'twin two']) assert.ok(notes.some((t) => t.includes(n)), notes.join(' | '));
   });
 
   it('keeps a tab the assistant is waiting on marked after a reload, and a sent one as the user’s', async () => {

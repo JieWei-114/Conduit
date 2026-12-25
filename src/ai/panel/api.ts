@@ -106,6 +106,34 @@ export interface NearNote extends Note {
   closeness: number;
 }
 
+/** A file Conduit keeps and reads (or a web page). */
+export interface Source {
+  id: number;
+  /** its short number, F3 */
+  ref: string;
+  name: string;
+  kind: string;
+  size: number;
+  addedAt: string;
+  state: 'reading' | 'ready' | 'error';
+  error: string;
+  pages: number;
+  read: number;
+  /** pages read from a picture */
+  seen: number;
+  hidden: boolean;
+  /** a web page's address */
+  url: string;
+  /** in the user's knowledge; else one chat's in Slave, and not found by Ask */
+  shared: boolean;
+}
+export interface SourcePage {
+  n: number;
+  label: string;
+  begins: string;
+  seen: boolean;
+}
+
 /** Search by meaning: how it stands. Sizes in bytes, the rest in notes. */
 export interface Meaning {
   supported: boolean;
@@ -192,14 +220,48 @@ export const closed = (s: Status) => s === 'done' || s === 'wont_do';
 
 /** Call the panel's backend: its value, or an Error saying why not. */
 export async function call<T>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  return answered<T>({
+    method,
+    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
+  }, path);
+}
+
+/** Give Conduit a file to keep and read; `had`: it has the very same one already. */
+export const sendFile = (f: File) => answered<{ had: boolean; file: Source }>({ method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: f }, `/sources?name=${encodeURIComponent(f.name)}`);
+
+/** A definition in the user's code. */
+export interface CodeDef {
+  name: string;
+  kind: string;
+  /** file:line */
+  at: string;
+  head: string;
+  doc?: string | null;
+  test?: boolean | null;
+  usedBy?: { name: string; at: string; test?: boolean | null }[];
+  usedByAll?: number;
+  uses?: { name: string; at: string; test?: boolean | null }[];
+}
+export interface CodeFolder {
+  path: string;
+  name: string;
+  files: number;
+  lines: number;
+  definitions: number;
+  cut: boolean;
+  error: string | null;
+}
+/** The code map's own routes, answered as the panel's are. */
+export const callCode = <T,>(method: string, path: string, body?: unknown) =>
+  answered<T>({ method, headers: body === undefined ? undefined : { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }, path, '/api/code');
+
+/** What a route answers (`{ ok, value }`), or its error in words. */
+export async function answered<T>(how: RequestInit, path: string, base = '/api/ai-panel'): Promise<T> {
   let r: Response;
   try {
-    r = await fetch(`/api/ai-panel${path}`, {
-      method,
-      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal,
-    });
+    r = await fetch(`${base}${path}`, how);
   } catch (e) {
     throw new Error(`Conduit's server did not answer (${(e as Error).message || e})`);
   }

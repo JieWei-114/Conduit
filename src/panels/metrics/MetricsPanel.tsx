@@ -198,6 +198,8 @@ export default function MetricsPanel() {
     if (src.kind === 'prometheus') {
       // a query of `1` says whether the URL is a Prometheus server that answers
       const run = ++seq.current;
+      // now, not when it answers: a query may be typed meanwhile
+      setConnection((n) => n + 1);
       setConnecting(true);
       const r = await post('/api/metrics/query', { source: src, query: '1' });
       setConnecting(false);
@@ -206,7 +208,6 @@ export default function MetricsPanel() {
         setError(r.error);
         return;
       }
-      setConnection((n) => n + 1);
       setRunning(src);
       return;
     }

@@ -187,6 +187,7 @@ mod tests {
     fn a_file_conduit_made_goes_when_its_block_does_and_a_cursor_rule_has_its_frontmatter() {
         let p = Path::new("/p/AGENTS.md");
         assert_eq!(removed(p, &added(p, "").unwrap()).unwrap(), None);
+        assert!(file_for("claude-desktop", Path::new("/p")).is_none());
         let m = Path::new("/p/.cursor/rules/conduit.mdc");
         let made = added(m, "").unwrap();
         assert!(made.starts_with("---\n") && made.contains("alwaysApply: true"));

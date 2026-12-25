@@ -1,7 +1,7 @@
 import { onOpenItem } from '../../lib/nav';
 import { MAX_RANDOM, opensslFor, randomText, sizeProblem, type RandomFormat } from './random';
 import { useEffect, useState } from 'react';
-import { Empty, LongField, PanelBoundary, PanelHead } from '../../components/ui';
+import { Empty, LongField, PanelBoundary, PanelHead, useActiveInView } from '../../components/ui';
 import { CopyButton } from '../../components/AttemptLog';
 import { useExample } from '../../hooks/useExample';
 import RecipeEditor from './RecipeEditor';
@@ -128,6 +128,7 @@ export default function UtilsPanel() {
       return 'recipe';
     }
   });
+  const navlist = useActiveInView(sel);
   const setSel = (t: Tool) => {
     setSelState(t);
     try {
@@ -234,7 +235,7 @@ export default function UtilsPanel() {
 
   return (
     <div className="navlay">
-      <div className="navlist">
+      <div className="navlist" ref={navlist}>
         {NAV.map((n) => [
           n.group && (
             <div key={`g-${n.group}`} className="navlist-label">

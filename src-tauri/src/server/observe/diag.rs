@@ -198,6 +198,11 @@ async fn tls(Json(req): Json<TlsReq>) -> Json<Value> {
     }
 }
 
+/// The certificate `host` serves, read as the TLS check does.
+pub async fn certificate(host: &str, port: u16) -> Value {
+    tls(Json(TlsReq { host: Some(host.into()), port: Some(port) })).await.0
+}
+
 /// Where a TLS check stopped, and the cause chain.
 type TlsFailure = (&'static str, Vec<String>);
 
@@ -1103,5 +1108,6 @@ mod tests {
         let errors = HashMap::new();
         assert!(dns_verdict(true, false, &errors).0);
         assert!(dns_verdict(false, true, &errors).0);
+        assert!(!dns_verdict(false, false, &errors).0);
     }
 }

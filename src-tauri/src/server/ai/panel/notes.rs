@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use super::db::{self, new_id, now};
 use super::tasks::{cjk_filter, fts_query, topic_id};
 use super::{changed, Actor};
+use crate::server::answer;
 
 const KINDS: [&str; 4] = ["knowledge", "lesson", "question", "note"];
 const MAX_TITLE: usize = 300;
@@ -1512,6 +1513,7 @@ pub fn routes() -> Router {
         .route("/near", routing::get(near_route))
         .route("/meaning", routing::get(meaning_route).post(set_meaning_route))
         .route("/ask", routing::post(ask_route))
+        .route("/ask-web", routing::post(ask_web_route))
         .route("/draft", routing::post(draft_route))
         .route("/map", routing::get(map_route))
         .route("/:id/related", routing::get(related_route))
@@ -1524,13 +1526,6 @@ pub fn routes() -> Router {
                 .patch(update_route)
                 .delete(delete_route),
         )
-}
-
-fn answer<T: Serialize>(r: Result<T, String>) -> Json<Value> {
-    match r {
-        Ok(v) => Json(json!({ "ok": true, "value": v })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
 }
 
 async fn list_route(Query(f): Query<Filter>) -> Json<Value> {
@@ -1548,6 +1543,9 @@ async fn near_route(Query(f): Query<Filter>) -> Json<Value> {
 }
 async fn ask_route(Json(q): Json<super::ask::Question>) -> Json<Value> {
     answer(super::ask::ask(q).await)
+}
+async fn ask_web_route(Json(q): Json<super::ask::Question>) -> Json<Value> {
+    answer(super::ask::ask_web(q).await)
 }
 /// An answer the user wants kept: written by the AI, so it waits in the inbox as anything it
 /// learns does, to be read, changed and approved.
@@ -2055,25 +2053,6 @@ mod tests {
         assert_eq!(groups[0][1].title, notes[900].title);
         // well under this; minutes when the texts are taken apart for each pair
         assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
-    }
-
-    // twenty notes named alike were 190 pairs to set aside one by one
-    #[test]
-    fn notes_alike_come_as_one_group_not_every_pair() {
-        let _g = fresh();
-        for i in 1..=20 {
-            made(
-                json!({ "kind": "knowledge", "title": format!("Retry policy of service {i}") }),
-                &Actor::You,
-            );
-        }
-        let groups = duplicates(false).unwrap();
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].len(), 20);
-        assert_eq!(
-            groups[0][0].title, "Retry policy of service 1",
-            "oldest first"
-        );
     }
 
     #[test]

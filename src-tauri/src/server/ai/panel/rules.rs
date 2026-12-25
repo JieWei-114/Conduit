@@ -5,12 +5,17 @@
 
 use axum::{extract::Path, routing, Json, Router};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::changed;
 use super::db::{self, new_id, now};
+use crate::server::answer;
+
+pub const ENGINES: &str = "web.engines";
+pub const HOW: &str = "web.how";
+pub const SEARXNG: &str = "web.searxng";
 
 /// Each setting, its default, and what it means. Kept here so the window and the checks agree.
 pub const SETTINGS: &[(&str, &str, &str)] = &[
@@ -20,6 +25,7 @@ pub const SETTINGS: &[(&str, &str, &str)] = &[
         "every tool answers that the user paused the assistant",
     ),
     ("tools.disabled", "[]", "tools switched off"),
+    ("code.folders", "[]", "folders of code the assistant may look things up in"),
     (
         "tasks.aiMayEditDefault",
         "true",
@@ -40,6 +46,18 @@ pub const SETTINGS: &[(&str, &str, &str)] = &[
         "\"claude\"",
         "whose AI answers a question asked of the notes",
     ),
+    (
+        ENGINES,
+        "[\"exa\",\"firecrawl\"]",
+        "the search engines the web is searched with, the first one first",
+    ),
+    (
+        HOW,
+        "\"two\"",
+        "whether they are asked one after the other, two at once, or all together",
+    ),
+    (SEARXNG, "\"\"", "where the user runs SearXNG; empty: nowhere"),
+    ("media.monthLimit", "10", "US dollars a month pictures and video may cost"),
     (
         "usage.callsPerMinute",
         "30",
@@ -97,6 +115,11 @@ pub fn value(key: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// What a setting that is a name may be.
+fn names(key: &str) -> &'static [&'static str] {
+    if key == HOW { &["one", "two", "all"] } else { super::ask::WRITERS }
+}
+
 /// Set some settings; each must be a known one of the right kind.
 pub fn set(change: &Map<String, Value>) -> Result<Value, String> {
     for (k, v) in change {
@@ -109,8 +132,8 @@ pub fn set(change: &Map<String, Value>) -> Result<Value, String> {
             // every number setting counts something whole (calls, KB, days)
             (Value::Number(_), Value::Number(n)) => n.as_u64().is_some(),
             (Value::Array(_), Value::Array(a)) => a.iter().all(Value::is_string),
-            // the one setting that is a name
-            (Value::String(_), Value::String(s)) => super::ask::WRITERS.contains(&s.as_str()),
+            (Value::String(_), Value::String(s)) if k == SEARXNG => s.is_empty() || url::Url::parse(s).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host()),
+            (Value::String(_), Value::String(s)) => names(k).contains(&s.as_str()),
             _ => false,
         };
         if !fits {
@@ -119,7 +142,8 @@ pub fn set(change: &Map<String, Value>) -> Result<Value, String> {
                 match want {
                     Value::Bool(_) => "yes or no",
                     Value::Number(_) => "whole number of 0 or more",
-                    Value::String(_) => "name: claude or codex",
+                    Value::String(_) if k == SEARXNG => "web address, like http://localhost:8080",
+                    Value::String(_) => return Err(format!("{k} takes one of: {}", names(k).join(", "))),
                     _ => "list of names",
                 }
             ));
@@ -449,13 +473,6 @@ pub fn routes() -> Router {
         .route("/tokens", routing::get(tokens_route).post(make_token_route))
         .route("/tokens/:id/revoke", routing::post(revoke_route))
         .route("/tokens/:id/replace", routing::post(replace_route))
-}
-
-fn answer<T: Serialize>(r: Result<T, String>) -> Json<Value> {
-    match r {
-        Ok(v) => Json(json!({ "ok": true, "value": v })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
 }
 
 async fn get_route() -> Json<Value> {

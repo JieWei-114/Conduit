@@ -11,6 +11,7 @@ use serde_json::{json, Map, Value};
 
 use super::changed;
 use super::db::{self, new_id, now};
+use crate::server::answer;
 
 /// How long a deleted note or task can be restored.
 pub const KEEP_DAYS: i64 = 30;
@@ -394,13 +395,6 @@ pub fn routes() -> Router {
     Router::new()
         .route("/", routing::get(list_route))
         .route("/:id/restore", routing::post(restore_route))
-}
-
-fn answer<T: Serialize>(r: Result<T, String>) -> Json<Value> {
-    match r {
-        Ok(v) => Json(json!({ "ok": true, "value": v })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
 }
 async fn list_route() -> Json<Value> {
     answer(list())

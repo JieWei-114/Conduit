@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use super::changed;
 use super::db::{self, new_id, now};
+use crate::server::answer;
 
 const MAX_TEXT: usize = 40_000;
 
@@ -339,6 +340,10 @@ pub fn save_skill(id: Option<&str>, d: &SkillDraft) -> Result<Skill, String> {
             )?;
         }
         if let Some(v) = &d.body {
+            let old: String = c.query_row("SELECT body FROM skills WHERE id = ?1", [&id], |r| r.get(0))?;
+            if &old != v {
+                super::evolve::keep_version(c, &id, &old)?;
+            }
             c.execute("UPDATE skills SET body = ?1 WHERE id = ?2", params![v, id])?;
         }
         c.execute(
@@ -497,13 +502,6 @@ pub fn routes() -> Router {
         )
         .route("/:id", routing::patch(update_route).delete(delete_route))
         .route("/:id/claude", routing::get(claude_route))
-}
-
-fn answer<T: Serialize>(r: Result<T, String>) -> Json<Value> {
-    match r {
-        Ok(v) => Json(json!({ "ok": true, "value": v })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
 }
 
 async fn list_route() -> Json<Value> {

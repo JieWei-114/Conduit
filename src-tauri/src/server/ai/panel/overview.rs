@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use super::db::{self, now};
 use super::{changed, Actor};
+use crate::server::answer;
 
 /// Open work whose due day (`?1` is today) has gone by, and that the user has not put off with
 /// "Still on it" (snoozed until today or later).
@@ -214,13 +215,6 @@ pub fn routes() -> Router {
         .route("/status", routing::get(status_route))
         .route("/summaries", routing::get(versions_route).post(write_route))
         .route("/summaries/:id", routing::delete(delete_route))
-}
-
-fn answer<T: Serialize>(r: Result<T, String>) -> Json<Value> {
-    match r {
-        Ok(v) => Json(json!({ "ok": true, "value": v })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
 }
 
 /// The status as the window shows it: each task's next step rather than its whole handoff.

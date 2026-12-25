@@ -203,7 +203,7 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
               }}
             >
               <input aria-label={`New ${kind.one}`} placeholder={kind.placeholder} value={newTitle} onChange={(e) => setNewTitle(e.target.value)} />
-              <input aria-label="Its topic" className="notes-new-topic" list="notes-new-topics" placeholder="Topic (optional)" value={newTopic} onChange={(e) => setNewTopic(e.target.value)} />
+              <input aria-label="Its topic" className="notes-new-topic" list="notes-new-topics" placeholder="Topic" value={newTopic} onChange={(e) => setNewTopic(e.target.value)} />
               <datalist id="notes-new-topics">
                 {topics.map((t) => (
                   <option key={t.name} value={t.name} />

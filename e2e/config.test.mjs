@@ -4,9 +4,8 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { launchBrowser, startConduit, tempDir } from './lib/conduit.mjs';
+import { launchBrowser, shot, startConduit, tempDir } from './lib/conduit.mjs';
 
 const dir = tempDir('conduit-e2e-config');
 const staging = join(dir, '.env.staging');
@@ -82,7 +81,7 @@ describe('Config', () => {
     await table().locator('th', { hasText: /^data\.NAME$/ }).waitFor({ timeout: 10000 });
     await table().getByText('web', { exact: true }).waitFor();
     assert.ok(!(await table().textContent()).includes('cm-secret-tok'));
-    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-config.png') });
+    await shot(page, 'conduit-e2e-config');
   });
 
   it('shows two sources line by line, secrets masked', async () => {

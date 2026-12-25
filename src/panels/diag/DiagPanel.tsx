@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { PUT_BACK, REPLACED, reportAiResult, useAiHeld, useAiPrepare, type AiTag } from '../../ai/assistant';
 import { AiNote } from '../../ai/AiNote';
-import { Empty, LongField, PanelHead } from '../../components/ui';
+import { Empty, LongField, PanelHead, useActiveInView } from '../../components/ui';
 import { OutcomeView, type Outcome } from '../../components/AttemptLog';
 import { downloadJson } from '../../lib/share';
 import { plural } from '../../lib/text';
@@ -144,6 +144,7 @@ const DEF: Persisted = { tcpHost: '', tcpPort: '', tlsHost: '', tlsPort: '443', 
 
 export default function DiagPanel() {
   const [sel, setSel] = useState<Tool>('tcp');
+  const navlist = useActiveInView(sel);
   const [f, setF] = useState<Persisted>(() => ({ ...DEF, ...loadJson(LS, {}) }));
   const set = <K extends keyof Persisted>(k: K, v: Persisted[K]) => setF((s) => ({ ...s, [k]: v }));
   useEffect(() => localStorage.setItem(LS, JSON.stringify(f)), [f]);
@@ -375,7 +376,7 @@ export default function DiagPanel() {
 
   return (
     <div className="navlay" ref={root}>
-      <div className="navlist">
+      <div className="navlist" ref={navlist}>
         <div className="navlist-label">Network checks</div>
         {NAV.map((n) => (
           <button

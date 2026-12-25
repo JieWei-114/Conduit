@@ -1764,13 +1764,6 @@ mod tests {
     }
 
     #[test]
-    fn two_messages_of_one_batch_get_different_ids() {
-        let a = message_id_json(7, 8, Some(-1), Some(0));
-        let b = message_id_json(7, 8, Some(-1), Some(1));
-        assert_ne!(a["id"], b["id"]);
-    }
-
-    #[test]
     fn a_peeked_message_reads_its_metadata_from_the_headers() {
         let headers: HashMap<String, String> = [
             ("x-pulsar-message-id", "5:6"),

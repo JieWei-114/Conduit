@@ -2,6 +2,10 @@ import { useEffect, useState } from 'react';
 import OverviewPage from './OverviewPage';
 import TasksPage from './TasksPage';
 import NotesPage from './NotesPage';
+import SourcesPage from './SourcesPage';
+import WebPage from './WebPage';
+import CodePage from './CodePage';
+import MediaPage from './MediaPage';
 import RecycleBinPage from './RecycleBinPage';
 import InboxPage from './InboxPage';
 import AgentsPage, { Skills } from './AgentsPage';
@@ -13,13 +17,17 @@ import ClaudePage from './ClaudePage';
 import { OPEN_AI_PAGE, call } from './api';
 import { useLoad } from './ui';
 
-type Page = 'overview' | 'inbox' | 'tasks' | 'notes' | 'bin' | 'skills' | 'agents' | 'rules' | 'claude' | 'sessions' | 'activity' | 'connect';
+type Page = 'overview' | 'inbox' | 'tasks' | 'notes' | 'sources' | 'web' | 'code' | 'media' | 'bin' | 'skills' | 'agents' | 'rules' | 'claude' | 'sessions' | 'activity' | 'connect';
 /** The pages in the order they are used: the work, how the assistant works, what it did. */
 export const AI_PAGES: { id: Page; label: string; title: string; group: string }[] = [
   { id: 'overview', label: 'Overview', title: 'Where things stand, and summaries of recent work', group: 'Work' },
   { id: 'inbox', label: 'Inbox', title: 'What the assistant asks you, and what waits for your yes', group: 'Work' },
   { id: 'tasks', label: 'Tasks', title: 'Work by topic: status, priority, due date, steps, sub-tasks, and how it was solved', group: 'Work' },
   { id: 'notes', label: 'Notes', title: 'Knowledge, lessons, questions and notes, by topic', group: 'Work' },
+  { id: 'sources', label: 'Sources', title: 'Your files and the web pages you kept: read on this Mac, and answered from in Ask, with the page', group: 'Work' },
+  { id: 'web', label: 'Web', title: 'Search and read the web, keep a site, and see what your assistants looked up', group: 'Work' },
+  { id: 'code', label: 'Code', title: 'A map of your code: find a function by name or by what it does, and what uses it', group: 'Work' },
+  { id: 'media', label: 'Pictures', title: 'Pictures and video, made by OpenAI or Google with your own key: the price is shown first', group: 'Work' },
   { id: 'bin', label: 'Recycle bin', title: 'Notes and tasks deleted in the last 30 days, each with why it went: restore one with its number', group: 'Work' },
   { id: 'skills', label: 'Skills', title: 'Procedures for a kind of work, followed by every session and called as prompts', group: 'How it works' },
   { id: 'agents', label: 'Agents', title: 'Specialists you name, with their steps, standards and skills', group: 'How it works' },
@@ -110,12 +118,16 @@ export default function AiPanel() {
           </optgroup>
         ))}
       </select>
-      <div className={`navcontent ${['tasks', 'notes', 'skills', 'agents', 'sessions'].includes(page) ? 'navcontent-wide' : ''}`}>
+      <div className={`navcontent ${['tasks', 'notes', 'sources', 'skills', 'agents', 'sessions'].includes(page) ? 'navcontent-wide' : ''}`}>
         <div className="navcontent-inner">
           {page === 'overview' && <OverviewPage />}
           {page === 'tasks' && <TasksPage focus={focus} show={show} />}
           {page === 'inbox' && <InboxPage />}
           {page === 'notes' && <NotesPage focus={focus} />}
+          {page === 'sources' && <SourcesPage focus={focus} />}
+          {page === 'web' && <WebPage focus={focus} />}
+          {page === 'code' && <CodePage />}
+          {page === 'media' && <MediaPage />}
           {page === 'bin' && <RecycleBinPage />}
           {page === 'skills' && <Skills focus={focus} />}
           {page === 'agents' && <AgentsPage focus={focus} />}

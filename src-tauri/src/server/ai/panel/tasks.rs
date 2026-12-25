@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use super::db::{self, new_id, now};
 use super::{changed, inbox, Actor};
+use crate::server::answer;
 
 const STATUSES: &[&str] = &["open", "in_progress", "blocked", "done", "wont_do"];
 const MAX_TITLE: usize = 300;
@@ -1951,7 +1952,6 @@ pub fn routes() -> Router {
         .route("/attention", routing::get(attention_route))
         .route("/topics/rename", routing::post(rename_topic_route))
         .route("/topics/delete", routing::post(delete_topic_route))
-        .route("/trim-history", routing::post(trim_route))
         .route(
             "/:id",
             routing::get(get_route)
@@ -1963,13 +1963,6 @@ pub fn routes() -> Router {
             routing::get(history_route).delete(delete_history_route),
         )
         .route("/:id/handoffs", routing::get(handoffs_route))
-}
-
-fn answer<T: Serialize>(r: Result<T, String>) -> Json<Value> {
-    match r {
-        Ok(v) => Json(json!({ "ok": true, "value": v })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
 }
 
 async fn list_route(Query(f): Query<Filter>) -> Json<Value> {
@@ -2049,14 +2042,6 @@ struct Named {
 }
 async fn delete_topic_route(Json(r): Json<Named>) -> Json<Value> {
     answer(delete_topic(&r.name))
-}
-
-#[derive(Deserialize)]
-struct Trim {
-    days: i64,
-}
-async fn trim_route(Json(t): Json<Trim>) -> Json<Value> {
-    answer(trim_history(t.days).map(|n| json!({ "deleted": n })))
 }
 
 #[cfg(test)]

@@ -285,7 +285,10 @@ export function CallList({ calls, onDelete }: { calls: Call[]; onDelete?: (id: n
       {calls.map((c) => (
         <li key={c.id} className={c.ok ? '' : 'call-failed'}>
           <button type="button" className="call-row" aria-expanded={open === c.id} onClick={() => setOpen(open === c.id ? null : c.id)}>
-            <span className="mono faint call-at">{new Date(c.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>
+            <span className="mono faint call-at" title={new Date(c.at).toLocaleString()}>
+              {new Date(c.at).toDateString() !== new Date().toDateString() && `${new Date(c.at).toLocaleDateString([], { month: 'short', day: 'numeric' })} `}
+              {new Date(c.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+            </span>
             <span className="mono call-tool">{c.tool}</span>
             <span className={`call-summary ${c.ok ? '' : 'text-bad'}`}>{c.summary}</span>
             <span className="faint call-cost">

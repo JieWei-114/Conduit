@@ -5,9 +5,8 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { launchBrowser, startConduit } from './lib/conduit.mjs';
+import { launchBrowser, shot, startConduit, until } from './lib/conduit.mjs';
 
 let c;
 let browser;
@@ -130,9 +129,9 @@ describe('Tasks', () => {
     const before = await h.locator('li').count();
     await h.locator('li').first().getByRole('button', { name: 'Delete this entry' }).click();
     await page.waitForFunction((n) => document.querySelectorAll('.task-history-list li').length === n - 1, before);
-    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-tasks.png') });
+    await shot(page, 'conduit-e2e-tasks');
     await page.getByRole('button', { name: 'Dark', exact: true }).click();
-    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-tasks-dark.png') });
+    await shot(page, 'conduit-e2e-tasks-dark');
     await page.getByRole('button', { name: 'Auto', exact: true }).click();
   });
 
@@ -145,20 +144,11 @@ describe('Tasks', () => {
     await detail().getByLabel('Title').waitFor();
     const wide = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
     assert.equal(wide, false, 'the page scrolls sideways');
-    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-tasks-phone.png'), fullPage: true });
+    await shot(page, 'conduit-e2e-tasks-phone', { fullPage: true });
     await page.setViewportSize({ width: 1280, height: 800 });
     assert.deepEqual(page.errors, []);
   });
 });
-
-/** Wait until `ok()` holds (a save lands after the field is left). */
-async function waitFor(ok, timeout = 5000) {
-  const end = Date.now() + timeout;
-  while (!(await ok())) {
-    if (Date.now() > end) throw new Error('it did not come to hold');
-    await new Promise((r) => setTimeout(r, 100));
-  }
-}
 
 // on a phone the pages are one menu (the list would scroll sideways out of sight)
 const nav = async (name) => {
@@ -179,6 +169,11 @@ describe('Inbox', () => {
       const it = inboxItem('Which environment first?');
       await shows(it, panel());
       await it.getByText('waiting on you').waitFor();
+      // the count's hidden words, past the edge of the panels' row, made every page wider than the window
+      const size = page.viewportSize();
+      await page.setViewportSize({ width: 1180, height: 860 });
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 1180);
+      await page.setViewportSize(size);
       // the recommended option comes picked; the person picks the other
       assert.equal(await it.getByRole('radio', { name: /staging/ }).isChecked(), true);
       await it.getByRole('radio', { name: /production/ }).check();
@@ -376,7 +371,7 @@ describe('Notes by kind', () => {
     const kept = (await c.api('/api/ai-panel/notes?kind=knowledge&topic=Billing%20filter')).json.value;
     assert.equal(kept.length, 3);
     await panel().getByLabel('Sort').selectOption('title');
-    await waitFor(async () => (await panel().locator('.task-row .task-row-title').first().textContent()).includes('Billing closes'));
+    await until(async () => (await panel().locator('.task-row .task-row-title').first().textContent()).includes('Billing closes'));
     // hidden from the assistant: there for the person, not for it
     await row('Billing uses the ledger').locator('.task-row-main').click();
     await detail().getByLabel('Hide it from the AI assistant').check();
@@ -394,14 +389,14 @@ describe('Notes by kind', () => {
     await panel().getByLabel('Sort').selectOption('newest');
   });
 
-  it('keeps search by meaning off, and its model not downloaded, until the user turns it on', async () => {
+  it('keeps search by meaning off, and its model not downloaded, until the user turns it on', async (t) => {
     const m = (await c.api('/api/ai-panel/notes/meaning')).json.value;
     assert.deepEqual([m.state, m.got], ['off', 0]);
     assert.deepEqual((await c.api('/api/ai-panel/notes/near?q=ledger')).json.value, []);
     assert.equal((await c.mcp('note_list', { q: 'ledger' })).json.near, undefined);
     assert.equal(existsSync(join(c.dir, 'models')), false);
     // offered where this Mac can run it, with what it costs
-    if (!m.supported) return;
+    if (!m.supported) return t.skip('NOT VERIFIED: the offer (this Mac cannot run the model)');
     await panel().getByLabel('Find notes').fill('nothing says this');
     assert.match(await panel().locator('.notes-meaning-offer').textContent(), /Downloads a \d+ MB model once/);
     await panel().getByLabel('Find notes').fill('');
@@ -420,7 +415,7 @@ describe('Notes by kind', () => {
     await panel().getByRole('button', { name: 'Rename or merge' }).click();
     await panel().getByLabel("Topic's new name").fill('Shards');
     await panel().getByRole('button', { name: 'Rename', exact: true }).click();
-    await waitFor(async () => (await panel().getByLabel('Show topic').inputValue()) === 'Shards');
+    await until(async () => (await panel().getByLabel('Show topic').inputValue()) === 'Shards');
     await row('Prod has 18 shards').waitFor();
     await panel().getByLabel('Show topic').selectOption('');
   });
@@ -582,7 +577,7 @@ describe('One place for questions, one get, topics merged', () => {
     await panel().getByLabel("Topic's new name").fill('merge into');
     await panel().getByRole('button', { name: 'Rename', exact: true }).click();
     await panel().getByRole('button', { name: 'Merge into merge into' }).click();
-    await waitFor(async () => (await panel().getByLabel('Show topic').inputValue()) === 'Merge into');
+    await until(async () => (await panel().getByLabel('Show topic').inputValue()) === 'Merge into');
     await row('Merge me').waitFor();
     await row('Stay here').waitFor();
     const m = (await c.api('/api/ai-panel/notes?topic=Merge%20into')).json.value;
@@ -590,11 +585,9 @@ describe('One place for questions, one get, topics merged', () => {
     await panel().getByLabel('Show topic').selectOption('');
   });
 
-  it('says on the overview when the assistant can read nothing, and refuses a query on a source that is no SLS one', async () => {
+  it('says on the overview when the assistant can read nothing', async () => {
     await nav('Overview');
     await panel().getByText(/The AI assistant can read nothing yet/).waitFor();
-    const r = await c.mcp('logs_read', { source: 'none', query: '* | select 1' });
-    assert.ok(r.error);
   });
 });
 
@@ -651,6 +644,7 @@ describe('Picking up where a session left off', () => {
       // told in the briefing: not again with the next answers of this session
       const next = await s.call('note_list', {});
       assert.ok(!next.all.includes('Renew the UAT certificate'), 'told once a session');
+      assert.equal((await s.call('briefing', { again: true })).json.needsALook, undefined, 'nor when the briefing is read again');
     } finally {
       await s.close();
     }
@@ -754,13 +748,13 @@ describe('Carrying on across sessions, reading and writing a part at a time', ()
     await detail().getByRole('button', { name: `Show all ${log.length} lines` }).click();
     await page.waitForFunction((n) => document.querySelectorAll('[aria-label="Handoff log"] li').length === n, log.length);
     await page.getByRole('button', { name: 'Dark', exact: true }).click();
-    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-handoff-log-dark.png') });
+    await shot(page, 'conduit-e2e-handoff-log-dark');
     await page.getByRole('button', { name: 'Auto', exact: true }).click();
     await page.setViewportSize({ width: 390, height: 844 });
     await list.waitFor();
     const wide = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
     assert.equal(wide, false, 'the log scrolls sideways on a phone');
-    await page.screenshot({ path: join(tmpdir(), 'conduit-e2e-handoff-log-phone.png'), fullPage: true });
+    await shot(page, 'conduit-e2e-handoff-log-phone', { fullPage: true });
     await detail().getByRole('button', { name: '← Tasks' }).click();
     await page.setViewportSize({ width: 1280, height: 800 });
     // Sessions says the task each was on, and its detail opens it in Tasks
@@ -827,20 +821,6 @@ describe('Carrying on across sessions, reading and writing a part at a time', ()
       assert.equal((await s.call('get', { id: t.ref, section: 'Plan' })).json.text, 'Back off.');
       const bad = await s.call('get', { id: t.ref, with: ['everything'] });
       assert.ok(bad.error && /with takes related, lastWork/.test(bad.text), bad.text);
-    } finally {
-      await s.close();
-    }
-  });
-
-  it('says what needs a look once a session, even when the briefing is read again', async () => {
-    await c.api('/api/ai-panel/tasks', { method: 'POST', body: { title: 'Renew the lane certificate', due: '2020-02-02' } });
-    const s = await c.mcpSession({ client: 'Claude Code' });
-    try {
-      const first = (await s.call('briefing', {})).json;
-      assert.ok(first.needsALook?.tasks.some((x) => x.title === 'Renew the lane certificate'), JSON.stringify(first.needsALook));
-      const again = (await s.call('briefing', { again: true })).json;
-      assert.equal(again.needsALook, undefined, 'told once a session');
-      assert.ok(!(await s.call('task_list', {})).all.includes('Tasks that need a look'));
     } finally {
       await s.close();
     }
@@ -980,7 +960,7 @@ describe('Edits in place', () => {
     await detail().locator('#task-resolution').blur();
     await row('Close me from Active').waitFor({ state: 'detached' });
     const t = (await c.api('/api/ai-panel/tasks?status=done')).json.value.find((x) => x.title === 'Close me from Active');
-    await waitFor(async () => (await c.api(`/api/ai-panel/tasks/${t.id}`)).json.value.resolution === 'fixed by the rollback');
+    await until(async () => (await c.api(`/api/ai-panel/tasks/${t.id}`)).json.value.resolution === 'fixed by the rollback');
   });
 
   it('goes back to every topic when the one picked is deleted elsewhere', async () => {
@@ -989,7 +969,7 @@ describe('Edits in place', () => {
     await panel().getByLabel('Show topic').selectOption('Going away');
     await row('In a topic going away').waitFor();
     await c.api('/api/ai-panel/tasks/topics/delete', { method: 'POST', body: { name: 'Going away' } });
-    await waitFor(async () => (await panel().getByLabel('Show topic').inputValue()) === '');
+    await until(async () => (await panel().getByLabel('Show topic').inputValue()) === '');
     await row('In a topic going away').waitFor();
   });
 
@@ -1065,6 +1045,7 @@ describe('Notes, skills and instructions', () => {
     await it.getByRole('button', { name: 'Approve', exact: true }).click();
     await it.waitFor({ state: 'detached' });
     assert.match(JSON.stringify((await c.mcp('skill_list', {})).json), /deploy-check/);
+    assert.match((await c.mcp('skill_get', { name: 'deploy-check' })).text, /logs_read on the pods/);
     const again = await c.mcp('skill_propose', { name: 'deploy-check', description: 'x', body: 'y' });
     assert.ok(again.error && /a skill like this exists/.test(again.text), again.text);
   });
@@ -1341,7 +1322,7 @@ describe('Sessions, activity and connecting', () => {
     const n = Number(await card.locator('.ov-n').innerText());
     assert.ok(n >= 1, `overdue: ${n}`);
     await card.click();
-    const showing = (v) => waitFor(async () => (await panel().getByLabel('Show', { exact: true }).inputValue()) === v);
+    const showing = (v) => until(async () => (await panel().getByLabel('Show', { exact: true }).inputValue()) === v);
     await showing('overdue');
     await panel().locator('.task-row', { hasText: 'Renew the certificate' }).waitFor();
     // a card again after another filter: the filter is set again

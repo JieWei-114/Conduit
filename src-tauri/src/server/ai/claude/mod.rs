@@ -335,47 +335,4 @@ mod tests {
             .unwrap_err()
             .contains("not a folder"));
     }
-
-    #[test]
-    fn the_routes_need_the_windows_session_key_and_no_assistant_tool_reaches_them() {
-        // a page or a program on this machine is refused before a route runs (see `server::guard`)
-        for path in [
-            "/api/claude/inventory",
-            "/api/claude/toggle",
-            "/api/claude/check",
-        ] {
-            assert!(crate::server::needs_session(path), "{path}");
-        }
-        // the assistant's side (its MCP tools and endpoint): nothing there switches, checks or
-        // reads Claude Code's servers
-        fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
-            for e in std::fs::read_dir(dir).unwrap().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    sources(&p, out);
-                } else if p.extension().is_some_and(|x| x == "rs" || x == "json") {
-                    out.push((
-                        p.display().to_string(),
-                        std::fs::read_to_string(&p).unwrap(),
-                    ));
-                }
-            }
-        }
-        let mut all = Vec::new();
-        sources(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server/ai/mcp"),
-            &mut all,
-        );
-        assert!(all.len() > 5);
-        for (file, text) in all {
-            for used in [
-                "claude::check",
-                "claude::write",
-                "check_route",
-                "/api/claude",
-            ] {
-                assert!(!text.contains(used), "{file} uses {used}");
-            }
-        }
-    }
 }

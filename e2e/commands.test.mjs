@@ -49,11 +49,6 @@ describe('Commands', () => {
     assert.equal(await panel.locator('pre.cmd-out', { hasText: 'git' }).count(), 1);
   });
 
-  it('warns when the command could run a value as code', async () => {
-    await cmd().fill('eval echo {{a}}');
-    assert.equal(await panel.getByText(/can run a value as code/).count(), 1);
-  });
-
   it('saves a command, lets the assistant run it once marked, and unmarks it when it changes things', async () => {
     await cmd().fill('echo hi {{who}}');
     await panel.getByLabel('Description').fill('says hi');

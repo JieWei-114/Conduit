@@ -8,15 +8,19 @@ pub mod ask;
 pub mod continuity;
 pub mod conversations;
 pub mod db;
+pub mod evolve;
 pub mod inbox;
 pub mod meaning;
+pub mod media;
 pub mod notes;
 pub mod overview;
 pub mod recycle;
 pub mod rules;
 pub mod sections;
 pub mod sessions;
+pub mod sources;
 pub mod tasks;
+pub mod web;
 
 use std::convert::Infallible;
 
@@ -169,9 +173,13 @@ pub fn routes() -> Router {
         .nest("/tasks", tasks::routes())
         .nest("/inbox", inbox::routes())
         .nest("/notes", notes::routes())
+        .nest("/sources", sources::routes())
+        .nest("/media", media::routes())
+        .nest("/web", web::routes())
         .nest("/rules", rules::routes())
         .nest("/sessions", sessions::routes())
         .nest("/agents", agents::routes())
+        .nest("/evolve", evolve::routes())
         .nest("/overview", overview::routes())
         .nest("/bin", recycle::routes())
 }

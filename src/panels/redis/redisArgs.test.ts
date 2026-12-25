@@ -1,21 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { dangerHint, scopeOf, splitArgs, targetDeleted, tokenize } from './redisArgs';
+import { dangerHint, scopeOf, splitArgs, targetDeleted } from './redisArgs';
 
-describe('tokenize', () => {
+describe('splitArgs', () => {
   it('splits on spaces and groups quoted words', () => {
-    expect(tokenize('SET  k   "a b"')).toEqual(['SET', 'k', 'a b']);
-    expect(tokenize("HSET h f 'x y'")).toEqual(['HSET', 'h', 'f', 'x y']);
-    expect(tokenize('GET pre"fix"')).toEqual(['GET', 'prefix']);
+    expect(splitArgs('SET  k   "a b"')).toEqual({ args: ['SET', 'k', 'a b'] });
+    expect(splitArgs("HSET h f 'x y'")).toEqual({ args: ['HSET', 'h', 'f', 'x y'] });
+    expect(splitArgs('GET pre"fix"')).toEqual({ args: ['GET', 'prefix'] });
   });
 
   it('takes a value with both kinds of quote, as redis-cli does', () => {
-    expect(tokenize(`SET k "say \\"it's\\""`)).toEqual(['SET', 'k', `say "it's"`]);
-    expect(tokenize(`SET k 'it\\'s "fine"'`)).toEqual(['SET', 'k', `it's "fine"`]);
+    expect(splitArgs(`SET k "say \\"it's\\""`)).toEqual({ args: ['SET', 'k', `say "it's"`] });
+    expect(splitArgs(`SET k 'it\\'s "fine"'`)).toEqual({ args: ['SET', 'k', `it's "fine"`] });
   });
 
   it('reads escapes in double quotes and keeps backslashes in single ones', () => {
-    expect(tokenize('SET k "a\\nb\\x41\\\\"')).toEqual(['SET', 'k', 'a\nbA\\']);
-    expect(tokenize("SET k 'C:\\path\\n'")).toEqual(['SET', 'k', 'C:\\path\\n']);
+    expect(splitArgs('SET k "a\\nb\\x41\\\\"')).toEqual({ args: ['SET', 'k', 'a\nbA\\'] });
+    expect(splitArgs("SET k 'C:\\path\\n'")).toEqual({ args: ['SET', 'k', 'C:\\path\\n'] });
   });
 
   it('refuses what redis-cli refuses instead of sending it cut short', () => {
@@ -23,7 +23,6 @@ describe('tokenize', () => {
     expect(splitArgs("SET k 'open")).toEqual({ error: 'the single quote at column 7 is never closed' });
     expect(splitArgs('SET k "a"b')).toEqual({ error: 'the closing quote at column 9 must be followed by a space' });
     expect(splitArgs('SET k "a\\\\"')).toEqual({ args: ['SET', 'k', 'a\\'] });
-    expect(() => tokenize('GET "x')).toThrow('never closed');
   });
 });
 

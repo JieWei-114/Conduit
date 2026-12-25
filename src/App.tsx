@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { startTransition, useEffect, useState } from 'react';
 import { reportNotice, useStoreFailure, useStoreNotice } from './lib/storeStatus';
 import type { ExampleTarget } from './lib/examples';
 import { runExample } from './hooks/useExample';
@@ -25,10 +25,12 @@ import { call } from './ai/panel/api';
 import { useLoad } from './ai/panel/ui';
 import { Switcher } from './components/Switcher';
 import { setNavigator } from './lib/nav';
+import LoadPanel from './panels/load/LoadPanel';
+import SafetyPanel from './panels/safety/SafetyPanel';
 import DeployPanel from './panels/deploy/DeployPanel';
 import { AiFlagKeeper, AiFlagList } from './ai/AiFlags';
 
-type Tab = 'http' | 'grpc' | 'db' | 'redis' | 'ws' | 'pulsar' | 'kafka' | 'webhook' | 'diag' | 'utils' | 'commands' | 'logs' | 'config' | 'metrics' | 'deploy' | 'ai';
+type Tab = 'http' | 'grpc' | 'db' | 'redis' | 'ws' | 'pulsar' | 'kafka' | 'webhook' | 'diag' | 'utils' | 'commands' | 'logs' | 'config' | 'metrics' | 'deploy' | 'load' | 'safety' | 'ai';
 
 const LS_TAB = 'conduit.tab.v1';
 const LS_THEME = 'conduit.theme.v1';
@@ -65,6 +67,8 @@ const TABS: { id: Tab; label: string; group: string; Panel: () => JSX.Element }[
   { id: 'diag', label: 'Diag', group: 'Observe', Panel: DiagPanel },
   { id: 'deploy', label: 'Deploy', group: 'Operate', Panel: DeployPanel },
   { id: 'commands', label: 'Commands', group: 'Operate', Panel: CommandsPanel },
+  { id: 'load', label: 'Load', group: 'Operate', Panel: LoadPanel },
+  { id: 'safety', label: 'Safety', group: 'Operate', Panel: SafetyPanel },
   { id: 'utils', label: 'Utils', group: 'Tools', Panel: UtilsPanel },
   { id: 'ai', label: 'AI', group: 'AI', Panel: AiPanel },
 ];
@@ -88,6 +92,10 @@ export default function App() {
     localStorage.setItem(LS_THEME, theme);
   }, [theme]);
 
+  // the open panel first: the others are built once it can be seen, without holding it up
+  const [others, setOthers] = useState(false);
+  useEffect(() => startTransition(() => setOthers(true)), []);
+
   const [settings, setSettings] = useState(false);
   const [switching, setSwitching] = useState(false);
   // what the assistant prepared that waits, counted on each panel's tab
@@ -106,6 +114,8 @@ export default function App() {
 
   // what the AI assistant prepares opens in its panel, brought forward
   useEffect(() => {
+    // every panel has to be there to take what is sent to it
+    if (!others) return;
     const openPanel = (name: string) => {
       const n = name.trim().toLowerCase();
       const t = TABS.find((x) => x.id === n || x.label.toLowerCase() === n);
@@ -116,7 +126,7 @@ export default function App() {
     // a panel opening another (Deploy a pod's log in Logs) goes the same way
     setNavigator(openPanel);
     return startAi(openPanel);
-  }, []);
+  }, [others]);
 
   // the chosen tab scrolled into view when the tab row scrolls
   useEffect(() => {
@@ -303,7 +313,7 @@ export default function App() {
           >
             <AiFlagList panel={t.label} />
             <PanelBoundary name={t.label}>
-              <t.Panel />
+              {(others || tab === t.id) && <t.Panel />}
             </PanelBoundary>
           </div>
         ))}
@@ -442,6 +452,8 @@ function Welcome({
               ['diag', 'Network diagnostics'],
               ['deploy', 'Deploy'],
               ['commands', 'Commands'],
+              ['load', 'Load tests'],
+              ['safety', 'Safety checks'],
             ] as const
           ).map(([id, label]) => (
             <button type="button" key={id} className="btn-link" onClick={() => onOpen(id)}>

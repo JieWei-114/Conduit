@@ -11,7 +11,7 @@
 
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { launchBrowser, reveal, service, startConduit } from './lib/conduit.mjs';
+import { launchBrowser, reveal, service, startConduit, unproven } from './lib/conduit.mjs';
 import { cleanUp, deleteKafkaTopics, deletePulsarTopics } from './lib/brokers.mjs';
 const PG = service('POSTGRES');
 const MY = service('MYSQL');
@@ -20,10 +20,6 @@ const REDIS = service('REDIS');
 const KAFKA = service('KAFKA');
 const PULSAR = service('PULSAR');
 const T = `e2e_${process.pid}`;
-
-/** A skip that says out loud what is left unproven: the database's own guards are the ones that
- *  count, and a run without the service proves only Conduit's early check. */
-const unproven = (name, what) => `NOT VERIFIED: ${what} (set CONDUIT_E2E_${name} to run it)`;
 
 let c;
 before(async () => {

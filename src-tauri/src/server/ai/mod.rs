@@ -6,6 +6,8 @@
 pub mod assistant;
 pub mod claude;
 pub mod clients;
+pub mod code;
+pub mod files;
 pub mod mask;
 pub mod mcp;
 pub mod panel;
