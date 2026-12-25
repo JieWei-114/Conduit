@@ -46,5 +46,7 @@ jobs:
       - run: cargo clippy --locked --all-targets --features devserve --manifest-path src-tauri/Cargo.toml -- -D warnings
       - run: cargo test --locked --features devserve --lib --manifest-path src-tauri/Cargo.toml
       - run: pnpm exec playwright-core install chromium
+      # connecting Codex asks Codex itself which hooks it has; no login, no model request
+      - run: npm install -g @openai/codex@0.179.0
       # the parts that need a real database or broker say SKIP: run them before a release (e2e/README.md)
       - run: pnpm e2e
