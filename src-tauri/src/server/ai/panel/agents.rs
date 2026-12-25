@@ -294,10 +294,21 @@ pub struct SkillDraft {
 }
 
 pub fn save_skill(id: Option<&str>, d: &SkillDraft) -> Result<Skill, String> {
+    save_skill_and(id, d, &db::no_more)
+}
+
+/// [`save_skill`], and with it what `and` does: all of it kept, or none.
+pub fn save_skill_and(
+    id: Option<&str>,
+    d: &SkillDraft,
+    and: db::AndThen<Skill>,
+) -> Result<Skill, String> {
     check_name(&d.name)?;
     check_text(&d.body, "a skill")?;
     check_text(&d.description, "what it is for")?;
     let s = db::with(|c| {
+        let tx = db::begin(c)?;
+        let c = &*tx;
         let id = match id {
             Some(id) => id.to_string(),
             None => {
@@ -350,11 +361,17 @@ pub fn save_skill(id: Option<&str>, d: &SkillDraft) -> Result<Skill, String> {
             "UPDATE skills SET updated_at = ?1 WHERE id = ?2",
             params![now(), id],
         )?;
-        Ok(
-            c.query_row("SELECT * FROM skills WHERE id = ?1", [&id], skill_row)
-                .optional()?
-                .ok_or_else(|| format!("there is no skill {id}")),
-        )
+        let made = c
+            .query_row("SELECT * FROM skills WHERE id = ?1", [&id], skill_row)
+            .optional()?;
+        let Some(s) = made else {
+            return Ok(Err(format!("there is no skill {id}")));
+        };
+        if let Err(e) = and(c, &s)? {
+            return Ok(Err(e));
+        }
+        tx.commit()?;
+        Ok(Ok(s))
     })??;
     changed("agents");
     Ok(s)

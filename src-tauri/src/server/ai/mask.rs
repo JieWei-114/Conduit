@@ -619,6 +619,91 @@ pub fn mask_parts_for_ai(parts: &[(&str, bool)]) -> Vec<String> {
     out.iter().map(|t| OPEN.replace(&mask_string(t, &m, false), format!("$1: {MASK}\n")).into_owned()).collect()
 }
 
+/// Lines masked before those asked for, so that a key's BEGIN line, or what says a block is a
+/// Kubernetes Secret, is seen though it is not shown itself.
+pub const LINES_BEFORE: usize = 2_000;
+
+/// The one way lines of a text (a command's output, a log) reach the assistant: masked as the text
+/// they stand in, then the last `n` of those that `wanted` takes. In that order: a line on its own
+/// does not say that it is part of a key, and matching the text as it was would let a guess find
+/// out a masked value one character at a time. Each comes with its place in `lines`.
+pub fn lines_for_ai(
+    lines: &[&str],
+    n: usize,
+    wanted: impl Fn(&str) -> bool,
+) -> Vec<(usize, String)> {
+    // masking only takes text away: a line not wanted as it was is not wanted masked. So a long
+    // log is masked only from a little before the lines that can be the last `n`.
+    let can: Vec<usize> = (0..lines.len()).filter(|&i| wanted(lines[i])).collect();
+    let Some(&first) = can.get(can.len().saturating_sub(n)) else {
+        return vec![];
+    };
+    let last_from = |from: usize| {
+        let masked = mask_lines(&lines[from..]);
+        let mut out: Vec<(usize, String)> = can
+            .iter()
+            .filter(|&&i| i >= from && (i >= first || from == 0))
+            .map(|&i| (i, masked[i - from].clone()))
+            .filter(|(_, l)| wanted(l))
+            .collect();
+        out.drain(..out.len().saturating_sub(n));
+        out
+    };
+    let from = first.saturating_sub(LINES_BEFORE);
+    let out = last_from(from);
+    // some matched only in what is masked: others further back may take their place
+    if out.len() < n.min(can.len()) && from > 0 {
+        return last_from(0);
+    }
+    out
+}
+
+/// Each of `lines` as the assistant may read it, masked as the one text they are. What a log puts
+/// before a line (its time, the pod or container it came from) is set aside meanwhile, and each
+/// pod's lines are read as a text of their own: a Secret's YAML is known by its indentation.
+fn mask_lines(lines: &[&str]) -> Vec<String> {
+    static BEFORE: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(
+            r"^(?:\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[.,\d]*(?:Z|[+-]\d\d:?\d\d)? )?(?:([A-Za-z0-9][A-Za-z0-9._-]*) +\| )?",
+        )
+        .expect("compiles")
+    });
+    // by the pod's name: each line's place, what stands before it, and the line
+    type Text<'a> = Vec<(usize, &'a str, &'a str)>;
+    let mut texts: std::collections::BTreeMap<&str, Text> = Default::default();
+    for (i, line) in lines.iter().enumerate() {
+        let c = BEFORE.captures(line).expect("matches the empty text");
+        let (before, rest) = line.split_at(c[0].len());
+        let of = c.get(1).map_or("", |m| m.as_str());
+        texts.entry(of).or_default().push((i, before, rest));
+    }
+    let mut out = vec![String::new(); lines.len()];
+    for text in texts.values() {
+        let parts: Vec<(&str, bool)> = text.iter().map(|(_, _, rest)| (*rest, false)).collect();
+        for ((i, before, _), masked) in text.iter().zip(mask_parts_for_ai(&parts)) {
+            let line = format!("{before}{}", masked.trim_end_matches('\n'));
+            // what stood before it may be a secret saved
+            out[*i] = if before.is_empty() { line } else { mask_text_for_ai(&line) };
+        }
+    }
+    out
+}
+
+/// Whether the assistant would find `needle` in `text`: in what it reads of it, not in what is
+/// masked there.
+pub fn shows(text: &str, needle: &str) -> bool {
+    text.contains(needle) && mask_text_for_ai(text).contains(needle)
+}
+
+/// A named value (a metric's label) as the assistant may read it.
+pub fn named_for_ai(name: &str, value: &str) -> String {
+    if credential_field(name) {
+        MASK.to_owned()
+    } else {
+        mask_text_for_ai(value)
+    }
+}
+
 /// `masked` laid over the text it was made from: each piece's place there, and the piece; `None`
 /// for one masked away. The masking writes nothing but its mask, so every other piece is found in
 /// the text, in order. (One that were not would have no length there, and still be given back.)
@@ -1022,12 +1107,35 @@ fn secret_shaped(v: &str) -> bool {
     (v.len() >= 6 && letters && digits) || v.len() >= 24 || b64
 }
 
-fn mask_with(v: Value, m: &Masker, notes: bool) -> Value {
-    let blanks = |v: &Value| match v {
+/// Whether a value under a credential's name is blanked.
+fn blanks(v: &Value, notes: bool) -> bool {
+    match v {
         Value::String(s) => !notes || secret_shaped(s),
         Value::Number(_) => !notes,
         _ => false,
+    }
+}
+
+/// A row given as an array, its cells named by the answer's `columns`: masked as the object it
+/// stands for would be, and as any flat list is (a `name`, `value` table).
+fn mask_row(names: &[String], cells: Vec<Value>, m: &Masker, notes: bool) -> Value {
+    let name = |i: usize| names.get(i).map_or("", String::as_str);
+    let secret = (0..cells.len()).any(|i| name(i) == "kind" && cells[i] == "Secret");
+    let blank: Vec<bool> = (0..cells.len())
+        .map(|i| {
+            (credential_field(name(i)) && blanks(&cells[i], notes))
+                || (secret && matches!(name(i), "data" | "stringData") && !cells[i].is_null())
+        })
+        .collect();
+    let Value::Array(masked) = mask_with(Value::Array(cells), m, notes) else {
+        unreachable!("an array stays an array")
     };
+    let cells = masked.into_iter().zip(blank);
+    Value::Array(cells.map(|(v, b)| if b { json!(MASK) } else { v }).collect())
+}
+
+fn mask_with(v: Value, m: &Masker, notes: bool) -> Value {
+    let blanks = |v: &Value| blanks(v, notes);
     match v {
         Value::String(s) => Value::String(mask_string(&s, m, notes)),
         Value::Array(a) => {
@@ -1054,8 +1162,25 @@ fn mask_with(v: Value, m: &Masker, notes: bool) -> Value {
         Value::Object(o) => {
             // a Kubernetes Secret read as JSON: its data's keys are the user's own names
             let secret = o.get("kind").and_then(Value::as_str) == Some("Secret");
+            // a query's answer with its rows as arrays: each cell's name is in `columns`
+            let columns: Option<Vec<String>> = o.get("columns").and_then(Value::as_array).map(|c| {
+                c.iter()
+                    .map(|n| n.as_str().unwrap_or_default().to_owned())
+                    .collect()
+            });
             let mut out = serde_json::Map::new();
             for (k, v) in o {
+                let v = match (v, &columns) {
+                    (Value::Array(rows), Some(names)) if k == "rows" => {
+                        let rows = rows.into_iter().map(|r| match r {
+                            Value::Array(cells) => mask_row(names, cells, m, notes),
+                            other => mask_with(other, m, notes),
+                        });
+                        out.insert(k, Value::Array(rows.collect()));
+                        continue;
+                    }
+                    (v, _) => v,
+                };
                 if secret && (k == "data" || k == "stringData") && v.is_object() {
                     let data = v.as_object().into_iter().flatten();
                     let masked = data.map(|(k, _)| (m.mask(k), json!(MASK))).collect();

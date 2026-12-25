@@ -6,7 +6,7 @@ use axum::{
     extract::{Path, Query},
     routing, Json, Router,
 };
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -492,16 +492,26 @@ pub fn list(f: &Filter) -> Result<Vec<Item>, String> {
     })
 }
 
+/// The open item `id` closed as `status`, or why it cannot be.
+fn close_in(
+    c: &Connection,
+    id: &str,
+    status: &str,
+    answer: &Value,
+) -> rusqlite::Result<Result<(), String>> {
+    let n = c.execute(
+        "UPDATE inbox SET status = ?1, answer = ?2, handled_at = ?3 WHERE id = ?4 AND status = 'open'",
+        params![status, answer.to_string(), now(), id],
+    )?;
+    Ok(if n == 0 {
+        Err("it has been handled already, or is not in the inbox".into())
+    } else {
+        Ok(())
+    })
+}
+
 fn close(id: &str, status: &str, answer: Value) -> Result<(), String> {
-    let n = db::with(|c| {
-        c.execute(
-            "UPDATE inbox SET status = ?1, answer = ?2, handled_at = ?3 WHERE id = ?4 AND status = 'open'",
-            params![status, answer.to_string(), now(), id],
-        )
-    })?;
-    if n == 0 {
-        return Err("it has been handled already, or is not in the inbox".into());
-    }
+    db::with(|c| close_in(c, id, status, &answer))??;
     changed("inbox");
     Ok(())
 }
@@ -517,8 +527,20 @@ pub fn approve(id: &str, edited: Option<Value>) -> Result<Value, String> {
     if it.kind != "proposal" || it.status != "open" {
         return Err("only an open proposal can be approved".into());
     }
-    // what was made or changed, by the number the assistant calls it (T12, N14, a skill's name)
-    let made: Option<String>;
+    // closed in the transaction that applies it: a proposal is never applied and still open.
+    // What the assistant reads back: whether the user edited it, the fields as applied when they
+    // did (what was proposed otherwise), and what it made or changed (`made`: the number the
+    // assistant calls it by, T12, N14, or a skill's name)
+    let closing = |c: &Connection, made: Option<String>| {
+        let mut answer = json!({ "edited": edited.is_some() });
+        if let Some(e) = &edited {
+            answer["applied"] = e.clone();
+        }
+        if let Some(r) = made {
+            answer["ref"] = json!(r);
+        }
+        close_in(c, id, "approved", &answer)
+    };
     let result = match it.body["type"].as_str() {
         Some("task.update") => {
             let change: tasks::Change =
@@ -527,17 +549,17 @@ pub fn approve(id: &str, edited: Option<Value>) -> Result<Value, String> {
             let task = it.body["task"]
                 .as_str()
                 .ok_or("the proposal names no task")?;
-            let t = tasks::apply_approved(task, &change)?;
-            made = Some(t.short.clone());
-            json!(t)
+            json!(tasks::apply_approved(task, &change, &|c, t| {
+                closing(c, Some(t.short.clone()))
+            })?)
         }
         Some("skill.create") => {
             let d: super::agents::SkillDraft =
                 serde_json::from_value(edited.clone().unwrap_or_else(|| it.body["draft"].clone()))
                     .map_err(|e| e.to_string())?;
-            let s = super::agents::save_skill(None, &d)?;
-            made = Some(s.name.clone());
-            json!(s)
+            json!(super::agents::save_skill_and(None, &d, &|c, s| {
+                closing(c, Some(s.name.clone()))
+            })?)
         }
         Some("note.create") => {
             let mut ch: super::notes::Change =
@@ -546,9 +568,9 @@ pub fn approve(id: &str, edited: Option<Value>) -> Result<Value, String> {
             ch.title = ch
                 .title
                 .or_else(|| it.title.split_once(": ").map(|(_, t)| t.to_string()));
-            let n = super::notes::create_approved(&ch)?;
-            made = Some(n.short.clone());
-            json!(n)
+            json!(super::notes::create_approved(&ch, &|c, n| {
+                closing(c, Some(n.short.clone()))
+            })?)
         }
         Some("note.update") => {
             let ch: super::notes::Change =
@@ -559,8 +581,8 @@ pub fn approve(id: &str, edited: Option<Value>) -> Result<Value, String> {
                     .as_str()
                     .ok_or("the proposal names no note")?,
                 &ch,
+                &|c, n| closing(c, Some(n.short.clone())),
             )?;
-            made = Some(n.short.clone());
             json!(n)
         }
         Some("session.review") => {
@@ -683,8 +705,9 @@ pub fn approve(id: &str, edited: Option<Value>) -> Result<Value, String> {
             let task = it.body["task"]
                 .as_str()
                 .ok_or("the proposal names no task")?;
-            tasks::delete(task, false, "", "assistant, approved by you")?;
-            made = it.body["before"]["ref"].as_str().map(str::to_string);
+            tasks::delete_and(task, false, "", "assistant, approved by you", &|c, ()| {
+                closing(c, it.body["before"]["ref"].as_str().map(str::to_string))
+            })?;
             json!({ "deleted": task, "recycled": true })
         }
         Some("note.delete") => {
@@ -698,14 +721,16 @@ pub fn approve(id: &str, edited: Option<Value>) -> Result<Value, String> {
                         .filter_map(|x| x.as_str().map(str::to_string))
                         .collect()
                 });
-            let r = super::notes::delete_approved(&it.body["notes"], keep.as_deref())?;
-            made = r["deleted"].as_array().filter(|d| !d.is_empty()).map(|d| {
-                d.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            });
-            r
+            super::notes::delete_approved(&it.body["notes"], keep.as_deref(), &|c, r| {
+                let gone = r["deleted"].as_array().filter(|d| !d.is_empty());
+                let names = |d: &Vec<Value>| {
+                    d.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                closing(c, gone.map(names))
+            })?
         }
         other => {
             return Err(format!(
@@ -713,16 +738,7 @@ pub fn approve(id: &str, edited: Option<Value>) -> Result<Value, String> {
             ))
         }
     };
-    // what the assistant reads back: whether the user edited it, the fields as applied when they
-    // did (what was proposed otherwise), and what it made or changed
-    let mut answer = json!({ "edited": edited.is_some() });
-    if let Some(e) = &edited {
-        answer["applied"] = e.clone();
-    }
-    if let Some(r) = made {
-        answer["ref"] = json!(r);
-    }
-    close(id, "approved", answer)?;
+    changed("inbox");
     Ok(result)
 }
 
@@ -942,6 +958,50 @@ mod tests {
             handled_for("s2", &before, &now()).unwrap().is_empty(),
             "another session's"
         );
+    }
+
+    // the change was kept and the item then closed on its own: stopped in between, a proposal
+    // applied stayed open, to be applied again
+    #[test]
+    fn a_proposal_is_applied_and_closed_together_or_not_at_all() {
+        // Arrange: a change to a task, a note and a skill, each proposed; the inbox takes no change
+        let _g = fresh();
+        let t = tasks::create(
+            &serde_json::from_value(json!({ "title": "old", "aiMayEdit": false })).unwrap(),
+            &Actor::You,
+        )
+        .unwrap();
+        let body = |v: Value| propose("x: new", v, None, &Actor::assistant()).unwrap();
+        let all = [
+            body(json!({ "type": "task.update", "task": t.id, "change": { "title": "new" } })),
+            body(json!({ "type": "note.create", "draft": { "title": "new", "kind": "note" } })),
+            body(json!({ "type": "skill.create", "draft": { "name": "new", "body": "do" } })),
+            body(json!({ "type": "task.delete", "task": t.id, "before": { "ref": "T1" } })),
+        ];
+        let sql = |q: &str| db::with(|c| c.execute_batch(q)).unwrap();
+        let count = |q: &str| db::with(|c| c.query_row(q, [], |r| r.get::<_, i64>(0))).unwrap();
+        sql("CREATE TRIGGER full BEFORE UPDATE ON inbox BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+        // Act, Assert: nothing is applied, and each still waits
+        for id in &all {
+            assert!(approve(id, None).unwrap_err().contains("disk full"));
+            assert_eq!(get(id).unwrap().unwrap().status, "open");
+        }
+        assert_eq!(tasks::get(&t.id).unwrap().unwrap().title, "old");
+        assert_eq!(
+            count("SELECT (SELECT count(*) FROM notes) + (SELECT count(*) FROM skills)"),
+            0
+        );
+        // and once it can be, each is applied, once
+        sql("DROP TRIGGER full");
+        for id in &all {
+            approve(id, None).unwrap();
+            assert!(approve(id, None).is_err());
+        }
+        assert_eq!(
+            count("SELECT (SELECT count(*) FROM notes) * 10 + (SELECT count(*) FROM skills)"),
+            11
+        );
+        assert!(tasks::get(&t.id).unwrap().is_none());
     }
 
     #[test]

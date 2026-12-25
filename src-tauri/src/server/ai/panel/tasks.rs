@@ -949,22 +949,22 @@ fn log(
     Ok(())
 }
 
-/// Apply `ch` to task `id` as `by` (already allowed), keeping each field's change in history.
+/// Apply `ch` to task `id` as `by` (already allowed), keeping each field's change in history: many
+/// statements, inside the caller's transaction ([`db::begin`]).
 fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result<Option<Task>> {
     let Some(before) = get_in(c, id)? else {
         return Ok(None);
     };
-    let tx = c.unchecked_transaction()?;
     let at = now();
     let set_text =
         |col: &str, field: &str, old: &str, new: &Option<String>| -> rusqlite::Result<()> {
             if let Some(v) = new {
                 if v != old {
-                    tx.execute(
+                    c.execute(
                         &format!("UPDATE tasks SET {col} = ?1 WHERE id = ?2"),
                         params![v, id],
                     )?;
-                    log(&tx, id, by, field, Some(old.to_string()), Some(v.clone()))?;
+                    log(c, id, by, field, Some(old.to_string()), Some(v.clone()))?;
                 }
             }
             Ok(())
@@ -984,12 +984,12 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
     )?;
     if let Some(r) = &ch.resolution {
         if *r != before.resolution {
-            tx.execute(
+            c.execute(
                 "UPDATE tasks SET resolution = ?1, resolution_by = ?2 WHERE id = ?3",
                 params![r, by, id],
             )?;
             log(
-                &tx,
+                c,
                 id,
                 by,
                 "resolution",
@@ -1005,18 +1005,18 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
             if closes && was_closed {
                 // done ↔ won't do: still closed when it was; the user moving it makes the close
                 // theirs, the assistant moving it does not make it the assistant's
-                tx.execute(
+                c.execute(
                     "UPDATE tasks SET status = ?1, closed_by = CASE WHEN ?2 = 'you' THEN 'you' ELSE closed_by END WHERE id = ?3",
                     params![s, by, id],
                 )?;
             } else {
-                tx.execute(
+                c.execute(
                     "UPDATE tasks SET status = ?1, closed_at = ?2, closed_by = ?3 WHERE id = ?4",
                     params![s, closes.then(|| at.clone()), closes.then_some(by), id],
                 )?;
             }
             log(
-                &tx,
+                c,
                 id,
                 by,
                 "status",
@@ -1028,16 +1028,16 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
     if let Some(p) = &ch.parent {
         let new = Some(p.trim().to_string()).filter(|p| !p.is_empty());
         let old: Option<String> =
-            tx.query_row("SELECT parent_id FROM tasks WHERE id = ?1", [id], |r| {
+            c.query_row("SELECT parent_id FROM tasks WHERE id = ?1", [id], |r| {
                 r.get(0)
             })?;
         if new != old {
-            tx.execute(
+            c.execute(
                 "UPDATE tasks SET parent_id = ?1 WHERE id = ?2",
                 params![new, id],
             )?;
             let after = match &new {
-                Some(pid) => Some(tx.query_row(
+                Some(pid) => Some(c.query_row(
                     "SELECT 'T' || coalesce(ref, 0), topic_id FROM tasks WHERE id = ?1",
                     [pid],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
@@ -1045,7 +1045,7 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
                 None => None,
             };
             log(
-                &tx,
+                c,
                 id,
                 by,
                 "part of",
@@ -1055,21 +1055,21 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
             // a sub-task is in its task's topic
             if let Some((_, topic)) = after {
                 let mine: Option<String> =
-                    tx.query_row("SELECT topic_id FROM tasks WHERE id = ?1", [id], |r| {
+                    c.query_row("SELECT topic_id FROM tasks WHERE id = ?1", [id], |r| {
                         r.get(0)
                     })?;
                 if topic != mine {
-                    tx.execute(
+                    c.execute(
                         "UPDATE tasks SET topic_id = ?1 WHERE id = ?2",
                         params![topic, id],
                     )?;
                     let name: Option<String> = match &topic {
-                        Some(t) => tx
+                        Some(t) => c
                             .query_row("SELECT name FROM topics WHERE id = ?1", [t], |r| r.get(0))
                             .optional()?,
                         None => None,
                     };
-                    log(&tx, id, by, "topic", before.topic.clone(), name)?;
+                    log(c, id, by, "topic", before.topic.clone(), name)?;
                 }
             }
         }
@@ -1083,34 +1083,34 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
         }
     });
     if let Some(name) = ch.topic.as_ref().filter(|_| !same_topic) {
-        let new = topic_id(&tx, name)?;
-        tx.execute(
+        let new = topic_id(c, name)?;
+        c.execute(
             "UPDATE tasks SET topic_id = ?1 WHERE id = ?2",
             params![new, id],
         )?;
         let after = (!name.trim().is_empty()).then(|| name.trim().to_string());
-        log(&tx, id, by, "topic", before.topic.clone(), after.clone())?;
+        log(c, id, by, "topic", before.topic.clone(), after.clone())?;
         // its sub-tasks go with it
-        let subs: Vec<String> = tx
+        let subs: Vec<String> = c
             .prepare("SELECT id FROM tasks WHERE parent_id = ?1")?
             .query_map([id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for s in subs {
-            tx.execute(
+            c.execute(
                 "UPDATE tasks SET topic_id = ?1 WHERE id = ?2",
                 params![new, s],
             )?;
-            log(&tx, &s, by, "topic", before.topic.clone(), after.clone())?;
+            log(c, &s, by, "topic", before.topic.clone(), after.clone())?;
         }
     }
     if let Some(p) = ch.priority {
         if p != before.priority {
-            tx.execute(
+            c.execute(
                 "UPDATE tasks SET priority = ?1 WHERE id = ?2",
                 params![p, id],
             )?;
             log(
-                &tx,
+                c,
                 id,
                 by,
                 "priority",
@@ -1121,12 +1121,12 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
     }
     if let Some(d) = &ch.due {
         if *d != before.due {
-            tx.execute("UPDATE tasks SET due = ?1 WHERE id = ?2", params![d, id])?;
-            log(&tx, id, by, "due", before.due.clone(), d.clone())?;
+            c.execute("UPDATE tasks SET due = ?1 WHERE id = ?2", params![d, id])?;
+            log(c, id, by, "due", before.due.clone(), d.clone())?;
         }
     }
     if let Some(sn) = &ch.snooze_until {
-        tx.execute(
+        c.execute(
             "UPDATE tasks SET snooze_until = ?1 WHERE id = ?2",
             params![sn, id],
         )?;
@@ -1134,7 +1134,7 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
     // not kept in the history: it is rewritten as the work goes; when and by whom is kept
     if let Some(h) = &ch.handoff {
         if *h != before.handoff {
-            tx.execute(
+            c.execute(
                 "UPDATE tasks SET handoff = ?1, handoff_at = ?2, handoff_by = ?3, handoff_set_at = ?2 WHERE id = ?4",
                 params![h, at, by, id],
             )?;
@@ -1146,16 +1146,16 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
             Actor::Assistant { session, .. } => session,
             Actor::You => None,
         };
-        add_handoff_in(&tx, id, "note", line, by, session.as_deref())?;
+        add_handoff_in(c, id, "note", line, by, session.as_deref())?;
     }
     if let Some(m) = ch.ai_may_edit {
         if m != before.ai_may_edit {
-            tx.execute(
+            c.execute(
                 "UPDATE tasks SET ai_may_edit = ?1 WHERE id = ?2",
                 params![m as i64, id],
             )?;
             log(
-                &tx,
+                c,
                 id,
                 by,
                 "AI may edit",
@@ -1167,15 +1167,15 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
     if let Some(tags) = &ch.tags {
         let tags = clean_tags(tags).unwrap_or_default();
         if tags != before.tags {
-            tx.execute("DELETE FROM task_tags WHERE task_id = ?1", [id])?;
+            c.execute("DELETE FROM task_tags WHERE task_id = ?1", [id])?;
             for t in &tags {
-                tx.execute(
+                c.execute(
                     "INSERT INTO task_tags (task_id, tag) VALUES (?1, ?2)",
                     params![id, t],
                 )?;
             }
             log(
-                &tx,
+                c,
                 id,
                 by,
                 "tags",
@@ -1185,7 +1185,7 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
         }
     }
     if let Some(steps) = &ch.steps {
-        tx.execute("DELETE FROM task_steps WHERE task_id = ?1", [id])?;
+        c.execute("DELETE FROM task_steps WHERE task_id = ?1", [id])?;
         // a step keeps its id when it is one of this task's, once; any other gets a new one
         let mut ids = before
             .steps
@@ -1198,7 +1198,7 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
             } else {
                 new_id()
             };
-            tx.execute(
+            c.execute(
                 "INSERT INTO task_steps (id, task_id, pos, text, done) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![sid, id, i as i64, s.text.trim(), s.done as i64],
             )?;
@@ -1210,7 +1210,7 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
                 .join("\n")
         };
         log(
-            &tx,
+            c,
             id,
             by,
             "steps",
@@ -1219,7 +1219,7 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
         )?;
     }
     if let Some(links) = &ch.links {
-        tx.execute("DELETE FROM task_links WHERE task_id = ?1", [id])?;
+        c.execute("DELETE FROM task_links WHERE task_id = ?1", [id])?;
         let mut ids = before
             .links
             .iter()
@@ -1231,7 +1231,7 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
             } else {
                 new_id()
             };
-            tx.execute(
+            c.execute(
                 "INSERT INTO task_links (id, task_id, kind, ref, label) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![lid, id, l.kind, l.target, l.label],
             )?;
@@ -1243,7 +1243,7 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
                 .join("\n")
         };
         log(
-            &tx,
+            c,
             id,
             by,
             "links",
@@ -1251,11 +1251,10 @@ fn apply_in(c: &Connection, id: &str, ch: &Change, by: &str) -> rusqlite::Result
             Some(shown(links)),
         )?;
     }
-    tx.execute(
+    c.execute(
         "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
         params![at, id],
     )?;
-    tx.commit()?;
     get_in(c, id)
 }
 
@@ -1325,6 +1324,9 @@ pub fn create_as(ch: &Change, by: &Actor, allow_new: bool) -> Result<Task, Strin
     let default_edit =
         super::db::with(|c| setting_bool(c, "tasks.aiMayEditDefault", true)).unwrap_or(true);
     let task = db::with(|c| {
+        // its row, its fields and its number: all of it or none
+        let tx = db::begin(c)?;
+        let c = &*tx;
         if let Some(why) = tree_problem(c, None, ch)? {
             return Ok(Err(why));
         }
@@ -1350,6 +1352,7 @@ pub fn create_as(ch: &Change, by: &Actor, allow_new: bool) -> Result<Task, Strin
         // a new task's history starts at its making, not at each field it was made with
         c.execute("DELETE FROM task_history WHERE task_id = ?1", [&id])?;
         log(c, &id, by.word(), "created", None, Some(t.title.clone()))?;
+        tx.commit()?;
         Ok(Ok(t))
     })??;
     changed("tasks");
@@ -1368,6 +1371,8 @@ pub fn update(id: &str, ch: &Change, by: &Actor) -> Result<Outcome, String> {
     // what the task allows is read and acted on under one lock: a lock the user sets meanwhile
     // is not slipped past
     let decided = db::with(|c| {
+        let tx = db::begin(c)?;
+        let c = &*tx;
         let Some(t) = get_in(c, id)? else {
             return Ok(Err(format!("there is no task {id}")));
         };
@@ -1409,6 +1414,7 @@ pub fn update(id: &str, ch: &Change, by: &Actor) -> Result<Outcome, String> {
             }
         }
         let done = apply_in(c, id, ch, by.word())?.expect("read under the same lock");
+        tx.commit()?;
         Ok(Ok(Ok(done)))
     })??;
     match decided {
@@ -1429,18 +1435,25 @@ pub fn update(id: &str, ch: &Change, by: &Actor) -> Result<Outcome, String> {
 }
 
 /// Make a change the user approved in the inbox: kept in history as the assistant's, approved.
-pub fn apply_approved(id: &str, ch: &Change) -> Result<Task, String> {
+pub fn apply_approved(id: &str, ch: &Change, and: db::AndThen<Task>) -> Result<Task, String> {
     // T12 as the user (and the assistant) says it
     let id = &db::canon("tasks", 'T', id)?;
     let ch = &cleared(ch);
     check(ch)?;
     let ch = &with_parent_id(ch)?;
     let t = db::with(|c| {
-        if let Some(why) = tree_problem(c, Some(id), ch)? {
+        let tx = db::begin(c)?;
+        if let Some(why) = tree_problem(&tx, Some(id), ch)? {
             return Ok(Err(why));
         }
-        Ok(apply_in(c, id, ch, "assistant, approved by you")?
-            .ok_or_else(|| format!("there is no task {id}")))
+        let Some(t) = apply_in(&tx, id, ch, "assistant, approved by you")? else {
+            return Ok(Err(format!("there is no task {id}")));
+        };
+        if let Err(e) = and(&tx, &t)? {
+            return Ok(Err(e));
+        }
+        tx.commit()?;
+        Ok(Ok(t))
     })??;
     changed("tasks");
     Ok(t)
@@ -1449,12 +1462,23 @@ pub fn apply_approved(id: &str, ch: &Change) -> Result<Task, String> {
 /// Delete task `id` into the recycle bin (restorable for 30 days), `reason` and `by` kept with
 /// it; its sub-tasks with it (`subtasks`), or else kept as tasks of their own.
 pub fn delete(id: &str, subtasks: bool, reason: &str, by: &str) -> Result<(), String> {
+    delete_and(id, subtasks, reason, by, &db::no_more)
+}
+
+/// [`delete`], and with it what `and` does.
+pub fn delete_and(
+    id: &str,
+    subtasks: bool,
+    reason: &str,
+    by: &str,
+    and: db::AndThen<()>,
+) -> Result<(), String> {
     // T12 as the user (and the assistant) says it
     let id = &db::canon("tasks", 'T', id)?;
-    let n = db::with(|c| {
+    db::with(|c| {
         let tx = c.unchecked_transaction()?;
         let Some(t) = get_in(&tx, id)? else {
-            return Ok(0);
+            return Ok(Err(format!("there is no task {id}")));
         };
         let mut detached = vec![];
         if !subtasks {
@@ -1472,13 +1496,13 @@ pub fn delete(id: &str, subtasks: bool, reason: &str, by: &str) -> Result<(), St
         if subtasks {
             tx.execute("DELETE FROM tasks WHERE parent_id = ?1", [id])?;
         }
-        let n = tx.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
+        if let Err(e) = and(&tx, &())? {
+            return Ok(Err(e));
+        }
         tx.commit()?;
-        Ok(n)
-    })?;
-    if n == 0 {
-        return Err(format!("there is no task {id}"));
-    }
+        Ok(Ok(()))
+    })??;
     changed("tasks");
     Ok(())
 }
@@ -2067,6 +2091,23 @@ pub(crate) mod tests {
 
     fn ch(v: Value) -> Change {
         serde_json::from_value(v).unwrap()
+    }
+
+    // its row and number were kept, then its fields: a failure in between left half a task
+    #[test]
+    fn a_task_that_cannot_be_made_whole_is_not_made() {
+        let _g = fresh();
+        let sql = |q: &str| db::with(|c| c.execute_batch(q)).unwrap();
+        sql("CREATE TRIGGER full BEFORE INSERT ON task_tags BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+        let new = ch(json!({ "title": "one", "tags": ["a"] }));
+        assert!(create(&new, &Actor::You).unwrap_err().contains("disk full"));
+        assert!(list(&Filter::default()).unwrap().is_empty());
+        sql("DROP TRIGGER full");
+        assert_eq!(
+            create(&new, &Actor::You).unwrap().short,
+            "T1",
+            "no number was used up"
+        );
     }
 
     #[test]
@@ -3089,6 +3130,7 @@ pub(crate) mod tests {
         apply_approved(
             &t.id,
             &ch(json!({ "status": "done", "resolution": "fixed" })),
+            &db::no_more,
         )
         .unwrap();
         update(&t.id, &ch(json!({ "aiMayEdit": true })), &Actor::You).unwrap();

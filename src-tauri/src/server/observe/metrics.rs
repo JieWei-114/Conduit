@@ -702,13 +702,16 @@ async fn query_route(Json(r): Json<QueryReq>) -> Json<Value> {
 // ---------- the assistant ----------
 
 /// Whether a sample is one asked for: its name contains `name`, and each `labels` pair
-/// (`key=value`, the value a part) is in its labels.
+/// (`key=value`, the value a part) is in its labels, as the assistant reads them (secrets masked),
+/// so a guess cannot find out a masked value one character at a time.
 fn wanted(s: &Sample, name: Option<&str>, labels: &[(String, String)]) -> bool {
     name.is_none_or(|n| s.name.contains(n))
         && labels.iter().all(|(k, v)| {
-            s.labels
-                .iter()
-                .any(|(sk, sv)| sk == k && sv.contains(v.as_str()))
+            s.labels.iter().any(|(sk, sv)| {
+                sk == k
+                    && sv.contains(v.as_str())
+                    && crate::server::ai::mask::named_for_ai(sk, sv).contains(v.as_str())
+            })
         })
 }
 
@@ -1021,6 +1024,12 @@ mod tests {
             Some("requests"),
             &label_filter(Some("code=200"))
         ));
+        // a masked value is not found out by asking for a part of it
+        let s = Sample {
+            labels: vec![("token".into(), "Zeb91x".into())],
+            ..s
+        };
+        assert!(!wanted(&s, None, &label_filter(Some("token=Zeb"))));
     }
 
     #[test]

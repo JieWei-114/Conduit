@@ -169,7 +169,8 @@ async fn look_up(url: &str) -> Result<(url::Url, Host), String> {
 
 /// Whether the site shows its word, asked of the site itself at each start.
 async fn proven(u: &url::Url, h: &Host, word: &str) -> bool {
-    let Ok(http) = reqwest::Client::builder().timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).resolve_to_addrs(&h.host, &h.addrs).build() else { return false };
+    // straight to it, as the test itself goes: a proxy could answer for another host
+    let Ok(http) = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).resolve_to_addrs(&h.host, &h.addrs).build() else { return false };
     let mut at = u.clone();
     at.set_path(PROOF);
     at.set_query(None);
@@ -622,6 +623,28 @@ mod tests {
     fn a_name_that_says_production_is_known() {
         assert!(["api.prod.example.com", "PROD-api", "live.example.com", "api-prd2.local", "production.x"].iter().all(|h| looks_prod(h)));
         assert!(!["product.example.com", "api.uat.example.com", "delivery.x", "reproduce.local", "livechat.x"].iter().any(|h| looks_prod(h)));
+    }
+
+    // asked through the proxy the environment names, the word came from wherever that sent it
+    #[tokio::test]
+    async fn the_proof_is_asked_of_the_site_itself_not_a_proxy() {
+        const INSIDE: &str = "CONDUIT_TEST_BEHIND_PROXY";
+        if std::env::var_os(INSIDE).is_none() {
+            // in a process of its own: the variable would send other tests' requests there too
+            let me = std::env::current_exe().unwrap();
+            let name = "server::operate::load::tests::the_proof_is_asked_of_the_site_itself_not_a_proxy";
+            let out = std::process::Command::new(me).args([name, "--exact"]).env(INSIDE, "1").env("http_proxy", "http://127.0.0.1:9").env_remove("no_proxy").env_remove("NO_PROXY").output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(PROOF, axum::routing::get(|| async { "conduit-word" }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let u = url::Url::parse(&format!("http://site.example:{}/", addr.port())).unwrap();
+        let h = Host { name: "site.example".into(), host: "site.example".into(), place: Place::Public, addrs: vec![addr] };
+        assert!(proven(&u, &h, "conduit-word").await);
     }
 
     #[test]

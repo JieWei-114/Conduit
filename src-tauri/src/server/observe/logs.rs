@@ -23,6 +23,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
+use crate::server::ai::mask::{lines_for_ai, LINES_BEFORE};
+
 /// What a command source printed lately, kept for the assistant (the panel keeps its own): at
 /// most this many lines and bytes per source, this many sources, and this many bytes in all (the
 /// oldest lines of the source quiet the longest go first).
@@ -784,7 +786,19 @@ fn rfc3339_ms(ms: i64) -> Option<String> {
         .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
 }
 
-/// The last `n` lines of a saved source, newest last, those containing `contains` only: a file is
+/// Of a source's `lines`, the last `n` containing `contains`, masked: what each says is judged by
+/// the lines around it, and matched as the assistant reads it ([`lines_for_ai`]).
+fn shown(mut lines: Vec<ReadLine>, n: usize, contains: Option<&str>) -> Vec<ReadLine> {
+    let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+    let picked = lines_for_ai(&texts, n, |l| contains.is_none_or(|c| l.contains(c)));
+    let mut at = |i: usize| lines[i].at.take();
+    picked
+        .into_iter()
+        .map(|(i, text)| ReadLine { at: at(i), text })
+        .collect()
+}
+
+/// The last `n` lines of a saved source, masked, newest last, those containing `contains` only: a file is
 /// read from disk; a command's from what it printed while open in the window; a pod source the
 /// window follows from what it kept, any other from the cluster; an SLS query run again for its
 /// window (`contains` is SLS's own full-text match there: whole words, any case).
@@ -814,7 +828,8 @@ pub async fn read_any(
         )?;
         let n = (n as u32).min(q.lines);
         let (lines, _) = super::sls::run(&q, from, to, n, contains).await?;
-        return Ok(lines.into_iter().map(|l| plain(l.text)).collect());
+        let lines = lines.into_iter().map(|l| plain(l.text)).collect();
+        return Ok(shown(lines, usize::MAX, None));
     }
     if sls.query.is_some() || sls.from.is_some() || sls.to.is_some() {
         return Err(format!(
@@ -839,37 +854,34 @@ async fn pod_lines(
     contains: Option<&str>,
 ) -> Result<Vec<ReadLine>, String> {
     let container = source["container"].as_str().filter(|c| !c.is_empty());
-    // more than asked, so a filter still finds enough
-    let want = if contains.is_some() { 5_000 } else { n as i64 };
-    let mut lines = crate::server::operate::kube::last_lines(
+    // more than asked, so a filter still finds enough, and the masking sees what came before
+    let want = if contains.is_some() { 5_000 } else { n } + LINES_BEFORE;
+    let lines = crate::server::operate::kube::last_lines(
         t,
         source["pod"].as_str().unwrap_or_default(),
         container,
-        want,
+        want as i64,
     )
     .await?;
-    lines.retain(|(_, l)| contains.is_none_or(|c| l.contains(c)));
-    let skip = lines.len().saturating_sub(n);
-    Ok(lines
+    let lines = lines
         .into_iter()
-        .skip(skip)
         .map(|(at, text)| ReadLine {
             at: Some(at).filter(|a| !a.is_empty()),
             text,
         })
-        .collect())
+        .collect();
+    Ok(shown(lines, n, contains))
 }
 
-/// What a source whose lines Conduit keeps (a command, an open pod) printed, or why there is
+/// What a source whose lines Conduit keeps (a command, an open pod) printed, masked, or why there is
 /// nothing to read.
 pub fn read(source: &Value, n: usize, contains: Option<&str>) -> Result<Vec<ReadLine>, String> {
     let name = source["name"].as_str().unwrap_or_default();
-    let matches = |l: &ReadLine| contains.is_none_or(|c| l.text.contains(c));
-    let mut lines: Vec<ReadLine> = match source["kind"].as_str() {
+    let lines: Vec<ReadLine> = match source["kind"].as_str() {
         Some("file") => {
             let path = file_path(source["path"].as_str().unwrap_or_default())?;
-            // more than asked, so a filter still finds enough
-            let want = if contains.is_some() { 50_000 } else { n };
+            // more than asked, so a filter still finds enough, and the masking sees what came before
+            let want = if contains.is_some() { 50_000 } else { n } + LINES_BEFORE;
             last_lines(&path, want)
                 .map_err(|e| format!("{} cannot be read ({e})", path.display()))?
                 .0
@@ -894,12 +906,89 @@ pub fn read(source: &Value, n: usize, contains: Option<&str>) -> Result<Vec<Read
                 .collect()
         }
     };
-    lines.retain(matches);
-    let skip = lines.len().saturating_sub(n);
-    Ok(lines.into_iter().skip(skip).collect())
+    Ok(shown(lines, n, contains))
 }
 
-/// The first line of a saved source containing `contains` (any line when `None`), and how many
+/// How long a wait goes on taking lines once one came: they are judged together, since the line
+/// that says what a block is may come after it (`kind: Secret` after its `data`).
+const SETTLE: Duration = Duration::from_millis(200);
+
+/// What `$next` (a future of `Option`, made again for each) gives until `$deadline`: the first,
+/// and those that come within [`SETTLE`] of it. Empty when none came, or there are no more. (A
+/// macro: a function taking an async closure is not provably `Send`, which a tool's answer must be.)
+macro_rules! burst {
+    ($deadline:expr, $next:expr) => {{
+        let mut got = Vec::new();
+        let mut until: Instant = $deadline;
+        while let Ok(Some(x)) = tokio::time::timeout_at(until.into(), $next).await {
+            if got.is_empty() {
+                until = $deadline.min(Instant::now() + SETTLE);
+            }
+            got.push(x);
+        }
+        got
+    }};
+}
+
+/// The lines a wait has seen, and the one it waits for among those that come.
+struct Seen<'a> {
+    contains: Option<&'a str>,
+    /// the latest lines passed over: what a new one is judged by
+    before: VecDeque<String>,
+    bytes: usize,
+    /// how many came that were not the one
+    others: usize,
+}
+
+impl<'a> Seen<'a> {
+    fn new(contains: Option<&'a str>, before: impl IntoIterator<Item = String>) -> Self {
+        let mut s = Seen {
+            contains,
+            before: VecDeque::new(),
+            bytes: 0,
+            others: 0,
+        };
+        before.into_iter().for_each(|l| s.pass(l));
+        s
+    }
+
+    fn pass(&mut self, line: String) {
+        self.bytes += line.len();
+        self.before.push_back(line);
+        while self.before.len() > LINES_BEFORE || self.bytes > 1 << 20 {
+            let Some(old) = self.before.pop_front() else {
+                break;
+            };
+            self.bytes -= old.len();
+        }
+    }
+
+    /// The first of `lines` that is the one, by its place there, masked, and matched as masked.
+    fn first(&mut self, lines: Vec<String>) -> Option<(usize, String)> {
+        let wanted = |l: &str| self.contains.is_none_or(|c| l.contains(c));
+        if lines.iter().any(|l| wanted(l)) {
+            let from = self.before.len();
+            let all: Vec<&str> = self
+                .before
+                .iter()
+                .chain(&lines)
+                .map(String::as_str)
+                .collect();
+            let hit = lines_for_ai(&all, lines.len(), wanted)
+                .into_iter()
+                .find(|(i, _)| *i >= from);
+            if let Some((i, text)) = hit {
+                self.others += i - from;
+                return Some((i - from, text));
+            }
+        }
+        self.others += lines.len();
+        lines.into_iter().for_each(|l| self.pass(l));
+        None
+    }
+}
+
+/// The first line of a saved source containing `contains` (any line when `None`), masked, and how many
 /// others came before it, waited for up to `timeout`. With `look_back`, lines from that long ago
 /// count too: a command's and an open pod's from what Conduit kept (when they arrived), a pod's
 /// read from the cluster (`sinceSeconds`), an SLS query's by the time SLS gives them. A file's
@@ -911,17 +1000,16 @@ pub async fn wait_line(
     timeout: Duration,
 ) -> Result<(Option<Value>, usize), String> {
     let name = source["name"].as_str().unwrap_or_default().to_owned();
-    let matches = |t: &str| contains.as_deref().is_none_or(|c| t.contains(c));
     let shown = |t: &str, at: Option<String>| match at {
         Some(at) => json!({ "source": name, "line": t, "at": at }),
         None => json!({ "source": name, "line": t }),
     };
     let deadline = Instant::now() + timeout;
-    let mut others = 0;
     // an SLS query, asked again every few seconds for what was written since it started looking;
     // `contains` is part of the query (SLS's own match), so every line it gives is one
     if source["kind"].as_str() == Some("sls") {
         let q = super::sls::Query::of(&source)?;
+        let mut seen = Seen::new(None, []);
         let mut cursor = super::sls::Cursor::new(super::sls::now() - look_back.as_secs() as i64);
         loop {
             let to = super::sls::now();
@@ -934,34 +1022,33 @@ pub async fn wait_line(
                 contains.as_deref(),
             );
             let (lines, _) = match tokio::time::timeout_at(deadline.into(), look).await {
-                Err(_) => return Ok((None, others)),
+                Err(_) => return Ok((None, seen.others)),
                 Ok(r) => r?,
             };
-            if let Some(l) = cursor.take(lines, to).into_iter().next() {
-                return Ok((Some(shown(&l.text, None)), others));
+            let new = cursor.take(lines, to).into_iter().map(|l| l.text).collect();
+            if let Some((_, l)) = seen.first(new) {
+                return Ok((Some(shown(&l, None)), seen.others));
             }
             if Instant::now() + super::sls::WAIT_POLL >= deadline {
-                return Ok((None, others));
+                return Ok((None, seen.others));
             }
             tokio::time::sleep(super::sls::WAIT_POLL).await;
         }
     }
     if source["kind"].as_str() == Some("file") {
         let path = file_path(source["path"].as_str().unwrap_or_default())?;
-        let (_, offset) = last_lines(&path, 0).map_err(|e| e.to_string())?;
+        let (before, offset) = last_lines(&path, LINES_BEFORE).map_err(|e| e.to_string())?;
+        let mut seen = Seen::new(contains.as_deref(), before);
         let mut follow = Follow::open(&path, offset).map_err(|e| e.to_string())?;
         while Instant::now() < deadline {
             tokio::time::sleep(POLL).await;
             if let Ok(Found::Lines(lines)) = follow.look() {
-                for l in lines {
-                    if matches(&l) {
-                        return Ok((Some(shown(&l, None)), others));
-                    }
-                    others += 1;
+                if let Some((_, l)) = seen.first(lines) {
+                    return Ok((Some(shown(&l, None)), seen.others));
                 }
             }
         }
-        return Ok((None, others));
+        return Ok((None, seen.others));
     }
     // a pod source the window has not open: its pods followed from the cluster for the wait,
     // a pod a rollout starts joining as it starts
@@ -976,6 +1063,9 @@ pub async fn wait_line(
         let since = Some(look_back.as_secs() as i64).filter(|s| *s > 0);
         let one = source["pod"].as_str().unwrap_or_default().to_string();
         let mut problems: Vec<String> = Vec::new();
+        let mut seen = Seen::new(contains.as_deref(), []);
+        // why no more lines come
+        let mut stopped: Option<String> = None;
         if !one.is_empty() {
             let (_, lines) = crate::server::operate::kube::pod_log(
                 &t,
@@ -990,68 +1080,97 @@ pub async fn wait_line(
             .map_err(hide)?;
             futures_util::pin_mut!(lines);
             loop {
-                match tokio::time::timeout_at(deadline.into(), futures_util::StreamExt::next(&mut lines)).await {
-                    Ok(Some(Ok(l))) if matches(&l) => return Ok((Some(shown(&l, None)), others)),
-                    Ok(Some(Ok(_))) => others += 1,
-                    Ok(Some(Err(e))) => return Err(hide(format!("the log of {one} stopped: {e}"))),
-                    Ok(None) => return Err(format!("the log of {one} ended (the pod stopped or went away) before such a line came")),
-                    Err(_) => return Ok((None, others)),
+                let got = burst!(deadline, async {
+                    match futures_util::StreamExt::next(&mut lines).await {
+                        Some(Ok(l)) => return Some(l),
+                        Some(Err(e)) => stopped = Some(format!("the log of {one} stopped: {e}")),
+                        None if stopped.is_none() => stopped = Some(format!("the log of {one} ended (the pod stopped or went away) before such a line came")),
+                        None => {}
+                    }
+                    None
+                });
+                let none_came = got.is_empty();
+                if let Some((_, l)) = seen.first(got) {
+                    return Ok((Some(shown(&l, None)), seen.others));
+                }
+                if let Some(why) = stopped {
+                    return Err(hide(why));
+                }
+                if none_came {
+                    return Ok((None, seen.others));
                 }
             }
         }
         // the pods there now from where they are (or `look_back` ago); one that joins, from its start
         let mut pods = follow_pods(t.clone(), container, 0, 50_000, since);
         loop {
-            match tokio::time::timeout_at(deadline.into(), pods.rx.recv()).await {
-                Ok(Some(Followed::Line(pod, l))) => {
-                    let l = format!("{pod} | {l}");
-                    if matches(&l) {
-                        return Ok((Some(shown(&l, None)), others));
+            let got = burst!(deadline, async {
+                loop {
+                    match pods.rx.recv().await? {
+                        Followed::Line(pod, l) => return Some(format!("{pod} | {l}")),
+                        Followed::Notice(n) => problems.push(n),
+                        Followed::Ready(_) => {}
+                        Followed::Failed(e) => {
+                            stopped = Some(e);
+                            return None;
+                        }
                     }
-                    others += 1;
                 }
-                Ok(Some(Followed::Notice(n))) => problems.push(n),
-                Ok(Some(Followed::Ready(_))) => {}
-                Ok(Some(Followed::Failed(e))) => return Err(hide(e)),
-                Ok(None) | Err(_) => {
-                    // nothing came: what kept a pod from being followed is part of the answer
-                    return if problems.is_empty() {
-                        Ok((None, others))
-                    } else {
-                        Err(hide(format!(
-                            "no such line came in {} s; and the pods' logs said: {}",
-                            timeout.as_secs(),
-                            problems.join("; ")
-                        )))
-                    };
-                }
+            });
+            let none_came = got.is_empty();
+            if let Some((_, l)) = seen.first(got) {
+                return Ok((Some(shown(&l, None)), seen.others));
+            }
+            if let Some(e) = stopped {
+                return Err(hide(e));
+            }
+            if none_came {
+                // nothing came: what kept a pod from being followed is part of the answer
+                return if problems.is_empty() {
+                    Ok((None, seen.others))
+                } else {
+                    Err(hide(format!(
+                        "no such line came in {} s; and the pods' logs said: {}",
+                        timeout.as_secs(),
+                        problems.join("; ")
+                    )))
+                };
             }
         }
     }
     let (earlier, mut feed) = kept(&name);
     let since = now_ms() - look_back.as_millis() as i64;
-    // nothing from before the wait unless asked for
-    let earlier = if look_back.is_zero() {
-        Vec::new()
+    // nothing from before the wait unless asked for: the lines before say only what a new one is
+    let asked = if look_back.is_zero() {
+        earlier.len()
     } else {
         earlier
+            .iter()
+            .position(|l| l.at >= since)
+            .unwrap_or(earlier.len())
     };
-    for l in earlier.iter().filter(|l| l.at >= since) {
-        if matches(&l.text) {
-            return Ok((Some(shown(&l.text, rfc3339_ms(l.at))), others));
-        }
-        others += 1;
-    }
+    let (before, mut got) = earlier.split_at(asked);
+    let mut seen = Seen::new(contains.as_deref(), before.iter().map(|l| l.text.clone()));
+    let mut new: Vec<LogLine>;
     loop {
-        match tokio::time::timeout_at(deadline.into(), feed.recv()).await {
-            Err(_) => return Ok((None, others)),
-            Ok(Ok(l)) if matches(&l.text) => {
-                return Ok((Some(shown(&l.text, rfc3339_ms(l.at))), others))
-            }
-            Ok(Ok(_)) => others += 1,
-            Ok(Err(broadcast::error::RecvError::Lagged(n))) => others += n as usize,
-            Ok(Err(broadcast::error::RecvError::Closed)) => return Ok((None, others)),
+        if let Some((i, l)) = seen.first(got.iter().map(|l| l.text.clone()).collect()) {
+            return Ok((Some(shown(&l, rfc3339_ms(got[i].at))), seen.others));
         }
+        let mut missed = 0;
+        new = burst!(deadline, async {
+            loop {
+                match feed.recv().await {
+                    Ok(l) => return Some(l),
+                    Err(broadcast::error::RecvError::Lagged(n)) => missed += n as usize,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        });
+        seen.others += missed;
+        if new.is_empty() {
+            return Ok((None, seen.others));
+        }
+        got = &new;
     }
 }
 

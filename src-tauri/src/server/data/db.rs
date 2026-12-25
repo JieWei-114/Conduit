@@ -801,6 +801,9 @@ struct ChResult {
 /// The format the rows are asked in: one JSON array per line, so they can be counted as they
 /// arrive and the read stopped at the cap instead of holding the whole result.
 const CH_FORMAT: &str = "JSONCompactEachRowWithNamesAndTypes";
+/// Asks for decimals and 64-bit integers (and wider) as text: as JSON numbers they lose digits.
+const CH_QUOTED: &str =
+    "&output_format_json_quote_64bit_integers=1&output_format_json_quote_decimals=1";
 /// The most bytes of a result read, whatever the row count.
 const CH_BYTES_MAX: usize = 16 * 1024 * 1024;
 
@@ -831,6 +834,7 @@ fn ch_parse(format: &str, lines: &[String], more: bool) -> Result<ChResult, DbEr
                 ..DbErr::msg("query", vec![line.trim().to_string()])
             });
         };
+        let values = values.into_iter().map(js_safe);
         let row: serde_json::Map<String, Value> = columns.iter().cloned().zip(values).collect();
         data.push(Value::Object(row));
     }
@@ -982,9 +986,29 @@ async fn ch_query(
                 .await;
         })))
     };
-    let res = ch_send(&client, &endpoint, &user, &pass, sql, max_rows, &net).await;
+    let send = |quoted: &str| {
+        let at = format!("{endpoint}{quoted}");
+        let (client, user, pass, net) = (&client, &user, &pass, &net);
+        async move { ch_send(client, &at, user, pass, sql, max_rows, net).await }
+    };
+    let mut res = send(CH_QUOTED).await;
+    // a user whose profile fixes the settings (readonly=1, a constraint) or an old server: the
+    // query did not run, and is sent again without them
+    if res.as_ref().is_err_and(ch_refused_quoting) {
+        res = send("").await;
+    }
     kill.disarm();
     res
+}
+
+/// Whether ClickHouse turned the request down for the settings of [`CH_QUOTED`], before running
+/// it: READONLY (164), a constraint (452), or a setting it does not know (115).
+fn ch_refused_quoting(e: &DbErr) -> bool {
+    let said = e.chain.join(" ");
+    said.contains("output_format_json_quote_")
+        && ["Code: 164.", "Code: 452.", "Code: 115."]
+            .iter()
+            .any(|c| said.contains(c))
 }
 
 /// Sends `sql` and reads its answer (see [`ch_query`]).
@@ -1545,7 +1569,10 @@ async fn pg_script(
     let mut last = Out::affected(0);
     let mut names: Vec<String> = Vec::new();
     let mut rows: Vec<Value> = Vec::new();
-    for m in client.simple_query(query).await? {
+    // read as it comes: only the rows shown are held, however many a statement returns
+    let stream = client.simple_query_raw(query).await?;
+    futures_util::pin_mut!(stream);
+    while let Some(m) = stream.try_next().await? {
         match m {
             M::RowDescription(cols) => {
                 names = unique_names(cols.iter().map(|c| c.name().to_string()));
@@ -1640,7 +1667,7 @@ const JS_SAFE_INT: u64 = 9_007_199_254_740_991;
 /// nested ones included (JSON columns, documents). The UI parses results as JSON, which would
 /// silently round a 64-bit id such as `1234567890123456789` to `1234567890123456800`; as text
 /// every digit survives. Integers within range stay numbers.
-fn js_safe(v: Value) -> Value {
+pub(super) fn js_safe(v: Value) -> Value {
     safe_with(v, &|text| Value::String(text))
 }
 
@@ -2580,17 +2607,31 @@ async fn my_run(url: &str, query: &str, read_only: bool) -> Result<Out, DbErr> {
             }
         })))
     };
-    let res = my_exec(&mut conn, query, read_only).await;
-    kill.disarm();
+    let mut stop = false;
+    let res = my_exec(&mut conn, query, read_only, &mut stop).await;
+    if stop {
+        // a cut SELECT: the server stops making rows nobody reads
+        drop(kill);
+    } else {
+        kill.disarm();
+    }
     let out = res?;
     if !out.truncated {
         let _ = conn.disconnect().await;
     }
-    // a cut result's unread rows are drained in the background as the connection drops
+    // what is left unread of a cut result (all of it, for a CALL, whose procedure runs to its
+    // end) is drained in the background as the connection drops
     Ok(out)
 }
 
-async fn my_exec(conn: &mut mysql_async::Conn, query: &str, read_only: bool) -> Result<Out, DbErr> {
+/// Runs `query` and reads its answer; `stop` is set when what it left running is a plain SELECT
+/// cut at the cap, to be killed.
+async fn my_exec(
+    conn: &mut mysql_async::Conn,
+    query: &str,
+    read_only: bool,
+    stop: &mut bool,
+) -> Result<Out, DbErr> {
     use mysql_async::prelude::Queryable;
     if read_only {
         // Preparing it first proves it is one statement (MySQL prepares no more than one), so
@@ -2690,6 +2731,7 @@ async fn my_exec(conn: &mut mysql_async::Conn, query: &str, read_only: bool) -> 
             }
             if !ended {
                 // the connection is dropped with the rest unread (see `my_run`)
+                *stop = final_set && script.as_ref().is_some_and(|s| s.ends_in_select);
                 out.note = script_note(script.as_ref(), done + 1, 0);
                 if final_call {
                     let cut = format!(
@@ -2789,6 +2831,9 @@ struct Script {
     calls: Vec<bool>,
     /// it opens a transaction or turns autocommit off
     transaction: bool,
+    /// the last statement is a plain SELECT (not `INSERT … RETURNING`, say): stopping it undoes
+    /// nothing
+    ends_in_select: bool,
 }
 
 /// `query`'s layout, or `None` when it cannot be sure: the readings disagree or cannot be made,
@@ -2821,7 +2866,8 @@ fn mysql_script(query: &str) -> Option<Script> {
                 || s.iter().any(|w| w == "autocommit");
             calls.push(first == "call");
         }
-        let this = Script { calls, transaction };
+        let ends_in_select = statements.last().is_some_and(|s| s[0] == "select");
+        let this = Script { calls, transaction, ends_in_select };
         match &found {
             Some(f) if *f != this => return None,
             _ => found = Some(this),
@@ -4252,6 +4298,35 @@ mod tests {
         assert_eq!(out.rows[0], json!({ "n": 0 }));
     }
 
+    // Decimals came as JSON numbers and lost digits, and so did 64-bit ids on a server that does
+    // not quote them by itself; a user who may not change settings still gets an answer
+    #[tokio::test]
+    async fn clickhouse_numbers_keep_their_digits_and_a_user_with_fixed_settings_still_reads() {
+        for fixed in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let answer = move |axum::extract::RawQuery(q): axum::extract::RawQuery| async move {
+                use axum::response::IntoResponse;
+                let q = q.unwrap_or_default();
+                let asks = |s: &str| q.contains(&format!("output_format_json_quote_{s}=1"));
+                if fixed && (asks("decimals") || asks("64bit_integers")) {
+                    let why = "Code: 164. DB::Exception: Cannot modify 'output_format_json_quote_decimals' setting in readonly mode. (READONLY)";
+                    return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, why).into_response();
+                }
+                let quote = if asks("decimals") { "\"" } else { "" };
+                let body = format!("[\"id\",\"d\"]\n[\"UInt64\",\"Decimal(38, 4)\"]\n[9007199254740993,{quote}12345678901234567890.1234{quote}]\n");
+                ([("x-clickhouse-format", CH_FORMAT)], body).into_response()
+            };
+            let app = axum::Router::new().route("/", axum::routing::post(answer));
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let out = ch_run(&format!("http://{addr}/"), "select id, d from t", true, QUERY_TIMEOUT).await.ok().unwrap();
+            assert_eq!(out.rows[0]["id"], "9007199254740993");
+            if !fixed {
+                assert_eq!(out.rows[0]["d"], "12345678901234567890.1234");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_clickhouse_write_is_a_write_whether_or_not_the_server_names_a_format() {
         // one server version sends no format for an INSERT, another names the default one
@@ -4346,6 +4421,9 @@ mod tests {
     fn a_mysql_script_is_laid_out_by_statement() {
         let calls = |q: &str| mysql_script(q).map(|s| s.calls);
         assert_eq!(calls("CALL p()"), Some(vec![true]));
+        // only a plain SELECT may be stopped part way
+        let stops = |q: &str| mysql_script(q).unwrap().ends_in_select;
+        assert!(stops("select 1") && !stops("INSERT INTO t VALUES (1) RETURNING id") && !stops("CALL p()"));
         assert_eq!(calls("call p(); select 1;"), Some(vec![true, false]));
         assert_eq!(
             calls("INSERT INTO t VALUES (1); SELECT COUNT(*) FROM t"),
@@ -4486,6 +4564,36 @@ mod tests {
         .ok()
         .unwrap();
         assert_eq!((out.affected, out.row_count), (None, 0));
+    }
+
+    /// The server went on making the rows of a SELECT cut at the cap, for minutes: it is stopped.
+    #[tokio::test]
+    #[ignore = "needs MySQL: set CONDUIT_E2E_MYSQL and run with -- --ignored"]
+    async fn a_cut_mysql_select_stops_on_the_server() {
+        let url = std::env::var("CONDUIT_E2E_MYSQL").expect("CONDUIT_E2E_MYSQL names the server");
+        let mark = uuid::Uuid::new_v4().simple().to_string();
+        let many = "information_schema.collations";
+        let q = format!("SELECT '{mark}', a.id FROM {many} a, {many} b, {many} c, {many} d");
+        assert!(my_run(&url, &q, true).await.ok().unwrap().truncated);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let left = format!("SELECT COUNT(*) AS n FROM information_schema.processlist WHERE info LIKE '%{mark}%' AND id <> CONNECTION_ID()");
+        assert_eq!(my_run(&url, &left, true).await.ok().unwrap().rows, vec![json!({ "n": 0 })]);
+    }
+
+    /// A script's SELECT was held whole before it was cut: only the rows shown are.
+    #[tokio::test]
+    #[ignore = "needs Postgres: set CONDUIT_E2E_POSTGRES and run with -- --ignored"]
+    async fn a_postgres_script_holds_only_the_rows_it_shows() {
+        let url = std::env::var("CONDUIT_E2E_POSTGRES").expect("CONDUIT_E2E_POSTGRES names the server");
+        let q = "SELECT 1; SELECT i, repeat('x', 1000) AS x FROM generate_series(1, 1000000) i";
+        let out = pg_run(&url, q, false).await.ok().unwrap();
+        assert!(out.truncated && out.rows.len() == ROWS_MAX);
+        assert!(out.note.unwrap().starts_with("Ran 2 statements"));
+        let mut used: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut used) };
+        // bytes on macOS, KB on Linux: the gigabyte sent is over either
+        let mb = used.ru_maxrss >> if cfg!(target_os = "macos") { 20 } else { 10 };
+        assert!(mb < 500, "{mb} MB");
     }
 
     /// MySQL showed the first statement's result of a script and lost the rest: every statement
