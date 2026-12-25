@@ -46,6 +46,7 @@ it is not installed already).
 | `sources.test.mjs`, `ask.test.mjs` | Files, folders and web pages read, found and shown; a question answered from them, each sentence checked against its source |
 | `code.test.mjs` | The code map: folders added and left out, definitions found by words, what uses them |
 | `evolve.test.mjs` | A skill's tests, a better text offered and taken, going back, no worse one ever offered (a stand-in for the AI) |
+| `draw.test.mjs` | A page its own program draws is read as a browser shows it, and that program reaches nothing on this Mac |
 | `media.test.mjs` | Pictures and videos against a stand-in maker: the price before, the month's limit, nothing sent twice, the key never shown |
 | `load.test.mjs` | Load tests of a service written there: counts equal to what it saw, a rate kept, the stops, the ceilings, whose address it is, no credential kept |
 | `safety.test.mjs` | Safety checks on a site and a folder with planted weak spots, and on clean ones where nothing may be found |

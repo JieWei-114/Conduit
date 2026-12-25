@@ -919,15 +919,19 @@ src-tauri/src/
       metrics.rs          /api/metrics/*      Prometheus scrapes, PromQL, command tables; the assistant's reads and waits
       config.rs           /api/config/*       settings files and command output read into flat keys
       diag.rs             /api/diag/*         TCP / TLS / DNS / HTTP-ping
+      safety.rs           /api/safety/*       weak spots of a site, a code folder and its dependencies
     operate/
       kube.rs             /api/deploy/k8s/*   Kubernetes Deployments: rollouts, restarts, scaling
       ci.rs               /api/deploy/ci/*    CI pipelines: runs, triggers, cancels
       commands.rs         /api/commands/*     registered commands: run once, or stream their lines
+      load.rs             /api/load/*         load tests of your own services, with their ceilings
       recipes/            /api/ops/*          the recipe engine (Utils recipes, request variables)
     ai/
       assistant.rs        /api/ai/*           what the assistant prepares and its results; what it may read
       mask.rs             what the assistant sees with secrets masked
       panel/              /api/ai-panel/*     the AI panel's store (SQLite): tasks, inbox, notes, rules, sessions, agents, overview; live SSE
+      files/              /api/ai/files/*     what a PDF, scan, Word, Excel or web page says, page by page; searching the web
+      code/               /api/code/*         the map of your code folders, in memory
       mcp/                /mcp, /api/mcp/*    the MCP server: its token, instructions, prompts and tools (tools/, one file per area);
                           /api/ai/now, /event the hooks' endpoints (hook.rs)
       claude/             /api/claude/*       the MCP & plugins page: Claude Code's servers and plugins, switched and checked
