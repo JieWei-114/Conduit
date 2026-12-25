@@ -13,7 +13,7 @@ use once_cell::sync::Lazy;
 use rusqlite::{Connection, OptionalExtension};
 
 /// Each schema version, in order. A new version is appended; one already shipped never changes.
-const MIGRATIONS: &[&str] = &[
+pub(super) const MIGRATIONS: &[&str] = &[
     // 1: everything the panel holds
     r#"
     CREATE TABLE topics (
@@ -662,7 +662,7 @@ static DB: Lazy<Mutex<Option<Db>>> = Lazy::new(|| Mutex::new(None));
 static TEST_PATH: Lazy<Mutex<Option<PathBuf>>> = Lazy::new(|| Mutex::new(None));
 
 /// Where the store is: the data folder's `conduit-ai.db` (a test's own file under test).
-fn store_path() -> PathBuf {
+pub(super) fn store_path() -> PathBuf {
     #[cfg(test)]
     if let Some(p) = TEST_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return p;
@@ -738,7 +738,7 @@ pub(crate) fn register_functions(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-fn migrate(conn: &Connection) -> Result<(), String> {
+pub(super) fn migrate(conn: &Connection) -> Result<(), String> {
     let at = conn
         .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
         .map_err(|e| e.to_string())? as usize;
@@ -774,7 +774,7 @@ fn migrate(conn: &Connection) -> Result<(), String> {
 /// Run `f` on the store, opening it in the data folder on first use (or again when the data
 /// folder moved). Errors come back as text for the panel and the assistant.
 /// How many daily copies of the store are kept.
-const BACKUPS_KEPT: usize = 7;
+pub(super) const BACKUPS_KEPT: usize = 7;
 
 /// A whole, consistent copy of the store at `file` (owner-only), even while it is written.
 fn copy_whole(c: &Connection, file: &Path) -> Result<(), String> {
@@ -804,6 +804,26 @@ fn copy_whole(c: &Connection, file: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A whole copy of the store as `file` in the `backups` folder (made owner-only if it is not
+/// there), on disk when this returns.
+pub(super) fn keep_copy(conn: &Connection, file: &Path) -> Result<(), String> {
+    let dir = file.parent().ok_or("a backup needs a folder")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{} could not be made ({e})", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    // under another name until it is whole: one cut short is no copy
+    let part = file.with_extension("part");
+    let _ = std::fs::remove_file(&part);
+    copy_whole(conn, &part)?;
+    std::fs::File::open(&part).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+    std::fs::rename(&part, file).map_err(|e| e.to_string())?;
+    // the name too: a power cut must not leave the copy without it
+    std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|e| e.to_string())
+}
+
 /// Before a newer Conduit changes the store's form: a copy as it was, `backups/before-<version>-<date>.db`,
 /// since an older Conduit cannot open it afterwards and the day's copy may be hours old. A copy
 /// that cannot be made is told, and does not keep the user out of their store.
@@ -812,24 +832,11 @@ fn copy_before_upgrade(conn: &Connection, path: &Path) {
     if at == 0 || at >= MIGRATIONS.len() {
         return;
     }
-    let dir = path.with_file_name("backups");
-    let file = dir.join(format!("before-{}-{}.db", MIGRATIONS.len(), chrono::Local::now().format("%Y-%m-%d")));
+    let file = path.with_file_name("backups").join(format!("before-{}-{}.db", MIGRATIONS.len(), chrono::Local::now().format("%Y-%m-%d")));
     if file.exists() {
         return;
     }
-    let made = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
-        // under another name until it is whole: one cut short is no copy
-        let part = file.with_extension("part");
-        let _ = std::fs::remove_file(&part);
-        copy_whole(conn, &part)?;
-        std::fs::rename(&part, &file).map_err(|e| e.to_string())
-    });
-    match made {
+    match keep_copy(conn, &file) {
         Ok(()) => eprintln!("ai panel: the store as it was (version {at}) is kept in {}", file.display()),
         Err(e) => eprintln!("ai panel: no copy of the store was made before its upgrade ({e})"),
     }
@@ -839,37 +846,29 @@ fn copy_before_upgrade(conn: &Connection, path: &Path) {
 /// are the user's long memory, and one disk error should not take them. The newest
 /// [`BACKUPS_KEPT`] are kept. Returns the copy made today, if one was made now.
 pub fn back_up_daily() -> Result<Option<PathBuf>, String> {
-    let dir = store_path()
-        .parent()
-        .map(|p| p.join("backups"))
-        .ok_or("the store has no folder")?;
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("{} could not be made ({e})", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
+    let dir = store_path().with_file_name("backups");
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let file = dir.join(format!("conduit-ai-{today}.db"));
     let made = if file.exists() {
         None
     } else {
-        // under another name until it is whole: one cut short is no copy, and would stand in for
-        // the day's
-        let part = file.with_extension("part");
-        let _ = std::fs::remove_file(&part);
-        with(|c| Ok(copy_whole(c, &part)))??;
-        std::fs::rename(&part, &file).map_err(|e| e.to_string())?;
+        with(|c| Ok(keep_copy(c, &file)))??;
         Some(file)
     };
-    let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)
+    trim_copies(&dir, "conduit-ai-")?;
+    Ok(made)
+}
+
+/// Of the copies in `dir` whose name starts with `kind` and a date, the newest [`BACKUPS_KEPT`]
+/// stay.
+pub(super) fn trim_copies(dir: &Path, kind: &str) -> Result<(), String> {
+    let mut old: Vec<PathBuf> = std::fs::read_dir(dir)
         .map_err(|e| e.to_string())?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("conduit-ai-") && n.ends_with(".db"))
+                .is_some_and(|n| n.starts_with(kind) && n.ends_with(".db"))
         })
         .collect();
     old.sort();
@@ -877,7 +876,7 @@ pub fn back_up_daily() -> Result<Option<PathBuf>, String> {
     for p in old.into_iter().take(extra) {
         let _ = std::fs::remove_file(p);
     }
-    Ok(made)
+    Ok(())
 }
 
 /// [`open_at`] where it may wait (another process holding the file: the busy retry, a

@@ -47,7 +47,7 @@ dom_query = { version = "0.30", features = ["markdown"] }
 encoding_rs = "0.8"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # the AI panel's store (tasks, memory, inbox, agents, sessions): SQLite built in, with FTS5 search
-rusqlite = { version = "0.43", features = ["bundled", "functions"] }
+rusqlite = { version = "0.43", features = ["backup", "bundled", "functions"] }
 # the Deploy panel's Kubernetes side: the user's kubeconfig (exec plugins included), watches.
 # The oldest API version it offers: Deployments, ReplicaSets, Pods and Events read the same on
 # every cluster still supported.

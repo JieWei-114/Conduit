@@ -67,7 +67,7 @@ These are known and left as they are; each is explained where it lives in the co
 | `conduit-files/` | The files and web pages added under **Sources**, and what was read of them | The data folder |
 | `conduit-media/` | The pictures and videos made | The data folder |
 | `conduit-load.json` | The last 30 load tests (addresses without their query, never headers or bodies), and which private addresses you said are yours | The data folder |
-| `backups/` | Owner-only daily copies of `conduit-ai.db` (the newest 7), and one as it was before each upgrade of its form (`before-<version>-<date>.db`) | The data folder |
+| `backups/` | Owner-only daily copies of `conduit-ai.db` (the newest 7), one as it was before each upgrade of its form (`before-<version>-<date>.db`), and one as it was before each restore (`before-restore-<time>.db`, the newest 7) | The data folder |
 | `client-backups/`, `claude-code-backups/` | Owner-only copies of the client files Connect and **MCP & plugins** change, taken before each change (the newest 20 per file): they hold what those files hold, the MCP token and Claude Code's tokens included | The data folder |
 | `claude-code-checks.json` | The hashes of the server definitions you said yes to on **Check** | The data folder |
 | The Keychain item `secrets` of the service `my.conduit` | The secrets and the MCP token, together | The login keychain (Keychain Access shows them). The development server keeps them in `conduit-keychain-dev.json` and `conduit-mcp-token` in the data folder instead. |
@@ -85,6 +85,13 @@ may hold secrets too.
 
 Do not copy any of them into a shared folder, a ticket or a chat. **Reset data** (Settings, **Danger zone**, confirmed by typing `reset`) clears settings,
 connections and requests and their Keychain secrets; it keeps the AI panel's store and the token.
+
+**Restore** (Settings, **Backups**) replaces the AI panel's store with one of the copies in `backups/`.
+Only Conduit's own window can ask for it, as for Reset data: the routes need the session key, and
+the assistant has no tool for it. It takes a name from the list Conduit makes of that folder, never a
+path, and follows no link. A revoked token stays revoked, a pause stays on, and a tool you switched
+off stays off. The rest of the rules, and each agent's tools, are as they were in the backup: look at
+them after restoring an old one.
 
 ## Webhooks and tunnels
 

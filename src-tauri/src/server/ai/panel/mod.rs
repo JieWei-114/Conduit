@@ -5,6 +5,7 @@
 pub mod agents;
 pub mod alike;
 pub mod ask;
+pub mod backups;
 pub mod continuity;
 pub mod conversations;
 pub mod db;
@@ -153,7 +154,8 @@ pub fn clip(s: &str, max: usize) -> String {
 }
 
 pub fn changed(what: &'static str) {
-    if what == "tasks" {
+    // "all": the store itself was replaced (a restore)
+    if matches!(what, "tasks" | "all") {
         TASKS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let _ = CHANGES.send(what);
@@ -182,6 +184,7 @@ pub fn routes() -> Router {
         .nest("/evolve", evolve::routes())
         .nest("/overview", overview::routes())
         .nest("/bin", recycle::routes())
+        .nest("/backups", backups::routes())
 }
 
 /// Each change as it happens, so the window reads what changed again.
@@ -204,6 +207,7 @@ async fn events() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
 /// what has been in the recycle bin 30 days.
 /// Run at start and every hour after, so it holds for a Conduit left open for weeks too.
 pub fn trim_to_rules() {
+    backups::clear_cut_short();
     if let Err(e) = db::back_up_daily() {
         eprintln!("ai panel: today's copy of the store was not made ({e})");
     }

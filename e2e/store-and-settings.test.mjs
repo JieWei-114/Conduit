@@ -5,7 +5,7 @@ import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { launchBrowser, startConduit, tempPath } from './lib/conduit.mjs';
+import { launchBrowser, shot, startConduit, tempPath, until } from './lib/conduit.mjs';
 
 let browser;
 before(async () => {
@@ -124,6 +124,101 @@ describe('Settings', () => {
     assert.ok(existsSync(target), 'the folder was made');
     await panel.getByText(/This run was started with --port and --data/).waitFor();
     assert.deepEqual(page.errors, []);
+  });
+});
+
+describe('Backups of the AI panel', () => {
+  const add = async (c, title) => (await c.api('/api/ai-panel/tasks', { method: 'POST', body: { title } })).json.value;
+  const copies = (c) => c.api('/api/ai-panel/backups').then((r) => r.json.value);
+  const restore = (c, name) => c.api('/api/ai-panel/backups/restore', { method: 'POST', body: { name } });
+  const dailyMade = (c) => until(async () => (await copies(c)).length > 0, 15000, 'no daily copy was made');
+
+  it('puts one back from Settings once confirmed, open pages and all, and the state before it can come back', async () => {
+    const c = await startConduit();
+    try {
+      await dailyMade(c);
+      await add(c, 'written after the copy');
+      const page = await c.page(browser, { tab: 'AI' });
+      await page.getByRole('navigation', { name: 'AI panel' }).getByRole('button', { name: /^Tasks/ }).click();
+      await page.getByText('written after the copy').first().waitFor();
+      await page.keyboard.press('Meta+k');
+      await page.keyboard.type('Restore a backup');
+      await page.keyboard.press('Enter');
+      const part = page.locator('#backups');
+      await part.getByText('Daily copy').waitFor();
+      await part.getByText('Saved connections, requests and environments are not in these copies').waitFor();
+      await part.getByText(/^0 tasks · 0 notes/).waitFor();
+      await part.getByRole('button', { name: /^Restore the copy/ }).click();
+      const ask = page.getByRole('alertdialog');
+      assert.match(await ask.textContent(), /Replaced.*tasks, notes.*Not touched:.*saved connections.*copied first/s);
+      await shot(page, 'restore-confirm');
+      await ask.getByRole('button', { name: 'Cancel' }).click();
+      assert.equal((await copies(c)).length, 1, 'Cancel restored');
+      await part.getByRole('button', { name: /^Restore the copy/ }).click();
+      await ask.getByRole('button', { name: 'Restore', exact: true }).click();
+      await part.getByText(/^Restored the AI panel/).waitFor({ timeout: 10000 });
+      await part.getByText(/^1 task · 0 notes/).waitFor();
+      // the AI page, open since before, shows it without a reload
+      await page.getByRole('button', { name: /Back to/ }).click();
+      await page.getByText('written after the copy').first().waitFor({ state: 'detached', timeout: 5000 });
+      const kept = (await copies(c)).find((b) => b.why === 'restore');
+      assert.equal((await restore(c, kept.name)).json.ok, true);
+      await page.getByText('written after the copy').first().waitFor({ timeout: 5000 });
+      assert.deepEqual(page.errors, []);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('leaves the old data or the new, whole, when Conduit is killed at any moment of it', async () => {
+    const c = await startConduit();
+    try {
+      await dailyMade(c);
+      const N = 60;
+      const fill = async (letter) => {
+        for (let i = 0; i < N; i++) {
+          const r = await c.api('/api/ai-panel/tasks', { method: 'POST', body: { title: `${letter}${i}`, details: `${letter} `.repeat(8000) } });
+          assert.equal(r.json.ok, true, r.text);
+        }
+      };
+      const empty = (await copies(c))[0].name;
+      const letters = async () => {
+        const all = (await c.api('/api/ai-panel/backups')).json;
+        assert.equal(all.ok, true, all.error);
+        const tasks = (await c.api('/api/ai-panel/tasks')).json.value;
+        return (Array.isArray(tasks) ? tasks : tasks.tasks).map((t) => t.title[0]);
+      };
+      // two whole states, A and B, each as a copy
+      await fill('A');
+      assert.equal((await restore(c, empty)).json.ok, true);
+      const a = (await copies(c)).find((b) => b.why === 'restore').name;
+      await fill('B');
+      const began = Date.now();
+      assert.equal((await restore(c, a)).json.ok, true);
+      const took = Date.now() - began;
+      const b = (await copies(c)).filter((x) => x.why === 'restore').map((x) => x.name).sort().at(-1);
+      const bytes = [a, b].map((name) => [name, readFileSync(join(c.dir, 'backups', name))]);
+      const ended = new Set();
+      const rounds = 14;
+      for (let i = 0; i < rounds; i++) {
+        const now = (await letters())[0];
+        // both copies are there each round: only the newest few are kept
+        for (const [name, data] of bytes) writeFileSync(join(c.dir, 'backups', name), data, { mode: 0o600 });
+        const asked = restore(c, now === 'A' ? b : a).catch(() => null);
+        await new Promise((r) => setTimeout(r, (took * 1.1 * i) / (rounds - 1)));
+        process.kill(c.pid, 'SIGKILL');
+        await c.restart();
+        await asked;
+        const after = await letters();
+        assert.equal(after.length, N, `${after.length} tasks after a kill in round ${i}`);
+        assert.equal(new Set(after).size, 1, `a mix of both after a kill in round ${i}`);
+        ended.add(after[0] === now ? 'old' : 'new');
+      }
+      assert.deepEqual([...ended].sort(), ['new', 'old'], 'the kills did not fall on both sides of the swap');
+      assert.deepEqual(readdirSync(c.dir).filter((f) => f.includes('restoring')), [], 'a cut-short copy of the data stayed');
+    } finally {
+      await c.stop();
+    }
   });
 });
 

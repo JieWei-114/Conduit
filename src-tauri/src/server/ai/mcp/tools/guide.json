@@ -591,6 +591,7 @@
         "Run (a query that changes data asks twice), Cancel (asks the database to stop it)",
         "List tables (List collections); click one for its first rows; Columns (Fields) for its columns",
         "Save, Delete (asks twice)",
+        "Save query: keeps the query under a name, with its driver and the name of the saved connection it is on (asks before it replaces another). Saved queries: a click opens one in a tab without running it, and says so when it opens on another connection than the user was on, or its connection is gone; Rename, Delete (asks twice); a field finds one once there are more than 8 (⌘K the same)",
         "Export CSV (UTF-8 with a byte order mark, so Excel reads it right), Export JSON"
       ],
       "ai": [

@@ -133,7 +133,8 @@ describe('Connect, per client', () => {
     // broken: refused, the file as it was
     await pick('Antigravity').click();
     await card().getByRole('button', { name: 'Connect again' }).click();
-    await card().getByText(/not valid JSON[\s\S]*nothing was written/).waitFor();
+    // the refusal of this click: the list of what changed says the same words before it
+    await card().getByRole('status').filter({ hasText: /not valid JSON[\s\S]*nothing was written/ }).waitFor();
     assert.equal(read('.gemini/config/mcp_config.json'), '{ "mcpServers": { }, }');
     writeFileSync(join(home, '.gemini/config/mcp_config.json'), '{}\n');
   });

@@ -48,9 +48,26 @@ The index is SQLite's own, kept by plain triggers, and the case folding is a fun
 only in its own queries, so `sqlite3`, DB Browser or an older Conduit on the same folder can still
 write to the store. An older Conduit refuses to start on a newer store, and one already running
 then finds no Chinese in its searches: quit it before starting a newer build (there is no way
-back to an older store version but a backup: the daily ones, and `before-<version>-<date>.db`, a copy made
+back to an older store version but a backup, put in place by hand: the daily ones, and `before-<version>-<date>.db`, a copy made
 just before an upgrade). The daily backups (`backups/`, a week kept)
 have their search index built again from their own rows, so a copy put back finds what it holds.
+
+**Restore** (Settings, **Backups**; `panel/backups.rs`) puts one of those copies back while Conduit
+runs. The backup is copied beside the store and only that copy is worked on: SQLite's integrity
+check, a version this Conduit knows, the upgrades it is behind by. Then, with the store held, what is
+there now is copied to `backups/before-restore-<time>.db` (the newest 7 kept), and the store's content
+is replaced in one SQLite transaction through the connection that has it open: a crash leaves the
+old store or the new one. If any step before that fails, nothing has changed. These stay as they
+are now, whatever the backup says:
+
+- agent tokens: one revoked since stays revoked. One whose agent is not in the backup is revoked
+- the assistants connected now and their sessions
+- a pause, and tools switched off (those switched off in the backup are off too)
+- pictures and videos, whose files no backup holds, and what they cost this month
+- the numbers given out: no T12 or N3 is given twice
+
+The files under **Sources** are not in the store and are not touched.
+
 The store itself holds no embeddings: a person's notes are hundreds to thousands of items. The few notes that bear on a
 task as it starts are picked by the words they share with it (Latin words of three letters or
 more, Chinese two characters side by side), not by search, and the assistant searches for more

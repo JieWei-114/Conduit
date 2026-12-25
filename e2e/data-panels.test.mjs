@@ -12,6 +12,7 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { launchBrowser, service, shot, startConduit, until } from './lib/conduit.mjs';
 
 const PG = service('POSTGRES');
@@ -857,6 +858,88 @@ describe('What is shown of one server never acts on, or shows under, another', (
     await db.getByPlaceholder('Name to save as').press('Enter');
     await db.getByText('Saved "one"').waitFor({ timeout: 3000 });
     assert.match(await conns(), /two\.test/);
+    assert.deepEqual(page.errors, []);
+    await page.context().close();
+  });
+
+  it('DB: a saved query opens in a tab without running, says when the connection is another, and keeps no password', async () => {
+    const A = 'postgres://u@one.test/app';
+    await c.seed({
+      'conduit.db.conns.v1': [{ name: 'one', driver: 'postgres', url: A }, { name: 'live', driver: 'postgres', url: 'postgres://u@two.test/app' }],
+      'conduit.db.history.v1': [],
+      'conduit.db.queries.v1': [],
+      'conduit.db.tabs.v1': { tabs: [{ id: 1, form: { driver: 'postgres', url: A, query: '' }, picked: 'one' }], activeId: 1 },
+    });
+    let page = await c.page(browser, { tab: 'DB' });
+    const asked = [];
+    const mock = () => page.route('**/api/db/query', (route) => (asked.push(1), route.fulfill({ json: { ok: true, columns: ['n'], rows: [], rowCount: 0 } })));
+    await mock();
+    let db = page.getByRole('tabpanel', { name: 'DB' });
+    const query = () => db.locator('textarea[aria-label="Query"]:visible');
+    const picked = () => db.getByLabel('Saved connections').inputValue();
+    const saveAs = async (name) => {
+      await db.getByRole('button', { name: 'Save query' }).click();
+      await db.getByPlaceholder('Name for this query').fill(name);
+      await db.getByPlaceholder('Name for this query').press('Enter');
+    };
+    // a password in a URL inside it, as in the history: in the Keychain, not the data file
+    const text = "select * from dblink('postgres://bob:QUERY-PW@host/db', 'select 1')";
+    await query().fill(text);
+    await saveAs('slow orders');
+    await db.getByText('Saved "slow orders"').waitFor({ timeout: 3000 });
+    await until(async () => (await readFile(join(c.dir, 'conduit-data.json'), 'utf8')).includes('slow orders'), 5000);
+    const file = await readFile(join(c.dir, 'conduit-data.json'), 'utf8');
+    assert.ok(!file.includes('QUERY-PW'), 'the password is in the data file');
+    assert.ok(!JSON.parse(file)['conduit.db.queries.v1'].includes('one.test'), 'the connection’s URL was saved with the query');
+
+    // after a reload, from another connection: a tab of its own on the query's connection, said, not run
+    await page.context().close();
+    page = await c.page(browser, { tab: 'DB' });
+    await mock();
+    db = page.getByRole('tabpanel', { name: 'DB' });
+    await db.getByLabel('Saved connections').selectOption('live');
+    await query().fill('select mine');
+    await page.keyboard.press('Meta+k');
+    await page.keyboard.type('slow orders');
+    await page.keyboard.press('Enter');
+    await db.getByText(/This tab is on "one", where the query was saved, not on "live"/).waitFor({ timeout: 3000 });
+    assert.equal(await query().inputValue(), text);
+    assert.equal(await picked(), 'one');
+    await shot(page, 'db-saved-query');
+    await db.getByRole('tab').first().click();
+    assert.deepEqual([await picked(), await query().inputValue()], ['live', 'select mine'], 'the tab the user was in changed');
+
+    // its name taken by another query asks first
+    await db.getByRole('button', { name: 'New tab with the same connection' }).click();
+    await query().fill('select other');
+    await saveAs('slow orders');
+    await db.getByText('"slow orders" already exists. Press Save query again to replace it.').waitFor({ timeout: 3000 });
+    assert.ok((await page.evaluate(() => localStorage.getItem('conduit.db.queries.v1'))).includes('dblink'));
+    await db.getByRole('button', { name: 'Cancel' }).first().click();
+
+    // renamed, then its connection gone: it opens with none, and says why
+    const list = db.getByRole('list', { name: 'Saved queries' });
+    await list.getByRole('button', { name: 'Rename' }).click();
+    await db.getByPlaceholder('New name').fill('orders');
+    await db.getByPlaceholder('New name').press('Enter');
+    await db.getByText('Renamed "slow orders" to "orders"').waitFor({ timeout: 3000 });
+    await page.evaluate(() => {
+      const q = JSON.parse(localStorage.getItem('conduit.db.queries.v1'));
+      localStorage.setItem('conduit.db.queries.v1', JSON.stringify(q.map((x) => ({ ...x, conn: 'gone' }))));
+    });
+    await page.reload();
+    db = page.getByRole('tabpanel', { name: 'DB' });
+    await list.getByRole('button', { name: /^orders/ }).click();
+    await db.getByText(/saved on "gone", which is no longer among your saved connections/).waitFor({ timeout: 3000 });
+    assert.equal(await picked(), '');
+    assert.equal(asked.length, 0, 'opening a saved query ran it');
+
+    await list.getByRole('button', { name: /^Delete/ }).click();
+    assert.equal(await list.getByText('orders', { exact: true }).count(), 1, 'deleted on the first click');
+    await page.waitForTimeout(700); // sooner is taken for a double-click
+    await list.getByRole('button', { name: 'Click again to delete' }).click();
+    await db.getByText('Deleted "orders"').waitFor({ timeout: 3000 });
+    assert.equal(await page.evaluate(() => localStorage.getItem('conduit.db.queries.v1')), '[]');
     assert.deepEqual(page.errors, []);
     await page.context().close();
   });

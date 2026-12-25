@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { RESET_FLAG } from '../../lib/storeStatus';
 import { discardPending, LongField, PanelHead, Section } from '../../components/ui';
+import { Backups } from './Backups';
 import { formProblems } from './settingsForm';
 
 interface Values {
@@ -279,6 +280,7 @@ export default function SettingsPanel({ onClose, backTo }: { onClose: () => void
             These settings are kept in <code>{view.file}</code>.
           </div>
         )}
+        <Backups />
         <DangerZone />
       </div>
     </div>
@@ -318,7 +320,7 @@ function DangerZone() {
           <b>Reset data</b>
           <div className="hint m-0">
             Erases every saved connection, request, form and environment, and their secrets in the Keychain. The AI panel's
-            tasks, notes and sessions are kept. It cannot be undone: what runs in this window (commands, follows, streams)
+            tasks, notes and sessions are kept. It cannot be undone, and no backup holds what it erases: what runs in this window (commands, follows, streams)
             stops first, then Conduit reloads empty.
           </div>
         </div>
