@@ -20,6 +20,7 @@ In the order of the panel's nav, in three groups (Work; How it works; What it di
 | Tasks | Work items, by topic, with sub-tasks |
 | Notes | Knowledge, lessons, questions and notes, each a tab; by topic |
 | Sources | Files and web pages the assistant may read and search: PDF, Word, Excel, pictures (their text), Markdown, code |
+| Web | Search and read the web, choose the search engines, keep a site, and what the assistants looked up |
 | Code | A map of the code folders added: what is defined where, what uses it, the parts most used |
 | Recycle bin | Notes and tasks deleted in the last 30 days, each with why it went and who deleted it; Restore |
 | Skills | Procedures for a kind of work, followed by every session; each with tests, its versions, and Improve |
@@ -50,7 +51,7 @@ then finds no Chinese in its searches: quit it before starting a newer build (th
 back to an older store version but a backup: the daily ones, and `before-<version>-<date>.db`, a copy made
 just before an upgrade). The daily backups (`backups/`, a week kept)
 have their search index built again from their own rows, so a copy put back finds what it holds.
-No embeddings: a person's notes are hundreds to thousands of items. The few notes that bear on a
+The store itself holds no embeddings: a person's notes are hundreds to thousands of items. The few notes that bear on a
 task as it starts are picked by the words they share with it (Latin words of three letters or
 more, Chinese two characters side by side), not by search, and the assistant searches for more
 itself. The old `conduit-todo.json` is imported once on first
@@ -230,6 +231,29 @@ failed, and rewrites the skill, twice at most. The new text is then set against 
 tests kept apart, by a judge who is not told which is which. The page says whether it
 did better, and only the user's yes puts it in use; every older text is kept to go back to. It tests answers, not work
 done with tools. `skill_test_add` proposes a test, which waits for the user.
+
+## Sources (`sources.rs`, `ai/files`)
+
+The originals are in `conduit-files/` in the data folder, each once whatever it is called, with what
+every page says in `files.db` beside them. A file may be 500 MB, plain text 50 MB. PDFs, scans and
+pictures are read by what macOS has built in (PDFKit, Vision), Word, Excel and CSV by Conduit:
+nothing is sent. A page is what an answer points to: a PDF's page, a sheet's rows, a document's
+section. A scan takes seconds a page, so files are read in the background, one at a time. Ask
+answers from them as from the notes. `source_list` and `source_read` give them to an assistant.
+
+## Web (`web.rs`, `ai/files`)
+
+The user searches and reads with what the assistants use (`web_search`, `web_read`, `web_check`).
+
+- **Searching**: up to 4 wordings at once, in several places, put together by how well each ranks a
+  page. No key is needed; Tavily and Serper take the user's own key (kept in the Keychain), SearXNG
+  the address where they run it. `web_check` says whether words really stand on a page.
+- **Reading**: public sites only, at most 10 MB a page, and only what a site lets programs read. The
+  address is looked up once, checked, and that very one is connected to, again at each redirect (5
+  at most), so a site cannot lead to this Mac or its network.
+- **A page its own program draws** is drawn by macOS's WebKit in a process that ends with it, and
+  all it asks for goes through a proxy held to the same rule.
+- **Keeping a site**: up to 50 pages, a second apart. They become Sources.
 
 ## Code (`ai/code`)
 
