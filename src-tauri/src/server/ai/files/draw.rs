@@ -126,7 +126,7 @@ async fn pass(from: TcpStream, left: Arc<AtomicUsize>) -> Option<()> {
     let bring = async {
         let mut some = vec![0; 32 * 1024];
         while let Ok(n @ 1..) = back.read(&mut some).await {
-            let enough = left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |l| l.checked_sub(n)).is_err();
+            let enough = left.try_update(Ordering::Relaxed, Ordering::Relaxed, |l| l.checked_sub(n)).is_err();
             if enough || gets.write_all(&some[..n]).await.is_err() {
                 break;
             }

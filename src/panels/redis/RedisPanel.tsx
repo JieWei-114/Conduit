@@ -1,5 +1,9 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { redisChange, targetOf } from '../../lib/queryChanges';
+import { looksProd } from '../../components/KubeTarget';
+import { ConfirmButton } from '../../components/ConfirmButton';
+import { ConfirmChange } from '../../components/ConfirmChange';
+import { useStaleGuard } from '../../hooks/useStaleGuard';
 import { useFlash } from '../../hooks/useFlash';
 import { SaveAs } from '../../components/SaveAs';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
@@ -302,28 +306,21 @@ export default function RedisPanel() {
   // a database is a number (0–15 on most servers); anything else would make a URL Redis refuses
   const dbBad = !fromUrl.db && db.trim() !== '' && !/^\d+$/.test(db.trim());
   const portBad = !fromUrl.port && port.trim() !== '' && !(/^\d+$/.test(port.trim()) && Number(port) > 0 && Number(port) < 65536);
-  // A key's view belongs to the server it was read from: once the connection changes (another
-  // saved connection, or the host, port, user or db edited), close it, so Delete, TTL and Set can
-  // never act on a key of the same name on another server.
-  const viewedOn = useRef('');
   const url = buildUrl({ host, port, username, password, db, tls: tlsOn, insecure });
   // The connection as it is now; a read that comes back after it changed is dropped.
   const urlNow = useRef(url);
   urlNow.current = url;
-  // the key list belongs to the server it was read from too: a row clicked after the connection
-  // changed would open a key of the same name elsewhere
-  const listedOn = useRef(url);
-  useLayoutEffect(() => {
-    if (viewedOn.current && viewedOn.current !== url) {
-      setView(null);
-      viewedOn.current = '';
-    }
-    if (listedOn.current !== url) {
-      setChildren([]);
-      setKeysStatus(null);
-      listedOn.current = url;
-    }
-  }, [url]);
+  // A key's view and the key list belong to the server they were read from: once the connection
+  // changes (another saved connection, or the host, port, user or db edited), both go, so Delete,
+  // TTL, Set or a row clicked can never act on a key of the same name on another server. The
+  // open key's own calls (`view`) go stale as well when another key is opened.
+  const [delAsk, setDelAsk] = useState<{ title: string; confirm: string; what: string; run: () => void } | null>(null);
+  const guard = useStaleGuard({ view: url }, () => {
+    setView(null);
+    setChildren([]);
+    setKeysStatus(null);
+    setDelAsk(null);
+  });
   const [conns, setConns] = useState(loadConns);
   // the saved connection in use, as the DB panel has it: the one picked (kept across a reload)
   // while the fields still make its URL, else one saved with this URL; editing the fields away
@@ -429,10 +426,15 @@ export default function RedisPanel() {
   // sent it), so a reply from a connection the user has since left is not shown.
   const showView = (r: any, quiet = false, opened = false) => {
     if (url !== urlNow.current) return;
-    if (r.view.key !== view?.key) setEdit(null);
+    if (opened) {
+      // another key: a page or a change of the last one, still on its way, is not this one's
+      guard.drop('view');
+      setEdit(null);
+    }
     setView(r.view);
-    viewedOn.current = url;
     if (!quiet) setRead(succeeded(r, 'Read'));
+    // read again over a page still loading, which is then dropped
+    else setViewRead((o) => (o?.busy ? succeeded(r, 'Read') : o));
     // a key opened is the Commands tab's target; reading it again leaves a target the user typed
     if (opened) pickTarget(r.view.key);
   };
@@ -540,7 +542,9 @@ export default function RedisPanel() {
   const rereadKey = async (quiet = false) => {
     if (!view) return;
     if (!quiet) setRead(running('Reading…'));
+    const current = guard.begin('view', 'read');
     const r = await post('get', { url, key: view.key, keyHex: view.keyHex });
+    if (!current()) return;
     if (!r.ok) return setRead(failed(r));
     showView(r, quiet);
   };
@@ -549,8 +553,9 @@ export default function RedisPanel() {
   const loadMoreValue = async () => {
     if (!view?.nextCursor) return;
     setRead(running('Loading more…'));
+    const current = guard.begin('view', 'read');
     const r = await post('get', { url, key: view.key, keyHex: view.keyHex, cursor: view.nextCursor });
-    if (url !== urlNow.current) return;
+    if (!current()) return;
     if (!r.ok) return setRead(failed(r));
     setRead(succeeded(r, 'Read'));
     setView((v) =>
@@ -571,7 +576,12 @@ export default function RedisPanel() {
     if (!view) return;
     const key = view.key;
     setEdit(running(member != null ? 'Removing…' : 'Deleting…'));
+    const current = guard.begin('view', 'edit');
     const r = await post('del', { url, key, keyHex: view.keyHex, type: view.type, member });
+    if (url !== urlNow.current) return;
+    // another key was opened meanwhile: only a whole key's deletion still shows, in the list
+    if (!current() && member != null) return;
+    if (!current() && !r.ok) return setKeysStatus(failed(r));
     if (!r.ok) return setEdit(failed(r));
     if (member != null) {
       const what =
@@ -579,9 +589,12 @@ export default function RedisPanel() {
       setEdit(succeeded(r, r.removed === 0 ? `Nothing removed: that ${what} is no longer in ${key}` : `Removed 1 ${what}`));
       rereadKey(true);
     } else {
-      setView(null);
-      setRead(null);
-      setEdit(null);
+      // unless another key was opened meanwhile
+      if (current()) {
+        setView(null);
+        setRead(null);
+        setEdit(null);
+      }
       // the key leaves the list; a key that is also a prefix stays as one
       setChildren((cs) =>
         cs.flatMap((ch) => (!isRow(ch, view) ? [ch] : ch.hasChildren ? [{ ...ch, isKey: false, type: undefined, error: undefined }] : [])),
@@ -591,13 +604,27 @@ export default function RedisPanel() {
     }
   };
 
+  // in production a delete is confirmed in a dialog, in red, in place of the second click
+  const prod = [pickedConn, targetOf(url)].some(looksProd);
+  const askDelete = (member?: string) => {
+    if (!view) return;
+    setDelAsk({
+      title: member != null ? `Remove from ${view.key}?` : `Delete the key ${view.key}?`,
+      confirm: member != null ? 'Remove it' : 'Delete it',
+      what: member != null ? `${member.length > 300 ? `${member.slice(0, 300)}…` : member}` : `The whole key goes, a ${view.type}${view.total ? ` of ${plural(view.total, 'item')}` : ''}.`,
+      run: () => void delKey(member),
+    });
+  };
+
   const expireKey = async (raw: string) => {
     if (!view) return;
     const checked = checkTtl(raw);
     if ('error' in checked) return setEdit({ ok: false, text: checked.error });
     setEdit(running('Setting TTL…'));
     // 0 goes to the server as typed: it refuses it, saying to use Delete
+    const current = guard.begin('view', 'edit');
     const r = await post('expire', { url, key: view.key, keyHex: view.keyHex, ttl: checked.ttl });
+    if (!current()) return;
     if (!r.ok) return setEdit(failed(r));
     const text =
       checked.ttl === -1
@@ -614,7 +641,9 @@ export default function RedisPanel() {
   const addToKey = async (payload: Record<string, unknown>): Promise<boolean> => {
     if (!view) return false;
     setEdit(running('Saving…'));
+    const current = guard.begin('view', 'edit');
     const r = await post('set', { url, key: view.key, keyHex: view.keyHex, type: view.type, ...payload });
+    if (!current()) return !!r.ok;
     if (!r.ok) {
       setEdit(failed(r));
       return false;
@@ -729,6 +758,21 @@ export default function RedisPanel() {
 
   return (
     <div className="layout">
+      {delAsk && (
+        <ConfirmChange
+          title={delAsk.title}
+          where={[pickedConn, targetOf(url)].filter(Boolean).join(' · ')}
+          prod
+          confirm={delAsk.confirm}
+          onConfirm={() => {
+            setDelAsk(null);
+            delAsk.run();
+          }}
+          onCancel={() => setDelAsk(null)}
+        >
+          <p className="confirm-what break">{delAsk.what}</p>
+        </ConfirmChange>
+      )}
       <div className="left">
         <PanelHead
           title="Redis"
@@ -747,6 +791,8 @@ export default function RedisPanel() {
             ))}
           </select>
           <SaveAs
+            existing={conns.map((c) => c.name)}
+            current={pickedConn}
             canSave={() => (host.trim() ? null : 'Enter a host first')}
             onSave={(name) => {
               const parts = { host, port, username, password, db, tls: tlsOn, insecure };
@@ -1060,8 +1106,9 @@ export default function RedisPanel() {
               secrets={secrets}
               fmtJsonOn={fmtJsonOn}
               onToggleFmt={() => setFmtJsonOn((v) => !v)}
-              onDelKey={() => delKey()}
-              onDelMember={(m) => delKey(m)}
+              prod={prod}
+              onDelKey={() => (prod ? askDelete() : delKey())}
+              onDelMember={(m) => (prod ? askDelete(m) : delKey(m))}
               onExpire={expireKey}
               onAdd={addToKey}
               onRefresh={() => rereadKey()}
@@ -1095,6 +1142,8 @@ export default function RedisPanel() {
         <div hidden={rtab !== 'commands'} role="tabpanel" id="redis-view-commands" aria-label="Commands view">
           <CommandsTab
             url={url}
+            conn={pickedConn}
+            prod={prod}
             secrets={secrets}
             targetKey={commandsKey}
             goneKey={goneKey}
@@ -1423,6 +1472,8 @@ function ReplyBody({ r }: { r: { ok: boolean; reply?: unknown; error?: string; c
 // batch runner + type-aware template chips. Run many at once.
 function CommandsTab({
   url,
+  conn,
+  prod,
   secrets,
   targetKey,
   goneKey,
@@ -1434,6 +1485,9 @@ function CommandsTab({
   onAiSettled,
 }: {
   url: string;
+  /** the saved connection's name, if it is one, and whether it or the server says production */
+  conn: string;
+  prod: boolean;
   secrets: string[];
   /** the key opened or drilled into; `n` changes with each pick, the same key again included */
   targetKey: { key: string; n: number };
@@ -1529,9 +1583,15 @@ function CommandsTab({
     // the batch's own request answers once the server side has stopped
     await fetch('/api/redis/cmd-cancel', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: batchId.current }) }).catch(() => {});
   };
-  const runAll = async () => {
+  // in production, asked in a dialog in red: for this script on this server only, as the click is
+  const [asking, setAsking] = useState('');
+  const runClick = () => {
     if (!argvs.length || busy || badLine) return;
+    if (danger && prod) return setAsking(runKey);
     if (danger && !runConfirm.isArmed(runKey)) return runConfirm.arm(runKey);
+    void runAll();
+  };
+  const runAll = async () => {
     runConfirm.disarm();
     setBatch(running('Running…'));
     const id = `${Date.now().toString(36)}-${++batchSeq}`;
@@ -1605,6 +1665,22 @@ function CommandsTab({
 
   return (
     <div>
+      {danger && asking === runKey && (
+        <ConfirmChange
+          title={`Run ${danger}?`}
+          where={[conn, where].filter(Boolean).join(' · ')}
+          prod
+          confirm={`Run ${plural(argvs.length, 'command')}`}
+          onConfirm={() => {
+            setAsking('');
+            void runAll();
+          }}
+          onCancel={() => setAsking('')}
+        >
+          <p className="confirm-what">{dangerHint(danger)}.</p>
+          <pre className="confirm-text">{script.trim()}</pre>
+        </ConfirmChange>
+      )}
       {aiTag && (
         <AiNote
           tag={aiTag}
@@ -1673,7 +1749,7 @@ function CommandsTab({
         placeholder={`TTL user:1\nHGETALL user:1\nSADD tags a b`}
         onChange={(e) => setScript(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) runAll();
+          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) runClick();
         }}
       />
       {badLine && (
@@ -1694,7 +1770,7 @@ function CommandsTab({
           <button
             className={`btn-primary ${runConfirm.showsArmed(runKey) ? 'btn-danger btn-on btn-wrap' : ''}`}
             disabled={!script.trim() || !!badLine}
-            onClick={runAll}
+            onClick={runClick}
             onBlur={runConfirm.disarm}
             onMouseLeave={runConfirm.disarm}
             title={badLine ? `Line ${badLine.line} cannot be read: fix it first` : 'Run every command line in order'}
@@ -1746,9 +1822,9 @@ function CommandsTab({
             </>
           }
           actions={
-            <button className="btn-ghost btn-sm" disabled={!history.length} onClick={() => saveHistory([])} title="Forget every command in the history">
+            <ConfirmButton action="clear history" className="btn-ghost btn-sm btn-danger" disabled={!history.length} onConfirm={() => saveHistory([])} title="Forget every command in the history">
               Clear history
-            </button>
+            </ConfirmButton>
           }
         >
           {history.length ? (
@@ -1856,10 +1932,13 @@ function Cell({ value, fmtJsonOn }: { value: string; fmtJsonOn: boolean }) {
 const ValueRows = memo(function ValueRows({
 view,
 fmtJsonOn,
+prod,
 onDelMember,
 }: {
 view: RedisKeyView;
 fmtJsonOn: boolean;
+/** production: `onDelMember` asks by itself, so one click calls it */
+prod: boolean;
 onDelMember: (m: string) => void;
 }) {
   const arm = useArmedConfirm();
@@ -1872,7 +1951,7 @@ onDelMember: (m: string) => void;
         className={`del-x ${arm.showsArmed(key) ? 'del-x-armed' : ''}`}
         aria-label={label}
         title={arm.showsArmed(key) ? confirmLabel('remove') : label}
-        onClick={() => (arm.isArmed(key) ? (arm.disarm(), onDelMember(member)) : arm.arm(key))}
+        onClick={() => (prod || arm.isArmed(key) ? (arm.disarm(), onDelMember(member)) : arm.arm(key))}
         onMouseLeave={arm.disarm}
         onBlur={arm.disarm}
       >
@@ -1992,8 +2071,11 @@ function KeyDetail({
   onRefresh,
   onLoadMore,
   latest,
+  prod,
 }: {
   view: RedisKeyView;
+  /** production: `onDelKey` and `onDelMember` ask by themselves, in a dialog */
+  prod: boolean;
   read: Outcome | null;
   edit: Outcome | null;
   latest: 'read' | 'edit';
@@ -2086,7 +2168,7 @@ function KeyDetail({
         <button
           disabled={editBusy}
           className={`btn-secondary btn-sm btn-danger ${delArmed.showsArmed('key') ? 'btn-on' : ''}`}
-          onClick={() => (delArmed.isArmed('key') ? onDelKey() : delArmed.arm('key'))}
+          onClick={() => (prod || delArmed.isArmed('key') ? onDelKey() : delArmed.arm('key'))}
           onMouseLeave={delArmed.disarm}
           onBlur={delArmed.disarm}
           title={`Delete the whole key ${view.key}`}
@@ -2097,7 +2179,7 @@ function KeyDetail({
       {view.type === 'string' && !view.binary ? (
         <StringEditor key={view.key} value={String(view.value ?? '')} busy={editBusy} fmtJsonOn={fmtJsonOn} hasTtl={view.ttl > 0} onSave={(value) => onAdd({ value })} />
       ) : (
-        <ValueRows view={view} fmtJsonOn={fmtJsonOn} onDelMember={delMember} />
+        <ValueRows view={view} fmtJsonOn={fmtJsonOn} prod={prod} onDelMember={delMember} />
       )}
       {view.nextCursor && (
         <div className="more-row">

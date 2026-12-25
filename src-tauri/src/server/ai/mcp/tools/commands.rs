@@ -99,7 +99,7 @@ impl Conduit {
             )
         };
         assistant::record(&summary);
-        // each output on its own: its matching lines, the last `lines` of them, masked, then cut
+        // each output on its own: masked, its matching lines, the last `lines` of them, then cut
         // at 64 KB, so a long stdout does not hide stderr
         let keep = a.lines.unwrap_or(200).clamp(1, 2000);
         let needle = a
@@ -111,20 +111,12 @@ impl Conduit {
         let mut cut = |v: &Value| {
             let text = v.as_str().unwrap_or_default();
             let all: Vec<&str> = text.lines().collect();
-            let kept: Vec<&str> = all
-                .iter()
-                .copied()
-                .filter(|l| needle.as_ref().is_none_or(|n| l.to_lowercase().contains(n)))
-                .collect();
-            let tail = &kept[kept.len().saturating_sub(keep)..];
-            // all of it: as printed, its last newline too
-            let shown = if tail.len() == all.len() {
-                text.to_string()
-            } else {
-                left_out = true;
-                tail.join("\n") + if text.ends_with('\n') { "\n" } else { "" }
-            };
-            let t = &mask::mask_text_for_ai(&shown);
+            let tail = mask::lines_for_ai(&all, keep, |l| {
+                needle.as_ref().is_none_or(|n| l.to_lowercase().contains(n))
+            });
+            left_out |= tail.len() < all.len();
+            let shown: Vec<String> = tail.into_iter().map(|(_, l)| l).collect();
+            let t = shown.join("\n") + if text.ends_with('\n') { "\n" } else { "" };
             let mut end = t.len().min(assistant::RESULT_BODY_MAX);
             left_out |= end < t.len();
             while !t.is_char_boundary(end) {

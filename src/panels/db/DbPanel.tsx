@@ -3,7 +3,12 @@ import { useFlash } from '../../hooks/useFlash';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { csvFile, lastRunText, resultText, savedForm, timeoutProblem, TIMEOUT_DEFAULT_S, TIMEOUT_MAX_S, type Driver } from './dbText';
 import { mongoChange, sqlChange, targetOf } from '../../lib/queryChanges';
+import { ConfirmButton } from '../../components/ConfirmButton';
+import { ConfirmChange } from '../../components/ConfirmChange';
+import { looksProd } from '../../components/KubeTarget';
 import { SaveAs } from '../../components/SaveAs';
+import { useStaleGuard } from '../../hooks/useStaleGuard';
+import { tabIds } from '../../lib/tabIds';
 import { rowKeyDown, rowTabIndex } from '../../lib/rowNav';
 import { useDialog } from '../../hooks/useDialog';
 import { AiReadToggle, Empty, LongField, PanelHead, ReqTabs, SavedStart, Section, usePersist } from '../../components/ui';
@@ -207,6 +212,7 @@ export default function DbPanel() {
   const [tabs, setTabs] = useState<DbTab[]>(init.current.tabs);
   const [activeId, setActiveId] = useState<number>(init.current.activeId);
   const active = tabs.find((t) => t.id === activeId) ?? tabs[0];
+  const [nextId] = useState(() => tabIds(init.current!.tabs));
   const form = active.form;
   const setForm = (u: DbForm | ((f: DbForm) => DbForm)) =>
     setTabs((ts) =>
@@ -241,11 +247,17 @@ export default function DbPanel() {
   const tables = tablesMap[activeId] ?? [];
   const schema = schemaMap[activeId] ?? null;
   const listing = !!listingMap[activeId];
-  const setTables = (t: TableItem[]) => {
-    setTablesMap((m) => ({ ...m, [activeId]: t }));
-    setSchemaMap((m) => ({ ...m, [activeId]: null }));
-    setColsMap((m) => ({ ...m, [activeId]: {} }));
-  };
+  // a tab's rows, tables and columns belong to the connection they came from: once that changes
+  // (another saved one, the driver, the URL edited by hand) or the tab closes, they go, and an
+  // answer still on its way is not shown
+  const guard = useStaleGuard(Object.fromEntries(tabs.map((t) => [t.id, `${t.form.driver}\n${t.form.url.trim()}`])), (scope) => {
+    const id = Number(scope);
+    setResMap((m) => { const c = { ...m }; delete c[id]; return c; });
+    setTablesMap((m) => { const c = { ...m }; delete c[id]; return c; });
+    setSchemaMap((m) => { const c = { ...m }; delete c[id]; return c; });
+    setListingMap((m) => { const c = { ...m }; delete c[id]; return c; });
+    setColsMap((m) => { const c = { ...m }; delete c[id]; return c; });
+  });
   const openCols = colsMap[activeId] ?? {};
 
   const set = <K extends keyof DbForm>(k: K, v: DbForm[K]) => setForm((f) => ({ ...f, [k]: v }));
@@ -260,7 +272,7 @@ export default function DbPanel() {
     return q ? q.slice(0, 22) : t.form.driver;
   };
   const addTab = () => {
-    const id = Math.max(0, ...tabs.map((t) => t.id)) + 1;
+    const id = nextId();
     // clone current connection so a new tab is ready to query the same DB
     setTabs((ts) => [...ts, { id, form: { ...DEFAULTS, driver: form.driver, url: form.url, timeoutS: form.timeoutS } }]);
     setActiveId(id);
@@ -269,13 +281,10 @@ export default function DbPanel() {
     if (tabs.length === 1) return;
     const idx = tabs.findIndex((t) => t.id === id);
     const next = tabs.filter((t) => t.id !== id);
+    // its query stops too: a write would run on with no Cancel left to stop it
+    void stopRun(id);
     setTabs(next);
-    setResMap((m) => { const c = { ...m }; delete c[id]; return c; });
     setBusyMap((m) => { const c = { ...m }; delete c[id]; return c; });
-    setTablesMap((m) => { const c = { ...m }; delete c[id]; return c; });
-    setSchemaMap((m) => { const c = { ...m }; delete c[id]; return c; });
-    setListingMap((m) => { const c = { ...m }; delete c[id]; return c; });
-    setColsMap((m) => { const c = { ...m }; delete c[id]; return c; });
     if (id === activeId) setActiveId(next[Math.max(0, idx - 1)].id);
   };
 
@@ -301,6 +310,7 @@ export default function DbPanel() {
     const secrets = urlSecrets(form.url);
     const noun = form.driver === 'mongodb' ? 'collection' : 'table';
     setListingMap((m) => ({ ...m, [tid]: true }));
+    const current = guard.begin(String(tid), 'list');
     // the outcome stays beside the schema browser, so it never replaces a query result
     let o: Outcome;
     try {
@@ -309,6 +319,7 @@ export default function DbPanel() {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ driver: form.driver, url: form.url }),
       }).then((x) => x.json());
+      if (!current()) return;
       if (r.ok) {
         const refs: string[] = r.refs ?? r.tables;
         setTablesMap((m) => ({ ...m, [tid]: (r.tables as string[]).map((name, i) => ({ name, ref: refs[i] ?? name })) }));
@@ -318,6 +329,7 @@ export default function DbPanel() {
         o = { ok: false, text: r.error, detail: r.detail, ms: r.durationMs, log: r.log };
       }
     } catch (e) {
+      if (!current()) return;
       o = { ok: false, text: String(e) };
     }
     setSchemaMap((m) => ({ ...m, [tid]: { o, secrets } }));
@@ -331,7 +343,8 @@ export default function DbPanel() {
       setColsMap((m) => { const c = { ...(m[tid] ?? {}) }; delete c[t.name]; return { ...m, [tid]: c }; });
       return;
     }
-    const put = (v: { busy?: boolean; cols?: Column[]; o?: Outcome }) => setColsMap((m) => ({ ...m, [tid]: { ...(m[tid] ?? {}), [t.name]: v } }));
+    const current = guard.begin(String(tid), `columns ${t.name}`);
+    const put = (v: { busy?: boolean; cols?: Column[]; o?: Outcome }) => current() && setColsMap((m) => ({ ...m, [tid]: { ...(m[tid] ?? {}), [t.name]: v } }));
     put({ busy: true });
     try {
       const r = await fetch('/api/db/columns', {
@@ -350,9 +363,12 @@ export default function DbPanel() {
   const [cancelling, setCancelling] = useState<Record<number, boolean>>({});
   // A query that changes data runs on a second click, which names the change and the server.
   const runConfirm = useArmedConfirm();
-  const change = form.driver === 'mongodb' ? mongoChange(form.query) : sqlChange(form.query);
+  const change = form.driver === 'mongodb' ? mongoChange(form.query) : sqlChange(form.query, form.driver);
   // The confirmation is for this query on this server: editing either asks again.
   const runKey = `${active.id}\n${form.url}\n${form.query}`;
+  // In production it is asked in a dialog, in red, in place of the second click.
+  const prod = [picked, targetOf(form.url)].some(looksProd);
+  const [asking, setAsking] = useState('');
   useAiHeld(
     'db',
     tabs.map((t) => t.ai),
@@ -371,6 +387,7 @@ export default function DbPanel() {
   const timeoutBad = timeoutProblem(form.timeoutS);
   const runChecked = () => {
     if (!form.url.trim() || !form.query.trim() || timeoutBad) return;
+    if (change && prod) return busy ? undefined : setAsking(runKey);
     if (change && !runConfirm.isArmed(runKey)) return runConfirm.arm(runKey);
     runConfirm.disarm();
     run();
@@ -379,10 +396,9 @@ export default function DbPanel() {
   useAiPrepare('db', (tag, d: { connection: string; query: string }) => {
     const c = conns.find((x) => x.name === d.connection);
     if (!c) return reportAiResult(tag, { opened: false, error: `no saved connection named ${d.connection} in this window` });
-    const id = Math.max(0, ...tabs.map((t) => t.id)) + 1;
+    const id = nextId();
     setTabs((ts) => [...ts, { id, form: { ...active.form, driver: c.driver, url: c.url, query: d.query }, picked: c.name, ai: { ...tag, conn: c.name, query: d.query } }]);
     setActiveId(id);
-    setTablesMap((m) => ({ ...m, [id]: [] }));
   });
 
   const run = async (q = form.query) => {
@@ -394,6 +410,7 @@ export default function DbPanel() {
     // Cancel names this id; the server stops the statement and this request answers at once
     const id = `${Date.now().toString(36)}-${++runSeq}`;
     runIds.current[tid] = id;
+    const current = guard.begin(String(tid), 'run');
     try {
       r = await fetch('/api/db/query', {
         method: 'POST',
@@ -406,10 +423,15 @@ export default function DbPanel() {
     delete runIds.current[tid];
     setCancelling((m) => ({ ...m, [tid]: false }));
     r.secrets = urlSecrets(form.url);
-    setResMap((m) => ({ ...m, [tid]: r }));
     // only the outcome's shape is kept: an error's text can quote the data or the URL
     const lastRun = { at: new Date().toISOString(), text: r.ok ? resultText(r) : r.cancelled ? 'cancelled' : 'an error' };
-    setTabs((ts) => ts.map((t) => (t.id === tid ? { ...t, lastRun } : t)));
+    if (current()) {
+      setResMap((m) => ({ ...m, [tid]: r }));
+      setTabs((ts) => ts.map((t) => (t.id === tid ? { ...t, lastRun } : t)));
+    } else if (now.current.tabs.some((t) => t.id === tid)) {
+      // the tab is on another connection by now: how it went is said, its rows are not shown there
+      flash(`The query on ${targetOf(form.url)} ended: ${lastRun.text}.`, true);
+    }
     // the assistant's query, reported once: the rows (and the count, the error) only while the tab
     // runs on a connection it may read, since an error or a count can carry data out as well
     const tab = now.current.tabs.find((t) => t.id === tid);
@@ -470,13 +492,19 @@ export default function DbPanel() {
   const shownTables = tableFilter
     ? tables.filter((t) => t.name.toLowerCase().includes(tableFilter.toLowerCase()))
     : tables;
-  const cancelRun = async () => {
-    const tid = active.id;
+  const stopRun = async (tid: number) => {
     const id = runIds.current[tid];
     if (!id) return;
     setCancelling((m) => ({ ...m, [tid]: true }));
-    // the query's own request answers once the server has stopped it
-    await fetch('/api/db/cancel', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }) }).catch(() => {});
+    // The query's own request answers once the server has stopped it. Pressed right after Run, this
+    // can get there first and find nothing to stop, so it is asked again while the query runs.
+    for (let i = 0; i < 20 && runIds.current[tid] === id; i++) {
+      const r = await fetch('/api/db/cancel', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }) })
+        .then((x) => x.json())
+        .catch(() => null);
+      if (r?.cancelled) return;
+      await new Promise((next) => setTimeout(next, 100));
+    }
   };
 
   // a saved connection or history entry can still carry a driver this version does not know
@@ -485,10 +513,9 @@ export default function DbPanel() {
     const fields = { driver: ex.driver as Driver, url: ex.url, query: ex.query };
     if (!form.url.trim() && !form.query.trim()) {
       setForm((f) => ({ ...f, ...fields }));
-      setTables([]);
       return;
     }
-    const id = Math.max(0, ...tabs.map((t) => t.id)) + 1;
+    const id = nextId();
     setTabs((ts) => [...ts, { id, form: { ...DEFAULTS, ...fields } }]);
     setActiveId(id);
   };
@@ -507,6 +534,22 @@ export default function DbPanel() {
         onAdd={addTab}
         addTitle="New tab with the same connection"
       />
+      {change && asking === runKey && (
+        <ConfirmChange
+          title={change.sure ? `Run ${change.what}?` : 'Run this query?'}
+          where={[picked, targetOf(form.url)].filter(Boolean).join(' · ')}
+          prod
+          confirm="Run it"
+          onConfirm={() => {
+            setAsking('');
+            void run();
+          }}
+          onCancel={() => setAsking('')}
+        >
+          <p className="confirm-what">{change.sure ? 'It changes data.' : `Could not tell that it only reads (${change.what}).`}</p>
+          <pre className="confirm-text">{form.query.trim()}</pre>
+        </ConfirmChange>
+      )}
 
       <div className="layout">
         <div className="left">
@@ -535,7 +578,6 @@ export default function DbPanel() {
                 setPicked(e.target.value);
                 const c = conns.find((x) => x.name === e.target.value);
                 if (c) setForm((f) => ({ ...f, driver: c.driver, url: c.url }));
-                setTables([]);
               }}
             >
               <option value="">{conns.length ? 'Open a saved connection…' : 'No saved connections yet'}</option>
@@ -547,6 +589,8 @@ export default function DbPanel() {
               ))}
             </select>
             <SaveAs
+              existing={conns.map((c) => c.name)}
+              current={picked}
               canSave={() => (form.url.trim() ? null : 'Enter a connection URL first')}
               onSave={(name) => {
                 // saving again under the same name keeps whether the assistant may read through it,
@@ -605,7 +649,6 @@ export default function DbPanel() {
                       query: queryIsDefault ? '' : f.query,
                     };
                   });
-                  setTables([]);
                 }}
               >
                 <option value="postgres">PostgreSQL</option>
@@ -766,9 +809,10 @@ export default function DbPanel() {
             <Section
               title="Recent queries"
               actions={
-                <button
+                <ConfirmButton
+                  action="clear"
                   className="btn-ghost btn-sm btn-danger"
-                  onClick={() => {
+                  onConfirm={() => {
                     const next = hist.filter((h) => (h.driver ?? 'postgres') !== form.driver);
                     setHist(next);
                     localStorage.setItem(LS_HISTORY, JSON.stringify(next));
@@ -776,7 +820,7 @@ export default function DbPanel() {
                   title="Forget the remembered queries for this driver"
                 >
                   Clear
-                </button>
+                </ConfirmButton>
               }
             >
               <div className="keylist">
@@ -809,7 +853,7 @@ export default function DbPanel() {
                 className="btn-secondary"
                 disabled={!!cancelling[active.id]}
                 title="Stop this query: the database is asked to stop it (MongoDB stops a find or aggregate on its own once the timeout passes)"
-                onClick={cancelRun}
+                onClick={() => stopRun(active.id)}
               >
                 {cancelling[active.id] ? 'Cancelling…' : 'Cancel'}
               </button>
@@ -886,7 +930,7 @@ export default function DbPanel() {
                     type="button"
                     className="btn-ghost btn-sm"
                     onClick={() => exportRows('csv')}
-                    title={`Save the rows shown as a CSV file (at most ${ROWS_CAP}). It starts with a UTF-8 byte order mark so Excel reads it right; for a script, Export JSON or read it as utf-8-sig`}
+                    title={`Save the rows shown as a CSV file (at most ${ROWS_CAP}). It starts with a UTF-8 byte order mark so Excel reads it right, and text Excel would run as a formula gets a ' in front; for a script, Export JSON or read it as utf-8-sig`}
                   >
                     Export CSV
                   </button>
@@ -914,7 +958,6 @@ export default function DbPanel() {
                 if (!c) return;
                 setPicked(name);
                 setForm((f) => ({ ...f, driver: c.driver, url: c.url }));
-                setTables([]);
               }}
             />
           )}

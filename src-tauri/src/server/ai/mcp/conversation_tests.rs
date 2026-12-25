@@ -531,3 +531,66 @@ async fn briefing_again_without_a_key_never_resets_another_conversation() {
     let (a2, _) = c.call("briefing", json!({ "chat": a["chat"] })).await;
     assert!(a2["rules"].is_null(), "{a2}");
 }
+
+// lines were picked first and masked after, and matched as they were: the end of a private key
+// without its BEGIN line and a Secret's data without its kind went out, and `contains` found a
+// masked value a character at a time
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn no_cut_or_guess_gets_a_secret_out_of_a_read_tool() {
+    // Arrange: a secret by its name, a private key and a Kubernetes Secret, in a file that is a
+    // log and that a command prints; and in a query's answer, as the database and the window give it
+    let _g = tasks::tests::fresh();
+    std::fs::write(token_file(), token()).unwrap();
+    let key = "PRIVATE KEY";
+    let text = format!(
+        "started\n-----BEGIN {key}-----\nMIIEvZeb1\nMIIEvZeb2\nMIIEvZeb3\n-----END {key}-----\n\
+         DB_PASSWORD=ZebPass91\napiVersion: v1\ndata:\n  db-url: ZebU2VjcmV0\nkind: Secret\nready\n"
+    );
+    let log = crate::server::scratch::Scratch::new("conduit-secrets", ".log");
+    std::fs::write(&log, &text).unwrap();
+    let path = log.display().to_string();
+    let saved = json!({
+        "conduit.logs.sources.v1": json!([{ "name": "app", "kind": "file", "path": path, "aiRead": true }]).to_string(),
+        "conduit.commands.v1": json!([{ "name": "show", "command": format!("cat '{path}'"), "aiRun": true, "readsOnly": true }]).to_string(),
+    });
+    let store = crate::server::store::file();
+    std::fs::write(&store, saved.to_string()).unwrap();
+    let app = crate::server::app();
+    let mut c = Client::connect(&app, "desktop").await;
+    let count = text.lines().count();
+    // Act, Assert: wherever the answer is cut, nothing of them is in it, and what is no secret is
+    for n in 1..=count {
+        for (tool, by) in [("logs_read", "connection"), ("run_command", "name")] {
+            let name = if by == "name" { "show" } else { "app" };
+            let (v, _) = c.call(tool, json!({ by: name, "lines": n })).await;
+            let v = v.to_string();
+            assert!(v.contains("ready") && !v.contains("Zeb"), "{tool}, {n}: {v}");
+        }
+    }
+    // a line is found by what is shown of it, never by what is masked
+    for (contains, found) in [("db-url", true), ("ZebU2", false), ("MIIEv", false), ("ZebPass9", false)] {
+        let (v, _) = c.call("logs_read", json!({ "connection": "app", "contains": contains })).await;
+        assert_eq!(v["lines"].as_array().unwrap().len(), found as usize, "{v}");
+        let (v, _) = c.call("run_command", json!({ "name": "show", "contains": contains.to_lowercase() })).await;
+        assert_eq!(!v["stdout"].as_str().unwrap().trim().is_empty(), found, "{v}");
+        let wait = c.call("watch", json!({ "source": "log", "connection": "app", "contains": contains, "timeout_seconds": 1 }));
+        let write = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            f.write_all(text.as_bytes()).unwrap();
+        };
+        let ((v, _), ()) = tokio::join!(wait, write);
+        assert_eq!(v["found"], found, "{contains}: {v}");
+        assert!(!v["message"].to_string().contains("Zeb"), "{v}");
+        std::fs::write(&log, &text).unwrap();
+    }
+    std::fs::remove_file(store).unwrap();
+    // a pipeline's log, its lines after their time as GitHub writes them
+    let timed: String = text.lines().map(|l| format!("2026-12-25T10:00:00.1234567Z {l}\n")).collect();
+    for n in 1..=count {
+        let end = crate::server::operate::ci::tail_of(&timed, n, 8 << 10);
+        assert!(end.contains("ready") && !end.contains("Zeb"), "{n}: {end}");
+    }
+}

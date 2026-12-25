@@ -855,7 +855,12 @@ pub fn back_up_daily() -> Result<Option<PathBuf>, String> {
     let made = if file.exists() {
         None
     } else {
-        with(|c| Ok(copy_whole(c, &file)))??;
+        // under another name until it is whole: one cut short is no copy, and would stand in for
+        // the day's
+        let part = file.with_extension("part");
+        let _ = std::fs::remove_file(&part);
+        with(|c| Ok(copy_whole(c, &part)))??;
+        std::fs::rename(&part, &file).map_err(|e| e.to_string())?;
         Some(file)
     };
     let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)
@@ -885,6 +890,21 @@ fn open_off_the_workers(path: &Path) -> Result<Db, String> {
         Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(|| open_at(path)),
         _ => open_at(path),
     }
+}
+
+/// What is done with a thing just written, before it is kept: written and this are kept together,
+/// or neither is.
+pub type AndThen<'a, T> = &'a dyn Fn(&Connection, &T) -> rusqlite::Result<Result<(), String>>;
+
+/// For [`AndThen`]: nothing more.
+pub fn no_more<T>(_: &Connection, _: &T) -> rusqlite::Result<Result<(), String>> {
+    Ok(Ok(()))
+}
+
+/// Several statements as one: a transaction that takes the write lock at its start, so what it
+/// reads first is still so when it writes. Dropped before its commit, nothing of it is kept.
+pub fn begin(c: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)
 }
 
 pub fn with<T>(f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> Result<T, String> {
@@ -1233,7 +1253,11 @@ mod tests {
     #[test]
     fn the_store_is_copied_once_a_day_and_only_the_latest_week_is_kept() {
         let _g = super::super::tasks::tests::fresh();
-        let dir = store_path().parent().unwrap().join("backups");
+        // a folder of its own: beside the other tests' stores, a copy one of them makes counts too
+        let home = crate::server::scratch::Scratch::new("conduit-daily", "");
+        std::fs::create_dir_all(&*home).unwrap();
+        use_at(&home.join("s.db")).unwrap();
+        let dir = home.join("backups");
         std::fs::create_dir_all(&dir).unwrap();
         for d in 1..=9 {
             std::fs::write(dir.join(format!("conduit-ai-2026-11-{d:02}.db")), b"x").unwrap();
@@ -1250,7 +1274,13 @@ mod tests {
             &super::super::Actor::You,
         )
         .unwrap();
+        // one cut short earlier today (Conduit was closed meanwhile) is no copy: made again
+        let today = chrono::Local::now().format("%Y-%m-%d");
+        let part = store_path().with_file_name("backups").join(format!("conduit-ai-{today}.part"));
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, "half").unwrap();
         let made = back_up_daily().unwrap().expect("made today");
+        assert!(!part.exists(), "the copy is written beside its name, then given it");
         assert!(back_up_daily().unwrap().is_none(), "once a day");
         let copy = Connection::open(&made).unwrap();
         let n: i64 = copy
@@ -1270,7 +1300,6 @@ mod tests {
         let left = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(left, BACKUPS_KEPT);
         assert!(made.exists(), "today's is among those kept");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

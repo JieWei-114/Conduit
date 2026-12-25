@@ -4,7 +4,9 @@ import { useFlash } from '../../hooks/useFlash';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { SecretField } from '../../components/SecretField';
 import { AiReadToggle, Empty, PanelHead, Section } from '../../components/ui';
-import { BLANK_TARGET, ConfirmChange, KubeFields, StateText, looksProd, post, targetProd, type KubeTarget } from '../../components/KubeTarget';
+import { ConfirmChange } from '../../components/ConfirmChange';
+import { StaleGuard } from '../../lib/staleGuard';
+import { BLANK_TARGET, KubeFields, StateText, looksProd, post, targetProd, type KubeTarget } from '../../components/KubeTarget';
 import { AI_RESOLVED, reportAiResult, useAiHeld, useAiPrepare, type AiTag } from '../../ai/assistant';
 import { openLog } from '../../lib/nav';
 import { MASK } from '../../lib/share';
@@ -1146,11 +1148,14 @@ const src = () => {
   return c ? srcOf(c) : null;
 };
 
-/** Each connect, and each run or job opened, starts a new generation: an answer for an older one
- *  is dropped rather than shown over the new. */
+/** Each connect starts a new generation: an answer for an older one is dropped rather than shown
+ *  over the new. */
 let connGen = 0;
-let logGen = 0;
-let logBusy = false;
+/** The same for the open job's log (`log`) and what the picked pipeline takes (`inputs`): dropped
+ *  when another job or pipeline is opened. */
+const ciGuard = new StaleGuard();
+/** whether a log read still out is for the job shown */
+let logReading = () => false;
 
 async function loadRuns() {
   const s = ci.get();
@@ -1189,33 +1194,36 @@ async function loadRun() {
 
 /** Open a run's job (or none): its log starts over. */
 function openJob(job: string | null) {
-  logGen++;
+  ciGuard.drop('log');
   ci.set((x) => ({ ...x, job, log: { text: '', next: 0, more: false } }));
 }
 
 /** Open a run: its jobs are read again, and the job to show is chosen from them. */
 function openRun(run: string | null) {
-  logGen++;
+  ciGuard.drop('log');
   ci.set((x) => ({ ...x, run, detail: null, job: null, log: { text: '', next: 0, more: false } }));
 }
 
-/** Show another pipeline: its runs are read afresh, and a log still being read for the last one
- *  is dropped when it comes. */
+/** Show another pipeline: its runs are read afresh, and the last one's log or inputs still being
+ *  read are dropped when they come. */
 function pickPipeline(pipeline: string) {
-  logGen++;
+  ciGuard.drop('log');
+  ciGuard.drop('inputs');
   ci.set((x) => ({ ...x, pipeline, runs: [], run: null, detail: null, job: null, trigger: null, log: { text: '', next: 0, more: false } }));
 }
 
 async function loadLog(fromStart = false) {
   const s = ci.get();
   const source = src();
-  if (!source || !s.run || !s.job || logBusy) return;
-  // one read at a time: a slow one answered twice from the same offset would add its text twice
-  logBusy = true;
-  const gen = logGen;
+  if (!source || !s.run || !s.job || logReading()) return;
+  // one read of a job at a time: a slow one answered twice from the same offset would add its text
+  // twice. Another job's does not hold this one up
+  const current = ciGuard.begin('log');
+  logReading = current;
   const from = fromStart ? 0 : s.log.next;
-  const r = await post('/api/deploy/ci/log', { source, pipeline: s.pipeline, run: s.run, job: s.job, from }).finally(() => (logBusy = false));
-  if (gen !== logGen) return;
+  const r = await post('/api/deploy/ci/log', { source, pipeline: s.pipeline, run: s.run, job: s.job, from });
+  if (!current()) return;
+  ciGuard.drop('log');
   if (!r.ok) return ci.set((x) => ({ ...x, log: { ...x.log, more: false, pending: r.error } }));
   ci.set((x) => ({ ...x, log: { text: (fromStart ? '' : x.log.text) + (r.text ?? ''), next: r.next ?? 0, more: !!r.more, pending: r.pending } }));
 }
@@ -1324,7 +1332,8 @@ function ciCancelConfirm() {
  *  for another source is dropped. Says whether it worked, and why not. */
 async function connect(source: CiSource & { name?: string }): Promise<string | null> {
   const gen = ++connGen;
-  logGen++;
+  ciGuard.drop('log');
+  ciGuard.drop('inputs');
   const pending = ci.get().confirm;
   if (pending && !sameSrc(pending.source, srcOf(source))) {
     if (pending.tag) reportAiResult(pending.tag, { sent: false, why: 'another pipeline source was opened before this change was confirmed' });
@@ -1491,7 +1500,8 @@ const CiSide = {
               className="btn-secondary"
               onClick={() => {
                 connGen++;
-                logGen++;
+                ciGuard.drop('log');
+                ciGuard.drop('inputs');
                 ci.set((x) => ({ ...x, connected: null, connecting: false, runs: [], detail: null, run: null, job: null, watching: null, trigger: null }));
               }}
             >
@@ -1583,7 +1593,10 @@ const CiSide = {
       const source = src();
       if (!source) return;
       ci.set((x) => ({ ...x, trigger: { ref: '', refs: [], inputs: [], values: {}, extra: [], loading: true } }));
+      const current = ciGuard.begin('inputs');
       const r = await post('/api/deploy/ci/inputs', { source, pipeline: s.pipeline });
+      // another pipeline picked meanwhile: its form is not filled with this one's branch and inputs
+      if (!current()) return;
       ci.set((x) =>
         x.trigger
           ? {

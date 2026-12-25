@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { AUTH_DEFAULTS } from '../../components/AuthBox';
-import { credentialValues, DEFAULTS, messageBytes, unsaved, type WsForm } from './wsForm';
+import { credentialValues, DEFAULTS, emitBody, messageBytes, unsaved, type WsForm } from './wsForm';
 
 const form = (f: Partial<WsForm>): WsForm => ({ ...DEFAULTS, ...f });
 
@@ -62,5 +62,13 @@ describe('a binary WebSocket message', () => {
     expect(messageBytes('zz', 'hex')).toMatch(/not hex/);
     expect([...(messageBytes('SGk=', 'base64') as Uint8Array)]).toEqual([72, 105]);
     expect(messageBytes('***', 'base64')).toMatch(/not base64/);
+  });
+});
+
+describe('a Socket.IO event', () => {
+  it('sends its payload as written: a 64-bit id keeps every digit', () => {
+    expect(emitBody('order "x"', '{"id": 1234567890123456789, "p": 1.10}')).toBe('["order \\"x\\"",{"id": 1234567890123456789, "p": 1.10}]');
+    expect(emitBody('ping', ' ')).toBe('["ping",{}]');
+    expect(emitBody('ping', '{"id":')).toBeNull();
   });
 });

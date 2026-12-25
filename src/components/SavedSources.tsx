@@ -134,7 +134,7 @@ export function SavedBar<F extends object>({
             </option>
           ))}
         </select>
-        <SaveAs suggested={picked} canSave={canSave} onSave={onSave} onMessage={onMessage} />
+        <SaveAs suggested={picked} existing={saved.map((s) => s.name)} current={picked} canSave={canSave} onSave={onSave} onMessage={onMessage} />
         <button
           className={`btn-secondary btn-danger ${confirm.showsArmed(picked) ? 'btn-on' : ''}`}
           disabled={!picked}

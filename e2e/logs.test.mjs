@@ -105,6 +105,27 @@ describe('Logs', () => {
     await panel().getByText('Stopped', { exact: true }).waitFor();
   });
 
+  it('opens no stream for a source closed before its command’s start was answered', async () => {
+    let open;
+    const held = new Promise((r) => (open = r));
+    const opened = [];
+    const own = await c.page(browser, {
+      tab: 'Logs',
+      watch: (p) => p.on('websocket', (ws) => ws.on('framesent', (f) => String(f.payload).includes('/api/commands/stream') && opened.push(f.payload))),
+    });
+    const logs = own.getByRole('tabpanel', { name: 'Logs' });
+    await own.route('**/api/commands/start', async (route) => (await held, route.continue()));
+    await logs.getByLabel('Saved sources').selectOption('ticker');
+    await logs.getByRole('button', { name: 'Open', exact: true }).click();
+    await logs.getByRole('button', { name: /^Close ticker/ }).click();
+    const answered = own.waitForResponse('**/api/commands/start');
+    open();
+    await answered;
+    await own.waitForTimeout(500);
+    assert.deepEqual(opened, [], 'its stream runs with no tab to show or stop it');
+    await own.context().close();
+  });
+
   it('puts several sources on one timeline, by the time each line says', async () => {
     await openSaved('api');
     appendFileSync(api, '2026-12-07T10:00:04Z INFO api got order\n');

@@ -64,6 +64,18 @@ export function pushFeed<T extends object>(list: T[], item: T, max = FEED_MAX): 
   return { list: dropped ? next.slice(0, max) : next, dropped };
 }
 
+/** A tab's feed: its entries, newest first, and how many older ones fell off its end. */
+export interface Feed<T> {
+  list: T[];
+  dropped: number;
+}
+
+/** `feed` (none yet: an empty one) with `item` added, counting what that pushes off its end. */
+export function addToFeed<T extends object>(feed: Feed<T> | undefined, item: T, max = FEED_MAX): Feed<T> {
+  const r = pushFeed(feed?.list ?? [], item, max);
+  return { list: r.list, dropped: (feed?.dropped ?? 0) + r.dropped };
+}
+
 /** This machine's zone as an offset from UTC: `UTC+08:00`. */
 export function zoneOf(d: Date): string {
   const off = -d.getTimezoneOffset();

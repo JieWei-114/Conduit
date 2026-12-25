@@ -201,7 +201,8 @@ fn resp_to_json(v: &RedisValue) -> Value {
 fn resp_shown(v: &RedisValue, binary: &mut bool) -> Value {
     match v {
         RedisValue::Nil => Value::Null,
-        RedisValue::Int(i) => json!(i),
+        // `INCR` past 2^53: a number the window would round is given as its text
+        RedisValue::Int(i) => super::db::js_safe(json!(i)),
         RedisValue::BulkString(b) => Value::String(shown(b.clone(), binary)),
         RedisValue::SimpleString(s) => Value::String(s.clone()),
         RedisValue::Okay => Value::String("OK".into()),
@@ -2069,6 +2070,15 @@ pub mod fuzz {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_counter_past_what_a_number_holds_keeps_its_digits() {
+        assert_eq!(
+            resp_to_json(&RedisValue::Int(9_007_199_254_740_993)),
+            "9007199254740993"
+        );
+        assert_eq!(resp_to_json(&RedisValue::Int(7)), 7);
+    }
 
     #[test]
     fn every_scan_count_is_cut_wherever_it_comes() {

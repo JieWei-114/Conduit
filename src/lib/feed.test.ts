@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { filterFeed, fmtWhen, isLoopback, localInputToMs, msToLocalInput, pushFeed, streamText, zoneOf } from './feed';
+import { addToFeed, filterFeed, fmtWhen, isLoopback, localInputToMs, msToLocalInput, pushFeed, streamText, zoneOf, type Feed } from './feed';
 
 describe('a live feed', () => {
   it('keeps the newest entries and counts what falls off', () => {
@@ -13,6 +13,13 @@ describe('a live feed', () => {
     expect(list.length).toBe(200);
     expect(list[0].n).toBe(204);
     expect(dropped).toBe(5);
+  });
+
+  it('keeps the count of what fell off with the list, however many entries come before it is drawn', () => {
+    // several updates queued and run together, as React does for a fast stream
+    const queued = Array.from({ length: 230 }, (_, n) => (f: Feed<{ n: number }> | undefined) => addToFeed(f, { n }));
+    const feed = queued.reduce<Feed<{ n: number }> | undefined>((f, update) => update(f), undefined)!;
+    expect([feed.list.length, feed.list[0].n, feed.dropped]).toEqual([200, 229, 30]);
   });
 
   it('shows an error that never clears as one row with a count, not a flood', () => {

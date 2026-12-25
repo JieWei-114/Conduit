@@ -8,6 +8,12 @@ describe('the DB panel’s text', () => {
     expect(csv.slice(1)).toBe('name,note\r\n张三,"a,""b"""');
   });
 
+  it('keeps a text cell from running as a formula in a spreadsheet, and numbers as they are', () => {
+    const row = { a: '=HYPERLINK("http://x")', b: '@SUM(A1)', c: '+1+1', d: '-2+3', e: -5, f: '-5', g: '+60123456789', h: '-1.5e3', i: 'a=b' };
+    const csv = csvFile([row], Object.keys(row)).split('\r\n')[1];
+    expect(csv).toBe(`"'=HYPERLINK(""http://x"")",'@SUM(A1),'+1+1,'-2+3,-5,-5,+60123456789,-1.5e3,a=b`);
+  });
+
   it('tells a write by what it wrote, not as a SELECT that matched nothing', () => {
     expect(resultText({ wrote: '$out wrote 3 documents to s, replacing what it held', affected: 3 })).toMatch(/^\$out wrote/);
     expect(resultText({ affected: 1 })).toBe('1 row affected');

@@ -667,14 +667,25 @@ fn made_alone(
 }
 
 /// Make a note the user approved (from the assistant's proposal or its look back on a session).
-pub fn create_approved(ch: &Change) -> Result<Note, String> {
+pub fn create_approved(ch: &Change, and: db::AndThen<Note>) -> Result<Note, String> {
     check(ch)?;
     let title = ch.title.as_deref().map(str::trim).unwrap_or_default();
     if title.is_empty() {
         return Err("a note needs a title".into());
     }
     let kind = ch.kind.clone().unwrap_or_else(|| "note".into());
-    let n = db::with(|c| made_alone(c, ch, &kind, title, "assistant, approved by you"))??;
+    let n = db::with(|c| {
+        let tx = db::begin(c)?;
+        let n = match make_in(&tx, ch, &kind, title, "assistant, approved by you")? {
+            Ok(n) => n,
+            Err(e) => return Ok(Err(e)),
+        };
+        if let Err(e) = and(&tx, &n)? {
+            return Ok(Err(e));
+        }
+        tx.commit()?;
+        Ok(Ok(n))
+    })??;
     changed("notes");
     Ok(n)
 }
@@ -823,7 +834,7 @@ fn no_such_note(given: &str) -> String {
 }
 
 /// Make a change the user approved in the inbox.
-pub fn apply_approved(id: &str, ch: &Change) -> Result<Note, String> {
+pub fn apply_approved(id: &str, ch: &Change, and: db::AndThen<Note>) -> Result<Note, String> {
     let id = &db::canon("notes", 'N', id)?;
     check(ch)?;
     let n = db::with(|c| {
@@ -831,8 +842,14 @@ pub fn apply_approved(id: &str, ch: &Change) -> Result<Note, String> {
         if let Err(e) = apply_in(&tx, id, ch, "assistant, approved by you")? {
             return Ok(Err(e));
         }
+        let Some(n) = get_in(&tx, id)? else {
+            return Ok(Err(format!("there is no note {id}")));
+        };
+        if let Err(e) = and(&tx, &n)? {
+            return Ok(Err(e));
+        }
         tx.commit()?;
-        Ok(get_in(c, id)?.ok_or_else(|| format!("there is no note {id}")))
+        Ok(Ok(n))
     })??;
     changed("notes");
     Ok(n)
@@ -1469,7 +1486,11 @@ pub fn propose_delete(asks: &[DeleteAsk], by: &Actor) -> Result<String, String> 
 /// Apply a delete proposal the user approved: each note it names (only those in `keep` when the
 /// user left some out: their ids or numbers) goes to the recycle bin with its reason, all in one
 /// go. Gives the numbers deleted and those already gone.
-pub fn delete_approved(items: &Value, keep: Option<&[String]>) -> Result<Value, String> {
+pub fn delete_approved(
+    items: &Value,
+    keep: Option<&[String]>,
+    and: db::AndThen<Value>,
+) -> Result<Value, String> {
     let all = items.as_array().cloned().unwrap_or_default();
     let chosen: Vec<&Value> = all
         .iter()
@@ -1483,7 +1504,7 @@ pub fn delete_approved(items: &Value, keep: Option<&[String]>) -> Result<Value, 
     if chosen.is_empty() {
         return Err("keep at least one note to delete, or reject the proposal".into());
     }
-    let (deleted, gone) = db::with(|c| {
+    let done = db::with(|c| {
         let tx = c.unchecked_transaction()?;
         let (mut deleted, mut gone) = (vec![], vec![]);
         for x in &chosen {
@@ -1496,12 +1517,16 @@ pub fn delete_approved(items: &Value, keep: Option<&[String]>) -> Result<Value, 
                 gone.push(short);
             }
         }
+        let done = json!({ "deleted": deleted, "gone": gone });
+        if let Err(e) = and(&tx, &done)? {
+            return Ok(Err(e));
+        }
         tx.commit()?;
-        Ok((deleted, gone))
-    })?;
+        Ok(Ok(done))
+    })??;
     changed("notes");
     changed("bin");
-    Ok(json!({ "deleted": deleted, "gone": gone }))
+    Ok(done)
 }
 
 // ---------- routes ----------

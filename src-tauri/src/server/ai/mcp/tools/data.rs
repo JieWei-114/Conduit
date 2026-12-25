@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use std::collections::BTreeMap;
 
-use crate::server::ai::assistant;
+use crate::server::ai::{assistant, mask::mask_text_for_ai};
 
 use crate::server::ai::mcp::answer::{for_ai, refused, result};
 use crate::server::ai::mcp::Conduit;
@@ -301,13 +301,19 @@ fn pick_topics(all: Vec<String>, contains: Option<&str>, internal: bool) -> Vec<
             internal
                 || !crate::server::data::kafka::is_internal_topic(t.rsplit('/').next().unwrap_or(t))
         })
-        .filter(|t| want.as_deref().is_none_or(|c| t.to_lowercase().contains(c)))
+        .filter(|t| {
+            // as the assistant reads it: a guess finds nothing out about a masked part
+            let has = |t: &str, c| t.to_lowercase().contains(c);
+            want.as_deref()
+                .is_none_or(|c| has(t, c) && has(&mask_text_for_ai(t), c))
+        })
         .take(BROKER_TOPICS_MAX)
         .collect()
 }
 
 /// A query's answer as the assistant gets it: rows as arrays under `columns`, so each column's
-/// name is sent once, not once a row; on a failure, the database's hints (TLS, credentials,
+/// name is sent once, not once a row (the masking knows this form, and names each cell by its
+/// column); on a failure, the database's hints (TLS, credentials,
 /// directConnection) kept from the detail that is otherwise left out.
 fn db_for_ai(mut out: Value) -> Value {
     if out["ok"] != true {
@@ -615,6 +621,29 @@ impl Conduit {
 
 #[cfg(test)]
 mod tests {
+
+    // rows became arrays before they were masked, and an array's cells have no names: a query
+    // that asks for a password gave it
+    #[test]
+    fn a_querys_rows_are_masked_by_their_columns() {
+        use serde_json::json;
+        let given = json!({ "ok": true, "columns": ["id", "password_hash", "api_key", "kind", "data"], "rows": [
+            { "id": 7, "password_hash": "Zeb1", "api_key": 991, "kind": "Secret", "data": { "db-url": "Zeb2" } },
+            { "id": 8, "password_hash": null, "api_key": "Zeb3", "kind": "ConfigMap", "data": { "mode": "fast" } },
+        ] });
+        // as the tool gives it, and as the window reports a prepared query (its rows arrays too)
+        let read = super::db_for_ai(given);
+        for v in [
+            super::for_ai(read.clone()),
+            crate::server::ai::mask::mask_for_ai(read),
+        ] {
+            assert_eq!(v["rows"][0], json!([7, "•••", "•••", "Secret", "•••"]));
+            assert_eq!(
+                v["rows"][1],
+                json!([8, null, "•••", "ConfigMap", { "mode": "fast" }])
+            );
+        }
+    }
 
     // redis_read took only a list and redis_prepare only a text: a line given to one or words to
     // the other must mean the same command

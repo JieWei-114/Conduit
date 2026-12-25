@@ -71,6 +71,9 @@ struct ProjectQuery {
 async fn local_file_ignored(project: &Path) -> Option<bool> {
     let path = crate::server::operate::commands::login_path().await;
     let mut cmd = tokio::process::Command::new("git");
+    for name in crate::server::operate::commands::git_vars() {
+        cmd.env_remove(name);
+    }
     cmd.args(["check-ignore", "-q", ".claude/settings.local.json"])
         .current_dir(project)
         .env("PATH", path)

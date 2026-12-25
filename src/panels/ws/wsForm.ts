@@ -190,3 +190,15 @@ export function credentialValues(f: WsForm): string[] {
   return [...new Set(out.map((v) => v.trim()).filter((v) => v.length >= 4 && !onlyRefs(v)))];
 }
 
+/** A Socket.IO event packet's body, `["event",payload]`; no payload sends `{}`. The payload goes in
+ *  as it was written, only checked: read into numbers and written again, a 64-bit id would be
+ *  rounded. Null when it is not JSON. */
+export function emitBody(event: string, payload: string): string | null {
+  const raw = payload.trim() || '{}';
+  try {
+    JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  return `[${JSON.stringify(event)},${raw}]`;
+}

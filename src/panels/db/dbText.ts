@@ -20,11 +20,17 @@ export function resultText(r: ResultCounts): string {
   return r.totalRows != null ? `First ${n} of ${r.totalRows} rows` : `First ${n} rows, more not fetched`;
 }
 
+/** A text cell a spreadsheet would run as a formula (`=1+1`, `@SUM(…)`, `-2+cmd…`) made plain text
+ *  by a `'` in front. A number written as text (`-5`, `+60123456789`) runs nothing and stays. */
+function notFormula(s: string): string {
+  return /^[=+\-@\t\r]/.test(s) && !/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(s) ? `'${s}` : s;
+}
+
 /** Rows as a CSV file's text. It starts with a UTF-8 byte order mark: without it Excel reads the
  *  file in the system's code page and shows Chinese, accents and emoji garbled. */
 export function csvFile(rows: Record<string, unknown>[], cols: string[]): string {
   const esc = (v: unknown) => {
-    const s = v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+    const s = v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : typeof v === 'string' ? notFormula(v) : String(v);
     return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   return '﻿' + [cols.map(esc).join(','), ...rows.map((r) => cols.map((c) => esc(r[c])).join(','))].join('\r\n');

@@ -11,6 +11,7 @@ import { OPEN_LOG } from '../../lib/nav';
 import { localInputToMs, msToLocalInput } from '../../lib/feed';
 import { keptParams, reopensByItself, sinceSeconds, slsWindowProblem } from './logSource';
 import { StreamSource } from '../../lib/streams';
+import { StaleGuard } from '../../lib/staleGuard';
 import { plural } from '../../lib/text';
 
 const LS_SOURCES = 'conduit.logs.sources.v1';
@@ -208,6 +209,9 @@ export default function LogsPanel() {
   const [selected, setSelected] = useState<Row | null>(null);
 
   const streams = useRef(new Map<string, StreamSource>());
+  /** each source's start: stopped, closed or started again before the server answers, the earlier
+   *  one opens no stream */
+  const [guard] = useState(() => new StaleGuard());
   const pending = useRef(new Map<string, Row[]>());
   const frame = useRef(0);
   const seq = useRef(0);
@@ -285,6 +289,7 @@ export default function LogsPanel() {
   /** Start (or restart) reading a source into its tab. */
   const start = async (key: string, f: Form, savedName?: string) => {
     streams.current.get(key)?.close();
+    const current = guard.begin(key);
     update(key, { running: true, error: undefined, notice: undefined });
     let url: string;
     if (f.kind === 'file') {
@@ -330,6 +335,7 @@ export default function LogsPanel() {
       })
         .then((r) => r.json())
         .catch((e) => ({ ok: false, error: `Conduit's server did not answer (${e?.message ?? e})` }));
+      if (!current()) return;
       if (!r.ok) return update(key, { running: false, error: r.error });
       url = `/api/commands/stream?id=${encodeURIComponent(r.id)}`;
     }
@@ -398,6 +404,7 @@ export default function LogsPanel() {
   };
 
   const stop = (key: string) => {
+    guard.drop(key);
     streams.current.get(key)?.close();
     streams.current.delete(key);
     update(key, { running: false });

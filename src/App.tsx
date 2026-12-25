@@ -25,6 +25,7 @@ import { call } from './ai/panel/api';
 import { useLoad } from './ai/panel/ui';
 import { Switcher } from './components/Switcher';
 import { setNavigator } from './lib/nav';
+import { openDialog, windowShortcut } from './lib/shortcuts';
 import LoadPanel from './panels/load/LoadPanel';
 import SafetyPanel from './panels/safety/SafetyPanel';
 import DeployPanel from './panels/deploy/DeployPanel';
@@ -73,7 +74,8 @@ const TABS: { id: Tab; label: string; group: string; Panel: () => JSX.Element }[
   { id: 'ai', label: 'AI', group: 'AI', Panel: AiPanel },
 ];
 
-const MOD = navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl+';
+const IS_MAC = navigator.platform.startsWith('Mac');
+const MOD = IS_MAC ? '⌘' : 'Ctrl+';
 
 export default function App() {
   const [tab, setTab] = useState<Tab>(() => {
@@ -152,16 +154,11 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
-      if (e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setSwitching((s) => !s);
-        return;
-      }
-      const i = e.key === '0' ? 9 : Number(e.key) - 1;
-      if (!Number.isInteger(i) || i < 0 || i >= TABS.length) return;
+      const what = windowShortcut(e, { mac: IS_MAC, dialog: openDialog() });
+      if (what === null) return;
       e.preventDefault();
-      select(TABS[i].id);
+      if (what === 'goto') setSwitching((s) => !s);
+      else select(TABS[what].id);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);

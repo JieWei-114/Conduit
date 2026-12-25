@@ -1630,10 +1630,14 @@ fn log_end(text: &str) -> String {
     tail_of(text, LOG_LINES_FOR_AI, LOG_BYTES_FOR_AI)
 }
 
-/// The last `lines` lines of `text`, no more than `bytes` of them (the end kept).
-fn tail_of(text: &str, lines: usize, bytes: usize) -> String {
+/// The last `lines` lines of `text`, masked, no more than `bytes` of them (the end kept).
+pub(crate) fn tail_of(text: &str, lines: usize, bytes: usize) -> String {
     let all: Vec<&str> = text.lines().collect();
-    let tail = all[all.len().saturating_sub(lines)..].join("\n");
+    let tail: Vec<String> = crate::server::ai::mask::lines_for_ai(&all, lines, |_| true)
+        .into_iter()
+        .map(|(_, l)| l)
+        .collect();
+    let tail = tail.join("\n");
     if tail.len() <= bytes {
         return tail;
     }

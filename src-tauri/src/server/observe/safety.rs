@@ -428,7 +428,11 @@ fn folder(path: &str) -> Result<Value, String> {
         handlers.extend(unguarded(&name, &text).into_iter().map(|h| (name.clone(), h)));
     }
     // .env files git keeps
-    if let Ok(o) = std::process::Command::new("/usr/bin/git").arg("-C").arg(&root).args(["ls-files", "-z"]).output() {
+    let mut git = std::process::Command::new("/usr/bin/git");
+    for name in crate::server::operate::commands::git_vars() {
+        git.env_remove(name);
+    }
+    if let Ok(o) = git.arg("-C").arg(&root).args(["ls-files", "-z"]).output() {
         for f in String::from_utf8_lossy(&o.stdout).split('\0') {
             let base = f.rsplit('/').next().unwrap_or(f);
             if (base == ".env" || base.starts_with(".env.")) && !["example", "sample", "template", "dist", "test"].iter().any(|w| base.contains(w)) {

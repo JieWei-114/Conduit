@@ -136,7 +136,7 @@ impl Conduit {
             Ok(read) => {
                 let matching: Vec<Value> = crate::server::observe::config::masked(&read.entries)
                     .iter()
-                    .filter(|e| a.contains.as_deref().is_none_or(|c| e.key.contains(c)))
+                    .filter(|e| a.contains.as_deref().is_none_or(|c| mask::shows(&e.key, c)))
                     .map(|e| json!({ "key": e.key, "value": e.value }))
                     .collect();
                 let (from, limit) = (
@@ -207,7 +207,7 @@ impl Conduit {
         }
         let mut rows = Vec::new();
         for key in keys {
-            if a.contains.as_deref().is_some_and(|c| !key.contains(c)) {
+            if a.contains.as_deref().is_some_and(|c| !mask::shows(&key, c)) {
                 continue;
             }
             let real: Vec<Option<&String>> = read

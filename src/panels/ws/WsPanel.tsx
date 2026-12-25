@@ -10,12 +10,13 @@ import { downloadJson, isSensitiveHeader, MASK, maskUrl } from '../../lib/share'
 import AuthBox, { AUTH_DEFAULTS, authHeader } from '../../components/AuthBox';
 import { RequestVarsBox } from '../../components/RequestVarsBox';
 import { activeEnv, maskSecrets, NO_REQUEST_VARS, resolve, usesVars, useEnvs } from '../../lib/vars';
-import { credentialValues, DEFAULTS, messageBytes, unsaved, type WsForm } from './wsForm';
+import { credentialValues, DEFAULTS, emitBody, messageBytes, unsaved, type WsForm } from './wsForm';
 import type { AttemptLog } from '../../lib/types';
 import { aiSecrets, preparedVars, reportAiResult, secretRefs, useAiHeld, useAiPrepare, type AiTag, type PreparedVars } from '../../ai/assistant';
 import { AiNote } from '../../ai/AiNote';
 import { addFlags, tabScope, useFlagGuard, useFlagTabs } from '../../ai/AiFlags';
 import { streamFetch } from '../../lib/streams';
+import { tabIds } from '../../lib/tabIds';
 
 const LS_TABS = 'conduit.ws.tabs.v1';
 const LS_FORM = 'conduit.ws.form.v1'; // legacy single-form (migrated)
@@ -277,6 +278,7 @@ export default function WsPanel() {
   const init = useRef<ReturnType<typeof loadTabs> | null>(null);
   if (!init.current) init.current = loadTabs();
   const [tabs, setTabs] = useState<WTab[]>(init.current.tabs);
+  const [nextId] = useState(() => tabIds(init.current!.tabs));
   const [activeId, setActiveId] = useState<number>(init.current.activeId);
   // what the assistant prepared here, for the list of what waits for the user and its Not now
   useAiHeld(
@@ -815,13 +817,8 @@ export default function WsPanel() {
     } catch (e: any) {
       return flash(`Not sent: variables: ${e?.message ?? e}`);
     }
-    let arg: unknown = {};
-    try {
-      if (raw) arg = JSON.parse(raw);
-    } catch {
-      return flash('Not sent: the payload is not valid JSON once its variables are filled.');
-    }
-    const body = JSON.stringify([event, arg]);
+    const body = emitBody(event, raw);
+    if (body === null) return flash('Not sent: the payload is not valid JSON once its variables are filled.');
     // the namespace as connected: a field edited since does not move the open session
     const ns = nsPrefix(sentRef.current[id]?.form ?? f);
     const ackId = f.sioAck ? (ackSeq.current[id] = (ackSeq.current[id] ?? 0) + 1) : null;
@@ -859,7 +856,7 @@ export default function WsPanel() {
     },
   );
   const addTab = () => {
-    const id = Math.max(0, ...tabs.map((t) => t.id)) + 1;
+    const id = nextId();
     // the same connection: everything but what is typed to send
     const { sioEvent: _e, sioPayload: _p, ...conn } = active.form;
     const next = hydrate(conn);
@@ -880,8 +877,7 @@ export default function WsPanel() {
     const changed = JSON.stringify(active.form) !== bases.current![active.id];
     let id = active.id;
     if (active.ai || connected || changed) {
-      aiNextId.current = Math.max(aiNextId.current, ...tabs.map((t) => t.id)) + 1;
-      id = aiNextId.current;
+      id = nextId();
       setTabs((ts) => [...ts, { id, form: next }]);
       setActiveId(id);
       flash(
@@ -896,7 +892,6 @@ export default function WsPanel() {
     linkSaved(id, name, next);
   };
   useEffect(() => onOpenItem('ws', openSaved));
-  const aiNextId = useRef(0);
   // what the assistant prepares opens as a tab of its own, its first message ready to send
   useAiPrepare(
     'ws',
@@ -926,8 +921,7 @@ export default function WsPanel() {
       const named = new Set((tag.needs ?? []).map((n) => n.field.trim().toLowerCase()));
       tag = { ...tag, needs: [...(tag.needs ?? []), ...prepared.needs.filter((n) => !named.has(n.field.trim().toLowerCase()))] };
       // ids come from a counter, not from the last render: two prepares in one moment get two tabs
-      aiNextId.current = Math.max(aiNextId.current, ...tabs.map((t) => t.id)) + 1;
-      const id = aiNextId.current;
+      const id = nextId();
       setTabs((ts) => [...ts, { id, form, ai: { ...tag, target: `${form.mode} ${form.url}` } }]);
       if (d.message) setOutboxMap((m) => ({ ...m, [id]: d.message! }));
       setActiveId(id);

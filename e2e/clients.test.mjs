@@ -39,10 +39,11 @@ before(async () => {
   writeFileSync(join(home, '.codex', 'config.toml'), CODEX_CONFIG);
   writeFileSync(join(home, '.cursor', 'mcp.json'), CURSOR_MCP);
   writeFileSync(join(proj, 'AGENTS.md'), '# Team\n\nUse pnpm.\n');
-  // Conduit's login shell finds the installed clients (Codex, to trust its hooks) on this PATH
+  // Conduit's login shell (zsh here, whatever runs the test) finds the installed clients (Codex,
+  // to trust its hooks) on this PATH
   const dirs = [...new Set([CLAUDE, CODEX, CURSOR, process.execPath].filter(Boolean).map((p) => dirname(p)))];
   writeFileSync(join(home, '.zshrc'), `export PATH="${dirs.join(':')}:$PATH"\n`);
-  c = await startConduit({ env: { HOME: home, CLAUDE_CONFIG_DIR: '', CODEX_HOME: '' } });
+  c = await startConduit({ env: { HOME: home, SHELL: '/bin/zsh', CLAUDE_CONFIG_DIR: '', CODEX_HOME: '' } });
   browser = await launchBrowser();
   page = await c.page(browser, { tab: 'AI' });
 });
