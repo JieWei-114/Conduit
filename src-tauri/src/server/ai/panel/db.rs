@@ -1253,7 +1253,11 @@ mod tests {
     #[test]
     fn the_store_is_copied_once_a_day_and_only_the_latest_week_is_kept() {
         let _g = super::super::tasks::tests::fresh();
-        let dir = store_path().parent().unwrap().join("backups");
+        // a folder of its own: beside the other tests' stores, a copy one of them makes counts too
+        let home = crate::server::scratch::Scratch::new("conduit-daily", "");
+        std::fs::create_dir_all(&*home).unwrap();
+        use_at(&home.join("s.db")).unwrap();
+        let dir = home.join("backups");
         std::fs::create_dir_all(&dir).unwrap();
         for d in 1..=9 {
             std::fs::write(dir.join(format!("conduit-ai-2026-11-{d:02}.db")), b"x").unwrap();
@@ -1296,7 +1300,6 @@ mod tests {
         let left = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(left, BACKUPS_KEPT);
         assert!(made.exists(), "today's is among those kept");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
