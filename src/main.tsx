@@ -123,6 +123,11 @@ async function boot() {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let lastSaved = '';
   let inflight: { body: string; done: Promise<void> } | null = null;
+  // Saves are numbered, so that one that arrives after a later one does not undo it. `unsaved`:
+  // each key written since, with the number of the last save begun by then.
+  const page = `${Date.now()}-${Math.random()}`;
+  let begun = 0;
+  const unsaved = new Map<string, number>();
 
   const snapshot = () => {
     const all: Record<string, string> = {};
@@ -140,14 +145,13 @@ async function boot() {
     return p;
   };
 
-  const send = (body: string, flushId?: number): Promise<void> =>
-    blocked
-      ? // nothing is saved this launch; a flush from the desktop shell is answered at once so
-        // closing the window does not wait for a save that will never come
-        flushId
-        ? fetch(`/api/store/flushed?flush=${flushId}`, { method: 'POST' }).then(() => undefined, () => undefined)
-        : Promise.resolve()
-      : fetch(flushId ? `/api/store?flush=${flushId}` : '/api/store', {
+  const send = (body: string, flushId?: number): Promise<void> => {
+    const nth = ++begun;
+    // nothing is saved this launch; a flush from the desktop shell is answered at once so closing
+    // the window does not wait for a save that will never come
+    if (blocked)
+      return flushId ? fetch(`/api/store/flushed?flush=${flushId}`, { method: 'POST' }).then(() => undefined, () => undefined) : Promise.resolve();
+    return fetch(`/api/store?page=${page}&nth=${nth}${flushId ? `&flush=${flushId}` : ''}`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body,
@@ -162,10 +166,12 @@ async function boot() {
         const j = r.ok ? await r.json().catch(() => null) : null;
         if (j?.ok) {
           lastSaved = body;
+          for (const [k, after] of unsaved) if (after < nth) unsaved.delete(k);
           reportSaved();
         } else reportSaveFailed(j?.error ?? `the server answered ${r.status} ${r.statusText}`.trim(), saveSoon);
       })
       .catch((e) => reportSaveFailed(`Conduit's server did not answer (${e?.message ?? e})`, saveSoon));
+  };
 
   const saveNow = (flushId?: number): Promise<void> => {
     if (isDiscarded()) return Promise.resolve();
@@ -200,23 +206,26 @@ async function boot() {
   localStorage.setItem = (k, v) => {
     if (isDiscarded()) return;
     origSet(k, v);
+    unsaved.set(k, begun);
     saveSoon();
   };
   localStorage.removeItem = (k) => {
     if (isDiscarded()) return;
     origRemove(k);
+    unsaved.set(k, begun);
     saveSoon();
   };
 
   (window as unknown as { __conduitFlush: (id?: number) => Promise<void> }).__conduitFlush = saveNow;
-  // a beacon is still delivered after the page is gone, which a fetch is not guaranteed to be
+  // A beacon is still delivered after the page is gone, which a fetch is not guaranteed to be. The
+  // browser takes only 64 KB of them, so it carries what is not saved yet (null: removed), not all.
   const beacon = () => {
     if (blocked || isDiscarded() || typeof navigator.sendBeacon !== 'function') return;
     flushPending();
-    const body = snapshot();
-    if (body === lastSaved) return;
+    if (!unsaved.size) return;
+    const body = JSON.stringify(Object.fromEntries([...unsaved.keys()].map((k) => [k, localStorage.getItem(k)])));
     try {
-      navigator.sendBeacon('/api/store', new Blob([body], { type: 'application/json' }));
+      navigator.sendBeacon(`/api/store?page=${page}&nth=${++begun}`, new Blob([body], { type: 'application/json' }));
     } catch {
       /* the PUT below still runs */
     }

@@ -421,58 +421,111 @@ fn read_now() -> Response {
 #[derive(Deserialize)]
 struct WriteParams {
     flush: Option<u64>,
+    /// The page that saves, and which of its saves this is, counted from 1.
+    page: Option<String>,
+    nth: Option<u64>,
+}
+
+/// The last save of each page that landed.
+static LANDED: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// What a save carries: everything, or the keys that changed since the last save that landed
+/// (null: removed).
+#[derive(Clone, Copy, PartialEq)]
+enum Carries {
+    All,
+    Changes,
 }
 
 async fn write(Query(params): Query<WriteParams>, Json(body): Json<Value>) -> Json<Value> {
-    save_off_thread(params, body).await
+    save_off_thread(params, body, Carries::All).await
 }
 
-async fn save_off_thread(params: WriteParams, body: Value) -> Json<Value> {
-    blocking(move || save(params, body))
+async fn save_off_thread(params: WriteParams, body: Value, carries: Carries) -> Json<Value> {
+    blocking(move || save(&file(), params, body, carries))
         .await
         .unwrap_or_else(|e| Json(json!({ "ok": false, "error": e })))
 }
 
-/// The same save as PUT, for `navigator.sendBeacon` on pagehide: a POST whose JSON body may be
-/// labelled `text/plain` (a beacon cannot set `application/json` without a CORS preflight).
+/// What the window had not saved when it went away, by `navigator.sendBeacon` on pagehide, which
+/// takes too little for all of the data: a POST whose JSON body may be labelled `text/plain` (a
+/// beacon cannot set `application/json` without a CORS preflight).
 async fn beacon(Query(params): Query<WriteParams>, body: axum::body::Bytes) -> Json<Value> {
     match serde_json::from_slice::<Value>(&body) {
-        Ok(v) if v.is_object() => save_off_thread(params, v).await,
+        Ok(v) if v.is_object() => save_off_thread(params, v, Carries::Changes).await,
         Ok(_) => Json(json!({ "ok": false, "error": "the body is JSON but not an object" })),
         Err(e) => Json(json!({ "ok": false, "error": format!("the body is not JSON: {e}") })),
     }
 }
 
-fn save(params: WriteParams, body: Value) -> Json<Value> {
-    let f = file();
+fn save(f: &std::path::Path, params: WriteParams, body: Value, carries: Carries) -> Json<Value> {
     // Never half written: `read` would answer a torn file as empty settings.
     let _one_at_a_time = SAVING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(why) = kept_unreadable(&f) {
+    if let Some(why) = kept_unreadable(f) {
         return Json(json!({ "ok": false, "error": why }));
     }
+    let saved = json!({ "ok": true, "file": f.to_string_lossy() });
+    let mut landed = LANDED.lock().unwrap_or_else(|e| e.into_inner());
+    let this = params.page.zip(params.nth);
+    if let Some((page, nth)) = &this {
+        // overtaken by a later save, which had all that this one has
+        if landed.get(page).is_some_and(|last| last > nth) {
+            if let Some(id) = params.flush {
+                LAST_FLUSH.fetch_max(id, Ordering::SeqCst);
+            }
+            return Json(saved);
+        }
+    }
+    let before = std::fs::read_to_string(f).unwrap_or_default();
+    // what the file has that the changes do not touch
+    let mut untouched = serde_json::Map::new();
+    let body = match body {
+        Value::Object(changes) if carries == Carries::Changes => {
+            // no file yet: nothing was saved before
+            let kept = if before.is_empty() { "{}" } else { &before };
+            let Ok(Value::Object(all)) = serde_json::from_str(kept) else {
+                let e = format!("{} is not Conduit's saved data", f.display());
+                return Json(json!({ "ok": false, "error": e }));
+            };
+            untouched = all;
+            untouched.retain(|k, _| !changes.contains_key(k));
+            changes.into_iter().filter(|(_, v)| !v.is_null()).collect()
+        }
+        all => all,
+    };
     // the secrets go to the keychain; a secret the keychain refuses fails the save, so it is never
     // written to the file
     let body = match super::keychain::take_out(body, false) {
         Ok(t) => t.data,
         Err(e) => return Json(json!({ "ok": false, "error": e })),
     };
-    let before = std::fs::read_to_string(&f).unwrap_or_default();
+    let body = match body {
+        Value::Object(mut all) => {
+            all.extend(untouched);
+            Value::Object(all)
+        }
+        other => other,
+    };
     let res = serde_json::to_string_pretty(&body)
         .map_err(|e| e.to_string())
         .and_then(|s| {
-            write_atomic(&f, s.as_bytes())
+            write_atomic(f, s.as_bytes())
                 .map_err(|e| e.to_string())
                 .map(|_| s)
         });
     if let Ok(after) = &res {
         super::keychain::forget_unused(&before, after);
+        if let Some((page, nth)) = this {
+            landed.insert(page, nth);
+        }
     }
     // Only a save that landed counts as the flush the desktop shell waits for before closing.
     if let (Some(id), Ok(_)) = (params.flush, &res) {
         LAST_FLUSH.fetch_max(id, Ordering::SeqCst);
     }
     match res {
-        Ok(_) => Json(json!({ "ok": true, "file": f.to_string_lossy() })),
+        Ok(_) => Json(saved),
         Err(e) => Json(json!({ "ok": false, "error": format!("{}: {e}", f.display()) })),
     }
 }
@@ -551,6 +604,36 @@ mod tests {
             "unreadable: an error, and nothing moved"
         );
         assert!(a_dir.is_dir());
+    }
+
+    #[test]
+    fn a_page_that_leaves_saves_only_what_changed_and_an_earlier_save_does_not_undo_it() {
+        let dir = crate::server::scratch::Scratch::new("conduit-changes", "");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("conduit-data.json");
+        let nth = |n| WriteParams {
+            flush: None,
+            page: Some("leaving".into()),
+            nth: Some(n),
+        };
+        let url = |host: &str| json!([{ "url": format!("postgres://u:left-pw@{host}/d") }]);
+        let conns = "conduit.db.conns.v1";
+        let first = json!({ "a": "1", "gone": "1", "kept": "1", conns: url("one").to_string() });
+        assert_eq!(save(&f, nth(1), first, Carries::All).0["ok"], true);
+
+        let changes = json!({ "a": "3", "gone": null, conns: url("two").to_string() });
+        assert_eq!(save(&f, nth(3), changes, Carries::Changes).0["ok"], true);
+        let late = json!({ "a": "2", "gone": "1", "kept": "1" });
+        let mut closing = nth(2);
+        closing.flush = Some(last_flush() + 1);
+        assert_eq!(save(&f, closing, late, Carries::All).0["ok"], true);
+        assert!(last_flush() > 0, "closing the window waits for nothing");
+
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(!text.contains("left-pw"), "a password is in the file");
+        let now = crate::server::keychain::fill(serde_json::from_str(&text).unwrap()).0;
+        let wanted = json!({ "a": "3", "kept": "1", conns: url("two").to_string() });
+        assert_eq!(now, wanted);
     }
 
     #[test]

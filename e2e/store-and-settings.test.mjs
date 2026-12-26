@@ -127,6 +127,30 @@ describe('Settings', () => {
   });
 });
 
+describe('A page that leaves', () => {
+  it('saves the change it was left with, however much is saved already', async () => {
+    const c = await startConduit();
+    try {
+      // more than a browser sends for a page that is gone
+      await c.seed({ 'conduit.much.v1': 'x'.repeat(300_000), 'conduit.old.v1': '1' });
+      const page = await c.page(browser);
+      // the save of everything, cut off with the page
+      await page.route(/\/api\/store/, (route) => (route.request().method() === 'PUT' ? route.abort() : route.continue()));
+      await page.evaluate(() => {
+        localStorage.setItem('conduit.new.v1', 'just now');
+        localStorage.removeItem('conduit.old.v1');
+      });
+      await page.close({ runBeforeUnload: true });
+      const saved = () => JSON.parse(readFileSync(join(c.dir, 'conduit-data.json'), 'utf8'));
+      await until(async () => saved()['conduit.new.v1'] === 'just now', 5000, 'the last change is lost');
+      assert.equal(saved()['conduit.old.v1'], undefined);
+      assert.equal(saved()['conduit.much.v1'].length, 300_000);
+    } finally {
+      await c.stop();
+    }
+  });
+});
+
 describe('Backups of the AI panel', () => {
   const add = async (c, title) => (await c.api('/api/ai-panel/tasks', { method: 'POST', body: { title } })).json.value;
   const copies = (c) => c.api('/api/ai-panel/backups').then((r) => r.json.value);
