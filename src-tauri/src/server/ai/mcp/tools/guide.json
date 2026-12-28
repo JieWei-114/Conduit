@@ -1611,6 +1611,7 @@
         "Check what it depends on (names and versions of public packages go to osv.dev)",
         "Make it a task (on a finding)",
         "Set aside, Bring back (on a finding)",
+        "Import a ZAP report (Active scan \u2014 the active side Conduit does not do)",
         "Checklist: how each check went, and what is not covered"
       ],
       "ai": [],

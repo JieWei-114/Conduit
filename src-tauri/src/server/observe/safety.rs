@@ -162,6 +162,45 @@ fn cors(h: &[(String, String)], asked_as: &str) -> Option<Finding> {
 struct Site {
     url: String,
 }
+type Level2 = Level;
+/// Paths that should never be reachable, each with how urgent and what it is.
+const EXPOSED: [(&str, Level2, &str); 10] = [
+    ("/.env", High, "an .env file"),
+    ("/.git/config", High, "the git config of the repository"),
+    ("/.git/HEAD", High, "the git data of the repository"),
+    ("/.htpasswd", High, "an .htpasswd file"),
+    ("/.aws/credentials", High, "AWS credentials"),
+    ("/actuator/env", High, "Spring Boot's /actuator/env"),
+    ("/actuator/heapdump", High, "Spring Boot's heap dump"),
+    ("/.DS_Store", Medium, "a .DS_Store, which lists the folder"),
+    ("/server-status", Medium, "the Apache status page"),
+    ("/phpinfo.php", Medium, "a phpinfo() page"),
+];
+
+/// Whether what came back really is that file, not a page the server gives for anything.
+fn is_exposed(path: &str, body: &[u8], ct: &str, len: u64) -> bool {
+    let text = String::from_utf8_lossy(body);
+    let low = text.to_lowercase();
+    let html = ct.contains("html") || low.trim_start().starts_with("<!doctype") || low.contains("<html");
+    match path {
+        "/.env" => !html && text.lines().take(50).any(|l| {
+            let l = l.trim();
+            let key = l.split('=').next().unwrap_or("");
+            l.contains('=') && !key.is_empty() && key.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        }),
+        "/.git/config" => text.contains("[core]"),
+        "/.git/HEAD" => text.trim_start().starts_with("ref:"),
+        "/.htpasswd" => !html && text.lines().any(|l| { let l = l.trim(); l.len() > 5 && l.matches(':').count() == 1 && !l.contains(' ') }),
+        "/.aws/credentials" => text.contains("aws_access_key_id"),
+        "/actuator/env" => text.contains("\"propertySources\"") || text.contains("\"activeProfiles\""),
+        "/actuator/heapdump" => ct.contains("octet-stream") || body.starts_with(b"JAVA PROFILE") || len > 100_000,
+        "/.DS_Store" => body.get(0..4) == Some([0u8, 0, 0, 1].as_slice()) && body.get(4..8) == Some(b"Bud1".as_slice()),
+        "/server-status" => text.contains("Apache Server Status"),
+        "/phpinfo.php" => text.contains("phpinfo()") || (text.contains("PHP Version") && low.contains("<title>phpinfo")),
+        _ => false,
+    }
+}
+
 async fn site(s: Site) -> Result<Value, String> {
     let written = s.url.trim();
     let written = if written.contains("://") { written.to_string() } else { format!("https://{written}") };
@@ -239,6 +278,31 @@ async fn site(s: Site) -> Result<Value, String> {
     } else if !own {
         found.push(finding(High, Check::Encrypted, "HTTPS is not used", u.origin().ascii_serialization(), "Everything sent to it, passwords and sessions too, can be read and changed on the way.", "Serve it over https, and redirect http there."));
     }
+    // files that should never be served
+    looked.at(Check::Exposed, 1);
+    let root = u.origin().ascii_serialization();
+    let probes = EXPOSED.iter().map(|(path, level, what)| {
+        let http = http.clone();
+        let url = format!("{root}{path}");
+        async move {
+            let r = http.get(&url).send().await.ok()?;
+            if !r.status().is_success() {
+                return None;
+            }
+            let ct = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
+            let len = r.content_length().unwrap_or(0);
+            let mut r = r;
+            let mut body = vec![];
+            while body.len() < 65536 {
+                match r.chunk().await {
+                    Ok(Some(p)) => body.extend_from_slice(&p),
+                    _ => break,
+                }
+            }
+            is_exposed(path, &body, &ct, len).then(|| finding(*level, Check::Exposed, "A sensitive file is served", url, format!("{what} is reachable by anyone here. It was not meant to be served."), "Block this path at the web server or proxy, and take the file out of the served folder."))
+        }
+    });
+    found.extend(futures_util::future::join_all(probes).await.into_iter().flatten());
     let note = format!("It answered {}.{}{unsure}", status.as_u16(), if status.is_redirection() { " It leads on to another address: check that one too." } else { "" });
     compare::report("site", u.as_str(), note, found, looked, unsure.is_empty())
 }
@@ -593,6 +657,66 @@ fn past(path: &str) -> Result<Value, String> {
     compare::report("history", &root.to_string_lossy(), note, found, looked, whole)
 }
 
+// ---------- a ZAP report ----------
+
+/// Plain text out of the HTML ZAP writes in a description or a fix.
+fn plain(html: &str) -> String {
+    static TAG: Lazy<Regex> = Lazy::new(|| Regex::new(r"<[^>]*>").expect("compiles"));
+    let t = TAG.replace_all(html, " ");
+    let t = t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#x27;", "'").replace("&amp;", "&");
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A local path, ~ for home, without asking it to be a folder.
+fn a_file(path: &str) -> PathBuf {
+    let path = path.trim();
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
+/// The findings of a ZAP JSON report (what `zap-baseline.py -J` writes), and what it scanned.
+fn zap(v: &Value) -> (String, Vec<Finding>) {
+    let mut out = vec![];
+    let mut target = String::new();
+    for site in v["site"].as_array().into_iter().flatten() {
+        let name = site["@name"].as_str().unwrap_or("");
+        if target.is_empty() {
+            target = name.to_string();
+        }
+        for a in site["alerts"].as_array().into_iter().flatten() {
+            let level = match a["riskcode"].as_str().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) {
+                3 => High,
+                2 => Medium,
+                1 => Low,
+                _ => continue,
+            };
+            let instances = a["instances"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let first = instances.first().and_then(|i| i["uri"].as_str()).filter(|u| !u.is_empty()).unwrap_or(name);
+            let at = if instances.len() > 1 { format!("{first} (+{} more)", instances.len() - 1) } else { first.to_string() };
+            let title = a["name"].as_str().or_else(|| a["alert"].as_str()).unwrap_or("Alert");
+            out.push(finding(level, Check::Scan, title, at, plain(a["desc"].as_str().unwrap_or("")), plain(a["solution"].as_str().unwrap_or(""))));
+        }
+    }
+    (target, out)
+}
+
+fn imported(path: &str) -> Result<Value, String> {
+    let file = a_file(path);
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("could not read {}: {e}", file.display()))?;
+    let v: Value = serde_json::from_str(&text).map_err(|_| "that is not a ZAP JSON report (zap-baseline.py -J report.json)".to_string())?;
+    if !v["site"].is_array() {
+        return Err("that is not a ZAP JSON report (zap-baseline.py -J report.json)".into());
+    }
+    let (target, found) = zap(&v);
+    let target = if target.is_empty() { file.to_string_lossy().into_owned() } else { target };
+    let note = format!("{} alerts ZAP reported, informational ones left out.", found.len());
+    let mut looked = Looked::default();
+    looked.at(Check::Scan, 1);
+    compare::report("scan", &target, note, found, looked, true)
+}
+
 // ---------- dependencies ----------
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -916,6 +1040,7 @@ pub fn routes() -> Router {
         .route("/history", post(|Json(a): Json<At>| async move { answer(tokio::task::spawn_blocking(move || past(&a.path)).await.unwrap_or_else(|e| Err(e.to_string()))) }))
         .route("/aside", post(|Json(a): Json<compare::Aside>| async move { answer(compare::aside(&a)) }))
         .route("/packages", post(|Json(a): Json<At>| async move { answer(vulnerable(&a.path).await) }))
+        .route("/scan", post(|Json(a): Json<At>| async move { answer(tokio::task::spawn_blocking(move || imported(&a.path)).await.unwrap_or_else(|e| Err(e.to_string()))) }))
 }
 
 #[cfg(test)]
@@ -964,6 +1089,17 @@ mod tests {
         let titles = |html: &str| tags(html, "www.shop.test", true).into_iter().map(|f| f.at).collect::<Vec<_>>();
         assert_eq!(titles("<script src=\"https://cdn.other.test/a.js\"></script><img src='http://img.shop.test/a.png'>"), ["img.shop.test", "cdn.other.test"]);
         assert!(titles("<script src='//static.shop.test/a.js'></script><script src='/b.js'></script><script src='https://cdn.other.test/a.js' integrity='sha384-x'></script><link rel=canonical href='http://www.shop.test/'><a href='http://x.test'>").is_empty());
+    }
+
+    #[test]
+    fn a_served_sensitive_file_is_told_from_a_page_for_anything() {
+        assert!(is_exposed("/.env", b"NODE_ENV=production", "text/plain", 0));
+        assert!(!is_exposed("/.env", b"<!doctype html><html>app</html>", "text/html", 0));
+        assert!(is_exposed("/.git/config", b"[core] x", "text/plain", 0));
+        assert!(!is_exposed("/.git/config", b"not found", "text/plain", 0));
+        assert!(is_exposed("/actuator/heapdump", b"", "application/octet-stream", 0));
+        assert!(is_exposed("/.DS_Store", &[0u8, 0, 0, 1, b'B', b'u', b'd', b'1', 9, 9], "application/octet-stream", 0));
+        assert!(!is_exposed("/phpinfo.php", b"<html>home</html>", "text/html", 0));
     }
 
     #[test]

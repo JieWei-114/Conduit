@@ -32,10 +32,10 @@ export interface Report {
   /** When the last check was; null: this is the first. */
   since: string | null;
 }
-export type Kind = 'site' | 'folder' | 'history' | 'packages';
+export type Kind = 'site' | 'folder' | 'history' | 'packages' | 'scan';
 
 const LEVELS = { high: 'Mend now', medium: 'Mend soon', low: 'Good to mend' } as const;
-const TITLES: Record<Kind, string> = { site: 'The site', folder: 'The code', history: 'Its history', packages: 'What it depends on' };
+const TITLES: Record<Kind, string> = { site: 'The site', folder: 'The code', history: 'Its history', packages: 'What it depends on', scan: 'Active scan' };
 
 const post = <T,>(path: string, body: unknown) => answered<T>({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, path, '/api/safety');
 const check = (kind: Kind, body: unknown) => post<Report>(`/${kind}`, body);
@@ -43,11 +43,11 @@ const check = (kind: Kind, body: unknown) => post<Report>(`/${kind}`, body);
 /** A finding as a task or a message says it. */
 export const asText = (f: Finding, of: string) => `${f.title}\n\nWhere: ${f.where}\nIn: ${of}\n\n${f.why}\n\nHow to mend it: ${f.fix}`;
 
-function saved(): { url: string; path: string } {
+function saved(): { url: string; path: string; report: string } {
   try {
-    return { url: '', path: '', ...JSON.parse(localStorage.getItem(LS) ?? '{}') };
+    return { url: '', path: '', report: '', ...JSON.parse(localStorage.getItem(LS) ?? '{}') };
   } catch {
-    return { url: '', path: '' };
+    return { url: '', path: '', report: '' };
   }
 }
 
@@ -73,7 +73,7 @@ export default function SafetyPanel() {
     setOnly(null);
     setErrors((e) => ({ ...e, [kind]: '' }));
     try {
-      const r = await check(kind, kind === 'site' ? { url: at.url } : { path: at.path });
+      const r = await check(kind, kind === 'site' ? { url: at.url } : { path: kind === 'scan' ? at.report : at.path });
       setReports((all) => ({ ...all, [kind]: r }));
     } catch (e) {
       setReports((all) => ({ ...all, [kind]: undefined }));
@@ -109,7 +109,7 @@ export default function SafetyPanel() {
             {busy === 'site' ? 'Checking…' : 'Check'}
           </button>
         </form>
-        <div className="hint">Its certificate, encryption, cookies, what its headers leave open, and scripts from elsewhere. Three plain requests, as a browser sends.</div>
+        <div className="hint">Its certificate, encryption, cookies, what its headers leave open, scripts from elsewhere, and whether files like .env are served. Three plain requests, as a browser sends.</div>
         {shown('site')}
       </Section>
       <Section title="A folder of code">
@@ -135,6 +135,20 @@ export default function SafetyPanel() {
           <span className="hint m-0">Known weaknesses of its npm, Python, Go, PHP, Ruby and Rust packages. The names and versions of the public ones go to osv.dev, the open list Google runs; those your settings get from another registry are left out.</span>
         </div>
         {shown('packages')}
+      </Section>
+      <Section title="Active scan (OWASP ZAP)">
+        <form className="ask-bar" onSubmit={(e) => (e.preventDefault(), void run('scan'))}>
+          <input aria-label="ZAP report" placeholder="~/report.json" spellCheck={false} value={at.report} onChange={(e) => setAt({ ...at, report: e.target.value })} />
+          <button className="btn-primary" disabled={!at.report.trim() || !!busy}>
+            {busy === 'scan' ? 'Reading…' : 'Import ZAP report'}
+          </button>
+        </form>
+        <div className="hint">
+          Conduit only looks; ZAP, the open scanner, actively tests a running service — use it on your own service only. Run it, then bring its report here:
+          <br />
+          <code>docker run --rm -v "$PWD:/zap/wrk" zaproxy/zap-stable zap-baseline.py -t http://host.docker.internal:PORT -J report.json</code>
+        </div>
+        {shown('scan')}
       </Section>
       <Section title="Checklist">
         <div className="hint">What passed, what to look at, and what nothing here checks. A pass means nothing was found, not that nothing is there.</div>

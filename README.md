@@ -716,7 +716,9 @@ turn. A credential written out in the box is not kept when Conduit closes; write
 
 - **A site or an API**: whether its certificate is trusted and how long it lasts, whether plain
   http leads to https, HSTS, script policy, framing, `nosniff`, cookies' Secure, HttpOnly and
-  SameSite, versions it tells, and whether it lets any origin read its answers.
+  SameSite, versions it tells, whether it lets any origin read its answers, mixed content and
+  third-party scripts without an integrity hash, and whether sensitive files (`.env`, `.git/config`,
+  `/actuator/env`, a heap dump and the like) are served.
 - **A folder of code**, read on this Mac: credentials written in it (known forms, or a value given
   to something named a password, secret, token or key), shown by file and line and never repeated;
   `.env` files kept in git; NestJS handlers with no guard on them, their class or the app. What git
@@ -727,6 +729,9 @@ turn. A credential written out in the box is not kept when Conduit closes; write
   Terraform files leave open.
 - **Its history**: secrets that were taken out of the code but are still in git, on any branch. Do
   it before you make a repository public.
+- **Active scan (OWASP ZAP)**: Conduit only looks; it never sends an attack. For the active side,
+  run ZAP against your own service and bring its JSON report here — its alerts then sit in the same
+  checklist. ZAP is open-source; use it on services that are yours.
 - **What it depends on**: the packages that the lock files of npm, pnpm, yarn, Cargo, Poetry, uv,
   pip (`requirements.txt`), Go (`go.mod`), Composer and Bundler name,
   asked about at [osv.dev](https://osv.dev), which is told the names and versions of public ones

@@ -33,6 +33,10 @@ const PASS = 'Tr0ub4dor' + '3x9';
 
 before(async () => {
   weak = await listen((req, res) => {
+    if (req.url === '/.env') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      return res.end('NODE_ENV=production\nSECRET_KEY=abc123\n');
+    }
     res.writeHead(200, { 'content-type': 'text/html', server: 'nginx/1.18.0', 'set-cookie': 'session=1; Path=/', ...(req.headers.origin && { 'access-control-allow-origin': req.headers.origin, 'access-control-allow-credentials': 'true' }) });
     res.end('<p>hi');
   });
@@ -84,8 +88,9 @@ after(async () => {
 describe('Safety', () => {
   it('names what a site leaves open, and finds nothing on one that is closed off', async () => {
     const { value } = await check('site', { url: at(weak) });
-    assert.deepEqual(value.found.map((f) => f.level), ['high', 'medium', 'medium', 'low', 'low', 'low']);
-    assert.match(value.found[0].title, /every site read/);
+    assert.deepEqual(value.found.map((f) => f.level), ['high', 'high', 'medium', 'medium', 'low', 'low', 'low']);
+    assert.ok(value.found.some((f) => /sensitive file/i.test(f.title) && f.where.endsWith('/.env')), 'the served .env is found');
+    assert.ok(value.found.some((f) => /every site read/.test(f.title)));
     assert.deepEqual((await check('site', { url: at(sound) })).value.found, []);
     assert.match((await check('site', { url: 'http://127.0.0.1:1' })).error, /could not be reached/);
   });
@@ -160,6 +165,32 @@ describe('Safety', () => {
     const { checks, beyond } = (await c.api('/api/safety/checks')).json.value;
     assert.deepEqual(checks.filter((x) => x.kind === 'folder').map((x) => x.id).sort(), Object.keys(code).sort());
     assert.ok(beyond.length > 0 && beyond.every((b) => b.name && b.how));
+  });
+
+  it('imports a ZAP report, leaves out the informational alerts, and tidies the text', async () => {
+    const report = join(root, 'zap.json');
+    writeFileSync(
+      report,
+      JSON.stringify({
+        site: [
+          {
+            '@name': 'http://localhost:5199',
+            alerts: [
+              { name: 'SQL Injection', riskcode: '3', desc: '<p>bad &amp; worse</p>', solution: '<p>use params</p>', instances: [{ uri: 'http://localhost:5199/a' }, { uri: 'http://localhost:5199/b' }] },
+              { name: 'Info note', riskcode: '0', desc: '<p>x</p>', solution: '', instances: [{ uri: 'http://localhost:5199/c' }] },
+            ],
+          },
+        ],
+      }),
+    );
+    const { value } = await check('scan', { path: report });
+    assert.equal(value.found.length, 1);
+    assert.deepEqual([value.found[0].level, value.found[0].title], ['high', 'SQL Injection']);
+    assert.match(value.found[0].where, /\/a \(\+1 more\)/);
+    assert.equal(value.found[0].why, 'bad & worse');
+    assert.match((await check('scan', { path: join(root, 'nope.json') })).error, /could not read/);
+    writeFileSync(join(root, 'bad.json'), '{"notzap":1}');
+    assert.match((await check('scan', { path: join(root, 'bad.json') })).error, /not a ZAP/);
   });
 
   it('shows it by how urgent it is, and makes one a task', async () => {

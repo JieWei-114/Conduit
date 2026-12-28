@@ -18,6 +18,8 @@ pub(super) enum Check {
     Origins,
     Mixed,
     Integrity,
+    Exposed,
+    Scan,
     Secrets,
     Settings,
     Guards,
@@ -57,7 +59,7 @@ pub(super) enum Check {
 use Check::*;
 
 /// Each check, the button that runs it, and what it is called.
-const ALL: [(Check, &str, &str); 45] = [
+const ALL: [(Check, &str, &str); 47] = [
     (Encrypted, "site", "HTTPS only"),
     (Certificate, "site", "TLS certificate"),
     (Scripts, "site", "Content Security Policy (CSP)"),
@@ -68,6 +70,7 @@ const ALL: [(Check, &str, &str); 45] = [
     (Origins, "site", "CORS policy"),
     (Mixed, "site", "Mixed content (HTTP on an HTTPS page)"),
     (Integrity, "site", "Third-party scripts with integrity (SRI)"),
+    (Exposed, "site", "No sensitive files served (.env, .git, …)"),
     (Secrets, "folder", "Hardcoded secrets"),
     (Settings, "folder", ".env files in git"),
     (Guards, "folder", "Endpoints without an access check (NestJS)"),
@@ -103,12 +106,13 @@ const ALL: [(Check, &str, &str); 45] = [
     (Past, "history", "Secrets in git history"),
     (Known, "packages", "Known vulnerabilities (CVE)"),
     (Unkept, "packages", "Unmaintained packages (Rust)"),
+    (Scan, "scan", "Active scan (OWASP ZAP)"),
 ];
 
 /// What no check here looks at, and what to do about it.
 const BEYOND: [(&str, &str); 16] = [
     ("Broken access control (IDOR)", "Can one user open another user's data? Check every endpoint that takes an id, and test it with two accounts."),
-    ("Attacks on the running service", "The code is only read, line by line; nothing is sent to the running service, and a value is not followed from file to file. A scanner such as OWASP ZAP tests a running service: use it on your own only."),
+    ("Attacks on the running service", "The code is only read, line by line; nothing is sent to the running service. Run OWASP ZAP against your own service and bring its report into the Active scan section: `docker run --rm -v \"$PWD:/zap/wrk\" zaproxy/zap-stable zap-baseline.py -t http://host.docker.internal:PORT -J report.json`."),
     ("Login protection and password reset", "See that wrong passwords are counted and slowed down, and that a reset link works once and ends soon."),
     ("Session management", "See that a token ends, and stops working after signing out or a new password."),
     ("Rate limiting", "See that costly calls are limited for each user. The Load panel shows how much the service can take."),

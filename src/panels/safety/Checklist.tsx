@@ -9,7 +9,7 @@ export interface Listed {
 export type State = 'found' | 'part' | 'pass' | 'none' | 'todo' | 'beyond';
 
 const STATES: Record<State, string> = { found: 'To look at', part: 'Partly read', pass: 'Pass', none: 'Nothing to check', todo: 'Not run yet', beyond: 'Not covered' };
-const KINDS: Record<Kind, string> = { site: 'The site', folder: 'The code', history: 'Its history', packages: 'What it depends on' };
+const KINDS: Record<Kind, string> = { site: 'The site', folder: 'The code', history: 'Its history', packages: 'What it depends on', scan: 'Active scan' };
 
 /** How one check went: a pass only when there was something to look at and all of it was read. */
 export function stateOf(id: string, r?: Report): { state: State; found: number; aside: number; unread: number } {
