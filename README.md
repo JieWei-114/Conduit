@@ -6,6 +6,17 @@ catcher, connectivity diagnostics, and an offline codec scratchpad — each poin
 at whatever endpoint you give it, all in one desktop window. Think of it as a
 Postman for the things Postman is awkward at.
 
+![The DB panel: a query on a local PostgreSQL, its tables on the left and the rows on the right](docs/images/db.webp)
+
+| | |
+|---|---|
+| ![The AI panel: tasks by topic, one open with what the assistant did and what comes next](docs/images/ai.webp) | ![The Safety panel: weak spots found in a folder of code, one open with how to mend it](docs/images/safety.webp) |
+| **AI**: the tasks and notes your assistant works from | **Safety**: weak spots in your own code and sites |
+| ![The Load panel: a finished test with its percentiles and charts](docs/images/load.webp) | ![The HTTP panel: a request and its JSON answer](docs/images/http.webp) |
+| **Load**: how much a service takes, and how slow it gets | **HTTP**: requests, sent past the browser's CORS |
+
+The pictures show made-up data.
+
 | Panel | What it does |
 |-------|--------------|
 | **gRPC** | Gateway (gRPC-Web) through Envoy/APISIX, or direct native gRPC or Connect to a host:port (TLS, skip-verify, authority). Driven from local `.proto` files or from server reflection (no proto needed). Unary and server streaming, request tabs, saved requests, JWT decode, headers/trailers, history & pins, copy as grpcurl. |
@@ -24,7 +35,7 @@ Postman for the things Postman is awkward at.
 | **Config** | Read settings from files (`.env`, `.properties`, YAML, JSON, TOML) or a registered command (`kubectl get configmap -o yaml`, `vault kv get -format=json`) and compare them key by key (missing keys, differing values) or line by line. Read only; values that look like secrets are masked until you show them. |
 | **Commands** | Shell commands you save with `{{parameters}}` and run here, once (exit code and output) or streamed line by line (`tail -f`, `kubectl logs -f`) until you stop it. Runs in your login shell; a value is always one quoted argument; a command that changes things asks before it runs. |
 | **Load** | How many requests a service of yours takes and how slow it gets: so many at a time or so many a second, live charts, p50/p95/p99, compared with the last test like it. Only addresses shown to be yours, with ceilings and limits it stops at by itself. |
-| **Safety** | Weak spots in your own sites and code, each with how to mend it: certificates, headers and cookies of a site; secrets in code and in git's history, code that lets a caller do too much, NestJS handlers without a guard, what Docker, Kubernetes and GitHub Actions files leave open, known weaknesses of npm and Rust packages. It looks, and never attacks. |
+| **Safety** | Weak spots in your own sites and code, each with how to mend it: certificates, headers and cookies of a site; secrets in code and in git's history, risky code in ten languages, NestJS handlers without a guard, what Docker, Kubernetes, Terraform and GitHub Actions files leave open, known weaknesses of npm, Python, Go, PHP, Ruby and Rust packages, and the report of an OWASP ZAP scan. A checklist says what passed and what is not covered. It looks, and never attacks. |
 | **AI** | Work with an AI assistant (Claude Code, Codex, Cursor or any MCP client) over Conduit's MCP endpoint, and steer it from one place: tasks by topic with priority and due dates, notes (what the assistant learned and its mistakes, kept as knowledge and lessons, and its open questions), an inbox for its questions and the changes it may not make alone, specialist agents and skills, rules (pause, tools on and off, tokens), every session and call it made, and summaries of where work stands. The assistant prepares what changes anything (requests, queries, Redis commands, messages, the webhook's response, checks, recipes, deploys) in its panel for you to run, reads the results, and runs read-only queries and waits through what you mark **AI can read**. |
 
 ## Download
@@ -729,9 +740,10 @@ turn. A credential written out in the box is not kept when Conduit closes; write
   Terraform files leave open.
 - **Its history**: secrets that were taken out of the code but are still in git, on any branch. Do
   it before you make a repository public.
-- **Active scan (OWASP ZAP)**: Conduit only looks; it never sends an attack. For the active side,
-  run ZAP against your own service and bring its JSON report here — its alerts then sit in the same
-  checklist. ZAP is open-source; use it on services that are yours.
+- **Active scan (OWASP ZAP)**: Conduit only looks; it never sends an attack. Run
+  ZAP, an open-source scanner, against a service of your own and bring its JSON report here: its
+  alerts then sit in the same checklist. The command the panel shows only visits pages and reads the
+  answers; ZAP's full scan (`zap-full-scan.py`) also sends attacks.
 - **What it depends on**: the packages that the lock files of npm, pnpm, yarn, Cargo, Poetry, uv,
   pip (`requirements.txt`), Go (`go.mod`), Composer and Bundler name,
   asked about at [osv.dev](https://osv.dev), which is told the names and versions of public ones

@@ -109,7 +109,7 @@ export default function SafetyPanel() {
             {busy === 'site' ? 'Checking…' : 'Check'}
           </button>
         </form>
-        <div className="hint">Its certificate, encryption, cookies, what its headers leave open, scripts from elsewhere, and whether files like .env are served. Three plain requests, as a browser sends.</div>
+        <div className="hint">Its certificate, encryption, cookies, what its headers leave open, scripts from elsewhere, and whether files like .env are served. At most 13 plain requests, which only read.</div>
         {shown('site')}
       </Section>
       <Section title="A folder of code">
@@ -144,7 +144,7 @@ export default function SafetyPanel() {
           </button>
         </form>
         <div className="hint">
-          Conduit only looks; ZAP, the open scanner, actively tests a running service — use it on your own service only. Run it, then bring its report here:
+          ZAP, an open-source scanner, tests a running service: use it on your own only. This command visits its pages and reads the answers, and sends no attack. Run it, then bring its report here:
           <br />
           <code>docker run --rm -v "$PWD:/zap/wrk" zaproxy/zap-stable zap-baseline.py -t http://host.docker.internal:PORT -J report.json</code>
         </div>
