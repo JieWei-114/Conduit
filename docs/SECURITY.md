@@ -67,6 +67,7 @@ These are known and left as they are; each is explained where it lives in the co
 | `conduit-files/` | The files and web pages added under **Sources**, and what was read of them | The data folder |
 | `conduit-media/` | The pictures and videos made | The data folder |
 | `conduit-load.json` | The last 30 load tests (addresses without their query, never headers or bodies), and which private addresses you said are yours | The data folder |
+| `conduit-safety.json` | What the last safety check of each site and folder found (the file and line, never what the line says), and what you set aside | The data folder |
 | `backups/` | Owner-only daily copies of `conduit-ai.db` (the newest 7), one as it was before each upgrade of its form (`before-<version>-<date>.db`), and one as it was before each restore (`before-restore-<time>.db`, the newest 7) | The data folder |
 | `client-backups/`, `claude-code-backups/` | Owner-only copies of the client files Connect and **MCP & plugins** change, taken before each change (the newest 20 per file): they hold what those files hold, the MCP token and Claude Code's tokens included | The data folder |
 | `claude-code-checks.json` | The hashes of the server definitions you said yes to on **Check** | The data folder |

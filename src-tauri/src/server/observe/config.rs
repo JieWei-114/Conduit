@@ -223,6 +223,20 @@ fn too_deep(text: &str) -> Option<String> {
     (max > DEPTH_MAX).then(|| format!("nested more than {DEPTH_MAX} levels deep"))
 }
 
+/// The documents of a YAML text, unless its aliases would fill the memory.
+pub(super) fn yaml(text: &str, called: &str) -> Result<Vec<Yaml>, String> {
+    let mut size = Expansion::default();
+    yaml_rust2::parser::Parser::new_from_str(text)
+        .load(&mut size, true)
+        .map_err(|e| format!("not {called}: {e}"))?;
+    if size.total > NODES_MAX {
+        return Err(format!(
+            "not read: its aliases expand to more than {NODES_MAX} values"
+        ));
+    }
+    YamlLoader::load_from_str(text).map_err(|e| format!("not {called}: {e}"))
+}
+
 /// Counts what a YAML text expands to, aliases included, without expanding anything.
 #[derive(Default)]
 struct Expansion {
@@ -346,17 +360,7 @@ pub fn parse(text: &str, format: &str) -> Result<Vec<(String, String)>, String> 
         }
         // JSON is read as YAML too, so a number keeps every digit as written
         "json" | "yaml" => {
-            let mut size = Expansion::default();
-            yaml_rust2::parser::Parser::new_from_str(text)
-                .load(&mut size, true)
-                .map_err(|e| format!("not {}: {e}", format.to_uppercase()))?;
-            if size.total > NODES_MAX {
-                return Err(format!(
-                    "not read: its aliases expand to more than {NODES_MAX} values"
-                ));
-            }
-            let docs = YamlLoader::load_from_str(text)
-                .map_err(|e| format!("not {}: {e}", format.to_uppercase()))?;
+            let docs = yaml(text, &format.to_uppercase())?;
             let many = docs.len() > 1;
             for (i, d) in docs.iter().enumerate() {
                 let prefix = if many {

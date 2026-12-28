@@ -24,7 +24,7 @@ Postman for the things Postman is awkward at.
 | **Config** | Read settings from files (`.env`, `.properties`, YAML, JSON, TOML) or a registered command (`kubectl get configmap -o yaml`, `vault kv get -format=json`) and compare them key by key (missing keys, differing values) or line by line. Read only; values that look like secrets are masked until you show them. |
 | **Commands** | Shell commands you save with `{{parameters}}` and run here, once (exit code and output) or streamed line by line (`tail -f`, `kubectl logs -f`) until you stop it. Runs in your login shell; a value is always one quoted argument; a command that changes things asks before it runs. |
 | **Load** | How many requests a service of yours takes and how slow it gets: so many at a time or so many a second, live charts, p50/p95/p99, compared with the last test like it. Only addresses shown to be yours, with ceilings and limits it stops at by itself. |
-| **Safety** | Weak spots in your own sites and code, each with how to mend it: certificates, headers and cookies of a site; secrets in code, settings files kept in git, NestJS handlers without a guard, known weaknesses of npm and Rust packages. It looks, and never attacks. |
+| **Safety** | Weak spots in your own sites and code, each with how to mend it: certificates, headers and cookies of a site; secrets in code and in git's history, code that lets a caller do too much, NestJS handlers without a guard, what Docker, Kubernetes and GitHub Actions files leave open, known weaknesses of npm and Rust packages. It looks, and never attacks. |
 | **AI** | Work with an AI assistant (Claude Code, Codex, Cursor or any MCP client) over Conduit's MCP endpoint, and steer it from one place: tasks by topic with priority and due dates, notes (what the assistant learned and its mistakes, kept as knowledge and lessons, and its open questions), an inbox for its questions and the changes it may not make alone, specialist agents and skills, rules (pause, tools on and off, tokens), every session and call it made, and summaries of where work stands. The assistant prepares what changes anything (requests, queries, Redis commands, messages, the webhook's response, checks, recipes, deploys) in its panel for you to run, reads the results, and runs read-only queries and waits through what you mark **AI can read**. |
 
 ## Download
@@ -721,13 +721,22 @@ turn. A credential written out in the box is not kept when Conduit closes; write
   to something named a password, secret, token or key), shown by file and line and never repeated;
   `.env` files kept in git; NestJS handlers with no guard on them, their class or the app. What git
   ignores is not read. A gateway may check what the code does not: it is a place to look at.
+  Also there: ways of writing TypeScript, JavaScript, Python and Rust that let a caller do more than
+  was meant (a value put into SQL or a shell command, a file or an address the caller names, any
+  certificate trusted), told by the line alone; and what the files that build and run it leave open:
+  a container that ends as root, a database published to the network, a workflow that runs a
+  stranger's text.
+- **Its history**: secrets that were taken out of the code but are still in git, on any branch. Do
+  it before you make a repository public.
 - **What it depends on**: the packages of `package-lock.json`, `pnpm-lock.yaml` and `Cargo.lock`
   asked about at [osv.dev](https://osv.dev), which is told the names and versions of public ones
   alone. Left out: those from another registry, those in a scope an `.npmrc` sends to one, and
   those in the project's own scope. A private package whose lock file does not say where it came
   from, in no such scope, cannot be told from a public one.
 
-Each finding says why it matters and how to mend it, and can be made a task. Nothing found is a
+Each finding says why it matters and how to mend it, and can be made a task. The next check says
+what is new and what is gone; one you looked at and found all right can be set aside, and brought
+back (kept in `conduit-safety.json`, by a mark of the line, never the line). Nothing found is a
 good sign, not a proof.
 
 ### Fields the AI asks you to fill
@@ -942,7 +951,7 @@ src-tauri/src/
       metrics.rs          /api/metrics/*      Prometheus scrapes, PromQL, command tables; the assistant's reads and waits
       config.rs           /api/config/*       settings files and command output read into flat keys
       diag.rs             /api/diag/*         TCP / TLS / DNS / HTTP-ping
-      safety.rs           /api/safety/*       weak spots of a site, a code folder and its dependencies
+      safety.rs, safety/  /api/safety/*       weak spots of a site, a code folder, its history and its dependencies
     operate/
       kube.rs             /api/deploy/k8s/*   Kubernetes Deployments: rollouts, restarts, scaling
       ci.rs               /api/deploy/ci/*    CI pipelines: runs, triggers, cancels

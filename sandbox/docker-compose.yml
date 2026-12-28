@@ -3,6 +3,9 @@
 # docker compose -f sandbox/docker-compose.yml down
 # docker compose ls
 
+# Published to this machine alone (127.0.0.1): they have no password, or one written here.
+# k3s is left as it is: nothing gets into it without its certificate.
+
 name: conduit-sandbox
 
 services:
@@ -10,7 +13,7 @@ services:
     image: mongo:7
     container_name: conduit_mongo
     ports:
-      - '27020:27017'   # mongodb://localhost:27020
+      - '127.0.0.1:27020:27017'   # mongodb://localhost:27020
     volumes:
       - conduit_mongo_data:/data/db
     restart: unless-stopped
@@ -19,7 +22,7 @@ services:
     image: postgres:16
     container_name: conduit_postgres
     ports:
-      - '5433:5432'     # postgresql://conduit:conduit@localhost:5433/conduit
+      - '127.0.0.1:5433:5432'     # postgresql://conduit:conduit@localhost:5433/conduit
     environment:
       POSTGRES_USER: conduit
       POSTGRES_PASSWORD: conduit
@@ -32,7 +35,7 @@ services:
     image: mysql:8
     container_name: conduit_mysql
     ports:
-      - '3307:3306'     # mysql://root:conduit@localhost:3307/conduit
+      - '127.0.0.1:3307:3306'     # mysql://root:conduit@localhost:3307/conduit
     environment:
       MYSQL_ROOT_PASSWORD: conduit
       MYSQL_DATABASE: conduit
@@ -44,7 +47,7 @@ services:
     image: redis:7-alpine
     container_name: conduit_redis
     ports:
-      - '6381:6379'     # redis://localhost:6381
+      - '127.0.0.1:6381:6379'     # redis://localhost:6381
     volumes:
       - conduit_redis_data:/data
     restart: unless-stopped
@@ -53,8 +56,8 @@ services:
     image: clickhouse/clickhouse-server:24
     container_name: conduit_clickhouse
     ports:
-      - '8125:8123'     # http://localhost:8125
-      - '9001:9000'     # native tcp
+      - '127.0.0.1:8125:8123'     # http://localhost:8125
+      - '127.0.0.1:9001:9000'     # native tcp
     ulimits:
       nofile:
         soft: 262144
@@ -67,12 +70,15 @@ services:
     image: apache/kafka:3.9.0
     container_name: conduit_kafka
     ports:
-      - '9094:9092'
+      - '127.0.0.1:9094:9092'
     environment:
+      # on the volume: the image's own place is inside the container, gone when it is made anew
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
       KAFKA_NODE_ID: '1'
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9094
+      # not `localhost`: that is tried as ::1 first, where nothing listens
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9094
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
@@ -96,8 +102,8 @@ services:
       default:
         ipv4_address: 10.231.0.250
     ports:
-      - '6650:6650'
-      - '8080:8080'
+      - '127.0.0.1:6650:6650'
+      - '127.0.0.1:8080:8080'
     volumes:
       - conduit_pulsar_data:/pulsar/data
     restart: unless-stopped
@@ -107,7 +113,7 @@ services:
     container_name: conduit_grpcbin
     platform: linux/amd64
     ports:
-      - '9000:9000'
+      - '127.0.0.1:9000:9000'
     restart: unless-stopped
 
   # A one-node Kubernetes for the Deploy panel. Its kubeconfig is written to sandbox/k3s/ (git-

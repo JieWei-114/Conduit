@@ -1591,7 +1591,7 @@
       "id": "safety",
       "name": "Safety",
       "purpose": "Weak spots in the user's own sites and code, each with how to mend it. It looks, and never attacks.",
-      "views": "One view: a site, a folder of code, what it depends on.",
+      "views": "One view: a site, a folder of code, its history, what it depends on. Each says what is new and what is gone since the last check.",
       "fields": [
         {
           "name": "Address",
@@ -1606,9 +1606,11 @@
       ],
       "actions": [
         "Check (a site)",
-        "Check the code (secrets, .env kept in git, NestJS handlers without a guard)",
+        "Check the code (secrets, .env kept in git, code that lets a caller do too much, NestJS handlers without a guard, Docker, Kubernetes and GitHub Actions files)",
+        "Check its history (secrets taken out of the code but still in git)",
         "Check what it depends on (names and versions of public packages go to osv.dev)",
-        "Make it a task (on a finding)"
+        "Make it a task (on a finding)",
+        "Set aside, Bring back (on a finding)"
       ],
       "ai": [],
       "user_only": [

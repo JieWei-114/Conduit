@@ -20,7 +20,7 @@ const MIN_PORT: u16 = 1024;
 /// The files kept in the data folder, moved together when it changes (the token file and the
 /// development keychain only where the development server keeps them). The AI panel's store
 /// moves with its write-ahead log; a to-do list not yet imported into it moves too.
-const DATA_FILES: [&str; 11] = [
+const DATA_FILES: [&str; 12] = [
     "conduit-data.json",
     "conduit-ai.db",
     "conduit-ai.db-wal",
@@ -30,6 +30,7 @@ const DATA_FILES: [&str; 11] = [
     // the pictures and videos made, a folder
     "conduit-media",
     "conduit-load.json",
+    "conduit-safety.json",
     "conduit-todo.json",
     "conduit-todo.json.imported",
     "conduit-mcp-token",
@@ -822,6 +823,7 @@ pub(crate) mod tests {
         std::fs::write(from.join("conduit-keychain-dev.json"), "{}").unwrap();
         std::fs::create_dir_all(from.join("conduit-media")).unwrap();
         std::fs::write(from.join("conduit-load.json"), "{}").unwrap();
+        std::fs::write(from.join("conduit-safety.json"), "{}").unwrap();
         std::fs::create_dir_all(from.join("conduit-files/ab")).unwrap();
         std::fs::write(from.join("conduit-files/ab/a.txt"), "a").unwrap();
         let err = move_data(&from, &to).unwrap_err();
@@ -836,6 +838,7 @@ pub(crate) mod tests {
                 "conduit-files",
                 "conduit-media",
                 "conduit-load.json",
+                "conduit-safety.json",
                 "conduit-todo.json.imported",
                 "conduit-mcp-token",
                 "conduit-keychain-dev.json"

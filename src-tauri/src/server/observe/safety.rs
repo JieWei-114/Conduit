@@ -3,9 +3,15 @@
 //! It looks, and never attacks: a site gets the few plain requests a browser would send it; a
 //! folder is read on this Mac. Only the dependency check asks someone else (osv.dev, the open
 //! list of known vulnerabilities), and tells it the names and versions of public packages alone.
+//! What was found is remembered, so that the next check says what is new and what is mended.
 //! What it finds is a place to look at, not a verdict; what it does not find is no proof.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+mod compare;
+mod danger;
+mod history;
+mod setup;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -34,9 +40,22 @@ struct Finding {
     at: String,
     why: String,
     fix: String,
+    /// What the line of the file says, as a mark of it: the line may hold the secret.
+    #[serde(skip)]
+    line: String,
+    /// Stays the same from one check to the next (compare.rs).
+    id: String,
+    /// Not there at the last check.
+    new: bool,
 }
 fn finding(level: Level, title: impl Into<String>, at: impl Into<String>, why: impl Into<String>, fix: impl Into<String>) -> Finding {
-    Finding { level, title: title.into(), at: at.into(), why: why.into(), fix: fix.into() }
+    Finding { level, title: title.into(), at: at.into(), why: why.into(), fix: fix.into(), line: String::new(), id: String::new(), new: false }
+}
+
+/// A line told from others without repeating it.
+fn mark_of(line: &str) -> String {
+    use sha2::Digest;
+    hex::encode(&sha2::Sha256::digest(line.trim())[..12])
 }
 
 // ---------- a site ----------
@@ -149,8 +168,8 @@ async fn site(s: Site) -> Result<Value, String> {
     } else if !own {
         found.push(finding(High, "It is not encrypted", u.origin().ascii_serialization(), "Everything sent to it, passwords and sessions too, can be read and changed on the way.", "Serve it over https, and redirect http there."));
     }
-    found.sort_by_key(|f| f.level);
-    Ok(json!({ "of": u.as_str(), "note": format!("It answered {}.{}{unsure}", status.as_u16(), if status.is_redirection() { " It leads on to another address: check that one too." } else { "" }), "found": found }))
+    let note = format!("It answered {}.{}{unsure}", status.as_u16(), if status.is_redirection() { " It leads on to another address: check that one too." } else { "" });
+    compare::report("site", u.as_str(), note, found, unsure.is_empty())
 }
 
 // ---------- a folder of code ----------
@@ -210,7 +229,10 @@ fn secrets(path: &str, text: &str) -> Vec<Finding> {
     static NAMED: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?i)([\w.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential)s?)["'`]?\s*(?::\s*&?(?:'static\s+)?(?:str|string|String)\s*=|[:=]>?)\s*(?:"([^"]*)"|'([^']*)'|`([^`]*)`|([^\s"'`,;#]+))"#).expect("compiles"));
     static URL: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b[a-z][a-z0-9+]{2,15}://[^\s/:@'\x22`]+:([^\s/@'\x22`]+)@([A-Za-z0-9.-]+)").expect("compiles"));
     static SETTINGS: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(^|/)\.env[^/]*$|\.(ya?ml|properties|ini|conf|cfg|env|tfvars)$|(^|/)\.npmrc$").expect("compiles"));
+    static GUESSED: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^(?:password|passwd|admin|root|test|demo|dev|user|hunter|secret)[\W_]?\d{1,4}\W{0,2}$").expect("compiles"));
     let settings = SETTINGS.is_match(path);
+    // a demo's password, by its line
+    let mut guessed = BTreeSet::new();
     let mut hits: BTreeMap<usize, String> = BTreeMap::new();
     let line_of = |at: usize| text[..at].matches('\n').count() + 1;
     for (what, re) in KNOWN.iter() {
@@ -221,7 +243,11 @@ fn secrets(path: &str, text: &str) -> Vec<Finding> {
     for (i, line) in text.lines().enumerate().filter(|(_, l)| l.len() < 4000) {
         for c in NAMED.captures_iter(line) {
             let bare = c.get(5).filter(|_| settings);
-            if (2..=4).find_map(|n| c.get(n)).or(bare).is_some_and(|v| looks_real(v.as_str())) {
+            if let Some(v) = (2..=4).find_map(|n| c.get(n)).or(bare).filter(|v| looks_real(v.as_str())) {
+                if GUESSED.is_match(v.as_str()) {
+                    guessed.insert(i + 1);
+                    continue;
+                }
                 hits.entry(i + 1).or_insert_with(|| format!("the value of {}", &c[1]));
             }
         }
@@ -233,24 +259,34 @@ fn secrets(path: &str, text: &str) -> Vec<Finding> {
     }
     // a test's code after its marker, in Rust, is a test wherever the file is
     let tests_from = if path.ends_with(".rs") { test_module(text) } else { usize::MAX };
+    let lines: Vec<&str> = text.lines().collect();
+    let marked = |mut f: Finding, line: usize| {
+        f.line = lines.get(line - 1).map(|l| mark_of(l)).unwrap_or_default();
+        f
+    };
+    guessed.retain(|line| !hits.contains_key(line) && !in_tests(path) && *line <= tests_from);
+    let easy = guessed.into_iter().map(|line| marked(finding(Low, "A password that is guessed first", format!("{path}:{line}"), "It is one of those tried first. For a demo on one machine that is all right; for anything others can reach it is an open door.", "See that nothing but the demo takes it."), line));
     hits.into_iter()
         .map(|(line, what)| {
             let test = in_tests(path) || line > tests_from;
-            finding(
+            let f = finding(
                 if test { Low } else { High },
                 if test { "What looks like a secret, in a test" } else { "What looks like a secret, written in the code" },
                 format!("{path}:{line}"),
                 format!("It looks like {what}. Everyone who can read the code can use it, and it stays in git's history after it is taken out."),
                 if test { "If it is a real one: change it where it is used, and make one up here." } else { "Change the secret where it is used first (taking it out of the code does not undo that it was seen), then read it from the environment or a vault." },
-            )
+            );
+            marked(f, line)
         })
+        .chain(easy)
         .collect()
 }
 
 /// The line a Rust file's test module begins at. `#[cfg(test)]` on anything else is that thing's alone.
 fn test_module(text: &str) -> usize {
+    static MODULE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s").expect("compiles"));
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    (1..lines.len()).find(|i| lines[i - 1] == "#[cfg(test)]" && (lines[*i].starts_with("mod ") || lines[*i].starts_with("pub mod "))).unwrap_or(usize::MAX)
+    (1..lines.len()).find(|i| lines[i - 1] == "#[cfg(test)]" && MODULE.is_match(lines[*i])).unwrap_or(usize::MAX)
 }
 
 /// TypeScript without its comments and without what its strings say.
@@ -392,6 +428,20 @@ fn walk(root: &Path) -> impl Iterator<Item = (String, PathBuf)> + '_ {
         .take(FILES)
 }
 
+/// Written by a tool, or by others: what is in it is not the user's to mend there.
+fn looks_generated(name: &str) -> bool {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    matches!(base, "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "Cargo.lock" | "go.sum") || base.ends_with(".min.js") || base.ends_with(".map") || name.split('/').any(|d| matches!(d, "node_modules" | "target" | "dist" | "build" | "vendor" | ".venv"))
+}
+
+/// The files of a folder with what they say; none for one that is too large or no text.
+fn code_files(root: &Path) -> impl Iterator<Item = (String, Option<String>)> + '_ {
+    walk(root).map(|(name, file)| {
+        let small = file.metadata().is_ok_and(|m| m.len() <= FILE_BYTES);
+        (name, small.then(|| std::fs::read_to_string(&file).ok()).flatten())
+    })
+}
+
 fn root(path: &str) -> Result<PathBuf, String> {
     let path = if path.trim() == "~" { "~/" } else { path.trim() };
     let p = match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
@@ -409,33 +459,29 @@ fn root(path: &str) -> Result<PathBuf, String> {
 fn folder(path: &str) -> Result<Value, String> {
     let root = root(path)?;
     let (mut found, mut handlers, mut guarded_apps, mut files, mut passed, mut seen) = (vec![], vec![], BTreeSet::new(), 0, 0, 0);
-    for (name, file) in walk(&root) {
+    for (name, text) in code_files(&root) {
         seen += 1;
-        let base = name.rsplit('/').next().unwrap_or(&name);
-        if matches!(base, "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "Cargo.lock" | "go.sum") || base.ends_with(".min.js") || base.ends_with(".map") {
+        if looks_generated(&name) {
             continue;
         }
-        let small = file.metadata().is_ok_and(|m| m.len() <= FILE_BYTES);
-        let Some(text) = small.then(|| std::fs::read_to_string(&file).ok()).flatten() else {
+        let Some(text) = text else {
             passed += 1;
             continue;
         };
         files += 1;
         found.extend(secrets(&name, &text));
+        found.extend(danger::danger(&name, &text));
+        found.extend(setup::setup(&name, &text));
         if name.ends_with(".ts") && !in_tests(&name) && guards_all(&text) {
             guarded_apps.insert(app_of(&name).to_string());
         }
         handlers.extend(unguarded(&name, &text).into_iter().map(|h| (name.clone(), h)));
     }
     // .env files git keeps
-    let mut git = std::process::Command::new("/usr/bin/git");
-    for name in crate::server::operate::commands::git_vars() {
-        git.env_remove(name);
-    }
-    if let Ok(o) = git.arg("-C").arg(&root).args(["ls-files", "-z"]).output() {
+    if let Ok(o) = history::git(&root).args(["ls-files", "-z"]).output() {
         for f in String::from_utf8_lossy(&o.stdout).split('\0') {
             let base = f.rsplit('/').next().unwrap_or(f);
-            if (base == ".env" || base.starts_with(".env.")) && !["example", "sample", "template", "dist", "test"].iter().any(|w| base.contains(w)) {
+            if (base == ".env" || base.starts_with(".env.")) && !["example", "sample", "template", "dist", "test", "mock"].iter().any(|w| base.contains(w)) {
                 found.push(finding(Medium, "A settings file is kept in git", f, "Files like this fill up with secrets, and git keeps every version.", "`git rm --cached` it, name it in .gitignore, and keep a .env.example without values."));
             }
         }
@@ -445,17 +491,14 @@ fn folder(path: &str) -> Result<Value, String> {
             found.push(finding(Medium, format!("{name} checks nobody"), format!("{file}:{line}"), "No guard on it, on its class, or for the whole app was found in the code: anyone who reaches the service may be able to call it. A gateway in front may check instead; the code does not say.", "Put the guard your other handlers use on it (`@UseGuards(…)`), or mark it public on purpose (`@Public()`)."));
         }
     }
-    found.sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.title.cmp(&b.title)));
-    // of many of a kind, the first ones: the count says how many there are
-    let mut counts: HashMap<Level, usize> = HashMap::new();
-    let all = found.len();
-    found.retain(|f| {
-        let n = counts.entry(f.level).or_default();
-        *n += 1;
-        *n <= SHOWN
-    });
-    let more = if all > found.len() { format!(" The first {} of {all} are shown.", found.len()) } else { String::new() };
-    Ok(json!({ "of": root, "note": format!("{files} files read, on this Mac only.{}{}{more}", if passed > 0 { format!(" {passed} were not: over 1 MB, or not text.") } else { String::new() }, if seen == FILES { format!(" It has more than {FILES}: the rest were not looked at.") } else { String::new() }), "found": found }))
+    let note = format!("{files} files read, on this Mac only.{}{}", if passed > 0 { format!(" {passed} were not: over 1 MB, or not text.") } else { String::new() }, if seen == FILES { format!(" It has more than {FILES}: the rest were not looked at.") } else { String::new() });
+    compare::report("folder", &root.to_string_lossy(), note, found, seen < FILES)
+}
+
+fn past(path: &str) -> Result<Value, String> {
+    let root = root(path)?;
+    let (note, found, whole) = history::history(&root)?;
+    compare::report("history", &root.to_string_lossy(), note, found, whole)
 }
 
 // ---------- dependencies ----------
@@ -681,7 +724,7 @@ async fn vulnerable(path: &str) -> Result<Value, String> {
         }
     }
     let version = |v: &String| v.split('.').map(|n| n.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-    let mut found: Vec<Finding> = by_package
+    let found: Vec<Finding> = by_package
         .into_iter()
         .map(|(p, mut notes)| {
             let every: Vec<String> = notes.iter().map(|(id, _)| id.clone()).collect();
@@ -706,11 +749,11 @@ async fn vulnerable(path: &str) -> Result<Value, String> {
             finding(level, format!("{} {} has {}", p.name, p.version, if notes.len() == 1 { "a known weakness".into() } else { format!("{} known weaknesses", notes.len()) }), at, format!("{why}{more}."), fix)
         })
         .collect();
-    found.sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.title.cmp(&b.title)));
+    let whole = unread == 0;
     let left = if left.is_empty() { String::new() } else { format!(" Not asked about, as they are not public: {}.", left.iter().take(8).cloned().collect::<Vec<_>>().join(", ") + if left.len() > 8 { "…" } else { "" }) };
     let locks = if unread_locks.is_empty() { String::new() } else { format!(" Not read, being of an older or another kind: {}.", unread_locks.join(", ")) };
     let unread = if unread > 0 { format!(" {unread} notices could not be read: check again.") } else { String::new() };
-    Ok(json!({ "of": of, "note": format!("{} public packages asked about at osv.dev.{left}{unread}{locks}", list.len()), "found": found }))
+    compare::report("packages", &of.to_string_lossy(), format!("{} public packages asked about at osv.dev.{left}{unread}{locks}", list.len()), found, whole)
 }
 
 // ---------- the window ----------
@@ -725,6 +768,8 @@ pub fn routes() -> Router {
     Router::new()
         .route("/site", post(|Json(s): Json<Site>| async move { answer(site(s).await) }))
         .route("/folder", post(|Json(a): Json<At>| async move { answer(tokio::task::spawn_blocking(move || folder(&a.path)).await.unwrap_or_else(|e| Err(e.to_string()))) }))
+        .route("/history", post(|Json(a): Json<At>| async move { answer(tokio::task::spawn_blocking(move || past(&a.path)).await.unwrap_or_else(|e| Err(e.to_string()))) }))
+        .route("/aside", post(|Json(a): Json<compare::Aside>| async move { answer(compare::aside(&a)) }))
         .route("/packages", post(|Json(a): Json<At>| async move { answer(vulnerable(&a.path).await) }))
 }
 
@@ -737,11 +782,13 @@ mod tests {
     #[ignore = "reads a folder named by the environment"]
     fn look() {
         let Ok(code) = std::env::var("CONDUIT_CODE") else { return };
-        let began = std::time::Instant::now();
-        let v = folder(&code).unwrap();
-        println!("{} in {:?}", v["note"], began.elapsed());
-        for f in v["found"].as_array().unwrap() {
-            println!("{} | {} | {}", f["level"].as_str().unwrap(), f["title"].as_str().unwrap(), f["where"].as_str().unwrap());
+        for check in [folder, past] {
+            let began = std::time::Instant::now();
+            let v = check(&code).unwrap();
+            println!("{} in {:?}", v["note"], began.elapsed());
+            for f in v["found"].as_array().unwrap() {
+                println!("{} | {} | {}", f["level"].as_str().unwrap(), f["title"].as_str().unwrap(), f["where"].as_str().unwrap());
+            }
         }
     }
 

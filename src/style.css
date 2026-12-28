@@ -1558,6 +1558,8 @@ button.chip-pick.on { background: var(--accent-dim); }
 .safety-one summary { cursor: pointer; }
 .safety-one code { color: var(--text-dim); font-size: 12px; margin-left: var(--s-2); }
 .safety-one p { margin: var(--s-2) 0; max-width: 90ch; }
+.safety-new { padding: 0 6px; border: 1px solid var(--border); border-radius: var(--r-sm); font-size: 11px; font-weight: 600; }
+.safety-found .safety-gone { display: block; margin: var(--s-2) 0 0; padding-left: var(--s-5); list-style: disc; }
 .safety-packages { margin-top: var(--s-3); }
 
 /* pictures and video */

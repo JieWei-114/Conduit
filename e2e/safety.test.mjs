@@ -3,12 +3,17 @@ import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { launchBrowser, startConduit } from './lib/conduit.mjs';
 
 let c, browser, page, panel, weak, sound, osv, asked, root;
+const git = (dir, ...args) => {
+  // a push runs this with GIT_DIR set: git would write to the repository that is pushed
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+  return execFileSync('/usr/bin/git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd: join(root, dir), env, encoding: 'utf8' });
+};
 const at = (s) => `http://127.0.0.1:${s.address().port}`;
 const listen = (f) => new Promise((r) => { const s = createServer(f).listen(0, '127.0.0.1', () => r(s)); });
 const check = async (kind, body) => (await c.api(`/api/safety/${kind}`, { method: 'POST', body })).json;
@@ -17,10 +22,8 @@ const put = (dir, files) => {
     mkdirSync(dirname(join(root, dir, name)), { recursive: true });
     writeFileSync(join(root, dir, name), text);
   }
-  // a push runs this with GIT_DIR set: git would write to the repository that is pushed
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
-  execFileSync('/usr/bin/git', ['init', '-q'], { cwd: join(root, dir), env });
-  execFileSync('/usr/bin/git', ['add', '-A', '-f'], { cwd: join(root, dir), env });
+  git(dir, 'init', '-q');
+  git(dir, 'add', '-A', '-f');
   return join(root, dir);
 };
 const lock = (all) => JSON.stringify({ packages: Object.fromEntries(all.map(([n, version, from]) => [`node_modules/${n}`, { version, resolved: `https://${from}/${n}.tgz` }])) });
@@ -63,6 +66,7 @@ before(async () => {
     'src/main.ts': 'app.useGlobalGuards(new G());\n',
     'src/a.controller.ts': "@Controller()\nexport class A {\n  @Get('all')\n  all() {}\n}\n",
     '.env.example': 'A=\n',
+    '.env.mock': 'A=1\n',
     'package-lock.json': lock([['ms', '2.1.3', 'registry.npmjs.org']]),
   });
   c = await startConduit({ env: { CONDUIT_TEST_OSV: at(osv), GIT_DIR: join(root, 'sound/.git') } });
@@ -105,6 +109,41 @@ describe('Safety', () => {
     assert.deepEqual((await check('packages', { path: join(root, 'sound') })).value.found, []);
   });
 
+  it('finds a secret that was taken out of the code, and runs nothing the repository names', async () => {
+    const ran = join(root, 'ran');
+    put('past', { 'src/a.ts': `const id = '${KEY}';\n`, '.gitattributes': '*.ts diff=x\n' });
+    git('past', 'commit', '-qm', 'one');
+    writeFileSync(join(root, 'past/src/a.ts'), `const id = env.ID;\nconst dbPassword = '${PASS}';\n`);
+    git('past', 'commit', '-qam', 'two');
+    for (const name of ['diff.x.textconv', 'diff.external', 'core.fsmonitor', 'gpg.program']) git('past', 'config', name, `touch ${ran}; cat`);
+    git('past', 'config', 'log.showSignature', 'true');
+    const r = await check('history', { path: join(root, 'past') });
+    // the one that is still there is for the check of the code
+    assert.equal(r.value.found.length, 1);
+    assert.match(r.value.found[0].where, /^src\/a\.ts, commit \w+ of \d{4}-/);
+    assert.ok(!JSON.stringify(r).includes(KEY), 'a secret is repeated');
+    assert.ok(!existsSync(ran), "a program from the repository's settings was run");
+    assert.match((await check('history', { path: mkdtempSync(join(root, 'none-')) })).error, /no history/);
+  });
+
+  it('says what is new and what is gone, and leaves out what was set aside until it is brought back', async () => {
+    const path = put('grows', { 'a.ts': 'exec(`ls ${x}`);\n', 'b.ts': 'const v = eval(x);\n' });
+    const first = (await check('folder', { path })).value;
+    assert.deepEqual([first.since, first.found.map((f) => f.new)], [null, [false, false]]);
+    const shell = first.found.find((f) => f.where === 'a.ts:1');
+    await check('aside', { kind: 'folder', of: first.of, id: shell.id, on: true });
+    // the same line further down is the same one; a new one beside it is not hidden with it
+    writeFileSync(join(path, 'a.ts'), '\n\nexec(`rm ${y}`);\nexec(`ls ${x}`);\n');
+    writeFileSync(join(path, 'b.ts'), '');
+    const next = (await check('folder', { path })).value;
+    assert.deepEqual(next.found.map((f) => [f.where, f.new]), [['a.ts:3', true]]);
+    assert.deepEqual(next.aside.map((f) => f.where), ['a.ts:4']);
+    assert.deepEqual(next.mended, ['Text is run as code (b.ts:1)']);
+    await check('aside', { kind: 'folder', of: first.of, id: shell.id, on: false });
+    assert.equal((await check('folder', { path })).value.found.length, 2);
+    assert.ok(!readFileSync(join(c.dir, 'conduit-safety.json'), 'utf8').includes(PASS), 'a secret is kept');
+  });
+
   it('shows it by how urgent it is, and makes one a task', async () => {
     await panel.getByLabel('Folder').fill(join(root, 'weak'));
     await panel.getByRole('button', { name: 'Check the code' }).click();
@@ -114,5 +153,10 @@ describe('Safety', () => {
     await found.getByText('all checks nobody').click();
     await found.getByRole('button', { name: 'Make it a task' }).click();
     await found.getByText(/Task T\d+ is in the AI panel/).waitFor();
+    await found.getByRole('button', { name: 'Set aside' }).click();
+    await found.getByRole('button', { name: 'Mend soon (1)' }).waitFor();
+    await found.getByText('Set aside (1)').click();
+    await found.getByRole('button', { name: 'Bring back' }).click();
+    await found.getByRole('button', { name: 'Mend soon (2)' }).waitFor();
   });
 });
