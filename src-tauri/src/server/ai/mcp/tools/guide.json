@@ -1610,7 +1610,8 @@
         "Check its history (secrets taken out of the code but still in git)",
         "Check what it depends on (names and versions of public packages go to osv.dev)",
         "Make it a task (on a finding)",
-        "Set aside, Bring back (on a finding)"
+        "Set aside, Bring back (on a finding)",
+        "Checklist: how each check went, and what is not covered"
       ],
       "ai": [],
       "user_only": [

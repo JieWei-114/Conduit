@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{code_files, finding, in_tests, looks_generated, mark_of, secrets, test_module, Finding, Level::High, Level::Low};
+use super::{code_files, finding, in_tests, looks_generated, mark_of, secrets, test_module, Check, Finding, Looked, Level::High, Level::Low};
 
 const LONGEST: Duration = Duration::from_secs(100);
 /// Lines added together that are read at once; more of them are of a generated file.
@@ -32,8 +32,8 @@ struct Block {
     text: String,
 }
 
-/// What it says, what it found, and whether it came to the end.
-pub(super) fn history(root: &Path) -> Result<(String, Vec<Finding>, bool), String> {
+/// What it says, what it found, how much it read, and whether it came to the end.
+pub(super) fn history(root: &Path) -> Result<(String, Vec<Finding>, Looked, bool), String> {
     let mut log = git(root);
     log.args(["log", "--all", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", "--no-renames", "--relative", "-p", "-U0", "--diff-filter=AM", "--src-prefix=a/", "--dst-prefix=b/", "--format=%x01%h of %cs", "--", "."]);
     let mut child = log.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("git could not be asked ({e})"))?;
@@ -95,6 +95,7 @@ pub(super) fn history(root: &Path) -> Result<(String, Vec<Finding>, bool), Strin
             let test = in_tests(&path) || (path.ends_with(".rs") && in_rust_test(root, id, &path, &f.line));
             let mut told = finding(
                 if test { Low } else { High },
+                Check::Past,
                 if test { "What looks like a secret, in a test of an old version" } else { "What looks like a secret, in an old version" },
                 format!("{path}, commit {commit}"),
                 format!("{} It is no longer in the code, but everyone with a copy of the repository can still read it.", f.why.split(". ").next().map(|s| format!("{s}.")).unwrap_or_default()),
@@ -106,7 +107,10 @@ pub(super) fn history(root: &Path) -> Result<(String, Vec<Finding>, bool), Strin
         .collect();
     let stopped = if whole { String::new() } else { format!(" It was stopped after {} s: older commits were not read.", LONGEST.as_secs()) };
     let shallow = if git(root).args(["rev-parse", "--is-shallow-repository"]).output().is_ok_and(|o| o.stdout.starts_with(b"true")) { " This copy does not hold the whole history: fetch it with `git fetch --unshallow`." } else { "" };
-    Ok((format!("{commits} commits of every branch read, on this Mac only.{stopped}{shallow}"), out, whole))
+    let mut looked = Looked::default();
+    looked.at(Check::Past, commits);
+    looked.not(Check::Past, (!shallow.is_empty()).into());
+    Ok((format!("{commits} commits of every branch read, on this Mac only.{stopped}{shallow}"), out, looked, whole))
 }
 
 fn in_rust_test(root: &Path, commit: &str, path: &str, line: &str) -> bool {

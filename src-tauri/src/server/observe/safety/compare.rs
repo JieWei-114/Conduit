@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Digest;
 
-use super::{Finding, Level, SHOWN};
+use super::{Check, Finding, Looked, Level, SHOWN};
 
 /// The checks remembered; past them the one longest ago is forgotten.
 const CHECKS: usize = 200;
@@ -69,7 +69,7 @@ fn mark(found: &mut [Finding]) {
 }
 
 /// The report as the window shows it. `whole`: it looked at everything, so what is gone is mended.
-pub(super) fn report(kind: &str, of: &str, note: String, mut found: Vec<Finding>, whole: bool) -> Result<Value, String> {
+pub(super) fn report(kind: &str, of: &str, note: String, mut found: Vec<Finding>, looked: Looked, whole: bool) -> Result<Value, String> {
     found.sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.title.cmp(&b.title)).then_with(|| a.at.cmp(&b.at)));
     mark(&mut found);
     let was = kept(|k| {
@@ -93,14 +93,18 @@ pub(super) fn report(kind: &str, of: &str, note: String, mut found: Vec<Finding>
     // of many of a kind, the first ones, new ones before all: the count says how many there are
     let all = found.len();
     found.sort_by_key(|f| (f.level, !f.new));
+    let mut hidden: BTreeMap<Check, usize> = BTreeMap::new();
     let mut counts: HashMap<Level, usize> = HashMap::new();
     found.retain(|f| {
         let n = counts.entry(f.level).or_default();
         *n += 1;
+        if *n > SHOWN {
+            *hidden.entry(f.check).or_default() += 1;
+        }
         *n <= SHOWN
     });
     let more = if all > found.len() { format!(" The first {} of {all} are shown.", found.len()) } else { String::new() };
-    Ok(json!({ "of": of, "note": format!("{note}{more}"), "found": found, "aside": aside, "mended": mended, "since": (!first).then_some(was.at) }))
+    Ok(json!({ "of": of, "note": format!("{note}{more}"), "checks": looked.report(kind, whole, &hidden), "found": found, "aside": aside, "mended": mended, "since": (!first).then_some(was.at) }))
 }
 
 #[derive(Deserialize)]
@@ -130,7 +134,7 @@ mod tests {
     #[test]
     fn a_mark_stays_when_lines_move_and_another_line_has_its_own() {
         let ids = |all: &[(&str, &str)]| {
-            let mut f: Vec<Finding> = all.iter().map(|(at, line)| { let mut f = finding(High, "t", *at, "", ""); f.line = (*line).into(); f }).collect();
+            let mut f: Vec<Finding> = all.iter().map(|(at, line)| { let mut f = finding(High, Check::Secrets, "t", *at, "", ""); f.line = (*line).into(); f }).collect();
             mark(&mut f);
             f.into_iter().map(|f| f.id).collect::<Vec<_>>()
         };

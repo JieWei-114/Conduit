@@ -721,14 +721,14 @@ turn. A credential written out in the box is not kept when Conduit closes; write
   to something named a password, secret, token or key), shown by file and line and never repeated;
   `.env` files kept in git; NestJS handlers with no guard on them, their class or the app. What git
   ignores is not read. A gateway may check what the code does not: it is a place to look at.
-  Also there: ways of writing TypeScript, JavaScript, Python and Rust that let a caller do more than
-  was meant (a value put into SQL or a shell command, a file or an address the caller names, any
-  certificate trusted), told by the line alone; and what the files that build and run it leave open:
-  a container that ends as root, a database published to the network, a workflow that runs a
-  stranger's text.
+  Also there: common weak spots told by the line alone (injection, XSS, path traversal, SSRF, weak
+  encryption, secrets in logs and more), in TypeScript, JavaScript, Python, Go, Java, Kotlin, PHP,
+  Ruby, C# and Rust, the first two most closely; and what Docker, Kubernetes, GitHub Actions and
+  Terraform files leave open.
 - **Its history**: secrets that were taken out of the code but are still in git, on any branch. Do
   it before you make a repository public.
-- **What it depends on**: the packages of `package-lock.json`, `pnpm-lock.yaml` and `Cargo.lock`
+- **What it depends on**: the packages that the lock files of npm, pnpm, yarn, Cargo, Poetry, uv,
+  pip (`requirements.txt`), Go (`go.mod`), Composer and Bundler name,
   asked about at [osv.dev](https://osv.dev), which is told the names and versions of public ones
   alone. Left out: those from another registry, those in a scope an `.npmrc` sends to one, and
   those in the project's own scope. A private package whose lock file does not say where it came
@@ -738,6 +738,10 @@ Each finding says why it matters and how to mend it, and can be made a task. The
 what is new and what is gone; one you looked at and found all right can be set aside, and brought
 back (kept in `conduit-safety.json`, by a mark of the line, never the line). Nothing found is a
 good sign, not a proof.
+
+The **checklist** shows every check with how it went: passed, to look at, partly read, nothing to
+check, not run yet. A check passes only when there was something to read and all of it was read.
+Below them stands what nothing here checks, each with what to do about it.
 
 ### Fields the AI asks you to fill
 

@@ -1,11 +1,14 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { PanelHead, Section, usePersist } from '../../components/ui';
 import { CopyButton } from '../../components/AttemptLog';
 import { answered, call } from '../../ai/panel/api';
+import { Checklist, type Listed } from './Checklist';
 
 const LS = 'conduit.safety.v1';
 
 interface Finding {
+  /** The check it belongs to. */
+  check: string;
   level: 'high' | 'medium' | 'low';
   title: string;
   where: string;
@@ -16,9 +19,11 @@ interface Finding {
   /** Not there at the last check. */
   new: boolean;
 }
-interface Report {
+export interface Report {
   of: string;
   note: string;
+  /** `looked`: how much there was to look at; `hidden`: found, but too many to be sent. */
+  checks: { id: string; looked: number; unread: number; hidden: number }[];
   found: Finding[];
   /** Those the user looked at and set aside. */
   aside: Finding[];
@@ -27,7 +32,7 @@ interface Report {
   /** When the last check was; null: this is the first. */
   since: string | null;
 }
-type Kind = 'site' | 'folder' | 'history' | 'packages';
+export type Kind = 'site' | 'folder' | 'history' | 'packages';
 
 const LEVELS = { high: 'Mend now', medium: 'Mend soon', low: 'Good to mend' } as const;
 const TITLES: Record<Kind, string> = { site: 'The site', folder: 'The code', history: 'Its history', packages: 'What it depends on' };
@@ -53,8 +58,19 @@ export default function SafetyPanel() {
   const [reports, setReports] = useState<Partial<Record<Kind, Report>>>({});
   const [errors, setErrors] = useState<Partial<Record<Kind, string>>>({});
   const [busy, setBusy] = useState<Kind | null>(null);
+  const [all, setAll] = useState<Listed | null>(null);
+  const [listError, setListError] = useState('');
+  useEffect(() => {
+    answered<Listed>({}, '/checks', '/api/safety').then(setAll, (e: Error) => setListError(e.message));
+  }, []);
+  /** The one check whose findings are shown. */
+  const [only, setOnly] = useState<{ kind: Kind; check: string } | null>(null);
+  useEffect(() => {
+    if (only) document.getElementById(`safety-${only.kind}`)?.scrollIntoView({ block: 'nearest' });
+  }, [only]);
   const run = async (kind: Kind) => {
     setBusy(kind);
+    setOnly(null);
     setErrors((e) => ({ ...e, [kind]: '' }));
     try {
       const r = await check(kind, kind === 'site' ? { url: at.url } : { path: at.path });
@@ -72,7 +88,15 @@ export default function SafetyPanel() {
           {errors[kind]}
         </div>
       )}
-      {reports[kind] && <Found kind={kind} r={reports[kind]!} change={(r) => setReports((all) => ({ ...all, [kind]: r }))} />}
+      {reports[kind] && (
+        <Found
+          kind={kind}
+          r={reports[kind]!}
+          change={(r) => setReports((all) => ({ ...all, [kind]: r }))}
+          only={only?.kind === kind ? { check: only.check, name: all?.checks.find((c) => c.id === only.check)?.name ?? '' } : null}
+          clear={() => setOnly(null)}
+        />
+      )}
     </>
   );
   return (
@@ -85,7 +109,7 @@ export default function SafetyPanel() {
             {busy === 'site' ? 'Checking…' : 'Check'}
           </button>
         </form>
-        <div className="hint">Its certificate, encryption, cookies, and what its headers leave open. Three plain requests, as a browser sends.</div>
+        <div className="hint">Its certificate, encryption, cookies, what its headers leave open, and scripts from elsewhere. Three plain requests, as a browser sends.</div>
         {shown('site')}
       </Section>
       <Section title="A folder of code">
@@ -95,7 +119,7 @@ export default function SafetyPanel() {
             {busy === 'folder' ? 'Reading…' : 'Check the code'}
           </button>
         </form>
-        <div className="hint">Secrets written in it, code that lets a caller do too much, handlers without a guard, and what its Docker, Kubernetes and GitHub Actions files leave open. Read on this Mac; nothing leaves it.</div>
+        <div className="hint">Secrets written in it, code that lets a caller do too much, handlers without a guard, and what its Docker, Kubernetes, Terraform and GitHub Actions files leave open. Read on this Mac; nothing leaves it.</div>
         {shown('folder')}
         <div className="skill-do safety-packages">
           <button type="button" className="btn-secondary" disabled={!at.path.trim() || !!busy} onClick={() => run('history')}>
@@ -108,9 +132,18 @@ export default function SafetyPanel() {
           <button type="button" className="btn-secondary" disabled={!at.path.trim() || !!busy} onClick={() => run('packages')}>
             {busy === 'packages' ? 'Asking…' : 'Check what it depends on'}
           </button>
-          <span className="hint m-0">Known weaknesses of its npm and Rust packages. The names and versions of the public ones go to osv.dev, the open list Google runs; those your npm and pnpm settings get from another registry are left out.</span>
+          <span className="hint m-0">Known weaknesses of its npm, Python, Go, PHP, Ruby and Rust packages. The names and versions of the public ones go to osv.dev, the open list Google runs; those your settings get from another registry are left out.</span>
         </div>
         {shown('packages')}
+      </Section>
+      <Section title="Checklist">
+        <div className="hint">What passed, what to look at, and what nothing here checks. A pass means nothing was found, not that nothing is there.</div>
+        {listError && (
+          <div role="alert" className="load-bad">
+            {listError}
+          </div>
+        )}
+        {all && <Checklist all={all} reports={reports} open={(kind, check) => setOnly({ kind, check })} />}
       </Section>
     </div>
   );
@@ -118,7 +151,7 @@ export default function SafetyPanel() {
 
 const day = (at: string) => new Date(at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
-function Found({ kind, r, change }: { kind: Kind; r: Report; change: (r: Report) => void }) {
+function Found({ kind, r, change, only, clear }: { kind: Kind; r: Report; change: (r: Report) => void; only: { check: string; name: string } | null; clear: () => void }) {
   const [error, setError] = useState('');
   const setAside = (f: Finding, on: boolean) =>
     post('/aside', { kind, of: r.of, id: f.id, on }).then(
@@ -132,9 +165,10 @@ function Found({ kind, r, change }: { kind: Kind; r: Report; change: (r: Report)
   const fresh = r.found.filter((f) => f.new).length;
   const [level, setLevel] = useState<Finding['level'] | null>(null);
   const has = (['high', 'medium', 'low'] as const).filter((l) => r.found.some((f) => f.level === l));
+  const picked = only && r.found.some((f) => f.check === only.check) ? only : null;
   const at = level && has.includes(level) ? level : has[0];
   return (
-    <div className="safety-found" role="region" aria-label={TITLES[kind]}>
+    <div className="safety-found" id={`safety-${kind}`} role="region" aria-label={TITLES[kind]}>
       <div>
         <b>{r.found.length ? `${r.found.length} to look at` : 'Nothing found'}</b> in <code>{r.of}</code>. <span className="hint m-0">{r.note}</span>
       </div>
@@ -156,15 +190,23 @@ function Found({ kind, r, change }: { kind: Kind; r: Report; change: (r: Report)
       {has.length > 0 && (
         <div className="safety-levels" role="group" aria-label="How urgent">
           {has.map((l) => (
-            <button key={l} type="button" className={`btn-sm ${l === at ? 'btn-secondary btn-on' : 'btn-ghost'}`} aria-pressed={l === at} onClick={() => setLevel(l)}>
+            <button key={l} type="button" className={`btn-sm ${!picked && l === at ? 'btn-secondary btn-on' : 'btn-ghost'}`} aria-pressed={!picked && l === at} onClick={() => (setLevel(l), clear())}>
               {LEVELS[l]} ({r.found.filter((f) => f.level === l).length})
             </button>
           ))}
         </div>
       )}
+      {picked && (
+        <div className="hint m-0">
+          Only what belongs to “{picked.name}”.{' '}
+          <button type="button" className="btn-ghost btn-sm" onClick={clear}>
+            Show all
+          </button>
+        </div>
+      )}
       <ul>
         {r.found
-          .filter((f) => f.level === at)
+          .filter((f) => (picked ? f.check === picked.check : f.level === at))
           .map((f) => (
             <li key={f.id}>
               <One f={f} of={r.of} aside={() => void setAside(f, true)} />

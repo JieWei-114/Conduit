@@ -1561,6 +1561,24 @@ button.chip-pick.on { background: var(--accent-dim); }
 .safety-new { padding: 0 6px; border: 1px solid var(--border); border-radius: var(--r-sm); font-size: 11px; font-weight: 600; }
 .safety-found .safety-gone { display: block; margin: var(--s-2) 0 0; padding-left: var(--s-5); list-style: disc; }
 .safety-packages { margin-top: var(--s-3); }
+.safety-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-3); margin-top: var(--s-3); }
+.safety-list h4 { margin: 0 0 var(--s-2); font-size: 13px; }
+.safety-list ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: 0 var(--s-5); margin: 0; padding: 0; list-style: none; }
+.safety-list li { display: flex; align-items: baseline; gap: var(--s-2); min-height: 30px; padding: 4px 0; border-bottom: 1px solid var(--border-soft); }
+.safety-list li > span, .safety-list li > details { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.safety-list li em { font-style: normal; font-size: 12px; color: var(--text-dim); white-space: nowrap; }
+.safety-list li em.is-pass { color: var(--ok); }
+.safety-list li > button { margin: -4px 0; padding-right: 0; }
+.safety-list summary { cursor: pointer; }
+.safety-list p { margin: var(--s-1) 0; color: var(--text-dim); }
+.safety-bar { display: flex; gap: 2px; height: 10px; border-radius: var(--r-sm); overflow: hidden; }
+.safety-bar span { flex: 1 1 0; min-width: 4px; background: var(--border); }
+.safety-dot { flex: none; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--border); }
+.safety-bar .is-pass, .safety-dot.is-pass { background: var(--ok); }
+.safety-bar .is-found, .safety-dot.is-found { background: var(--bad); }
+.safety-bar .is-part, .safety-dot.is-part { background: var(--warn); }
+.safety-dot.is-beyond { background: none; border: 2px solid var(--text-dim); }
+.safety-bar .is-beyond { background: var(--text-dim); }
 
 /* pictures and video */
 .media-page { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-3); }

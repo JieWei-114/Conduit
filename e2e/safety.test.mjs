@@ -85,7 +85,7 @@ describe('Safety', () => {
   it('names what a site leaves open, and finds nothing on one that is closed off', async () => {
     const { value } = await check('site', { url: at(weak) });
     assert.deepEqual(value.found.map((f) => f.level), ['high', 'medium', 'medium', 'low', 'low', 'low']);
-    assert.match(value.found[0].title, /every other site read/);
+    assert.match(value.found[0].title, /every site read/);
     assert.deepEqual((await check('site', { url: at(sound) })).value.found, []);
     assert.match((await check('site', { url: 'http://127.0.0.1:1' })).error, /could not be reached/);
   });
@@ -138,10 +138,28 @@ describe('Safety', () => {
     const next = (await check('folder', { path })).value;
     assert.deepEqual(next.found.map((f) => [f.where, f.new]), [['a.ts:3', true]]);
     assert.deepEqual(next.aside.map((f) => f.where), ['a.ts:4']);
-    assert.deepEqual(next.mended, ['Text is run as code (b.ts:1)']);
+    assert.deepEqual(next.mended, ['Possible code injection (b.ts:1)']);
     await check('aside', { kind: 'folder', of: first.of, id: shell.id, on: false });
     assert.equal((await check('folder', { path })).value.found.length, 2);
     assert.ok(!readFileSync(join(c.dir, 'conduit-safety.json'), 'utf8').includes(PASS), 'a secret is kept');
+  });
+
+  it('calls a check passed only where there was something to read and all of it was read', async () => {
+    const path = put('partly', {
+      'a.py': 'x = 1\n',
+      'chart/templates/a.yaml': 'apiVersion: v1\nkind: Pod\nmetadata: {{ .Values.x }}\n  - a: [\n',
+      'big.py': '#' + 'x'.repeat(1024 * 1024 + 1),
+      'Dockerfile': 'FROM scratch\nUSER 1\n',
+    });
+    const of = async (kind, body) => Object.fromEntries((await check(kind, body)).value.checks.map((c) => [c.id, [c.looked, c.unread]]));
+    const code = await of('folder', { path });
+    assert.deepEqual([code.docker, code.kubernetes, code.shell, code.storage, code.guards], [[1, 0], [0, 1], [1, 1], [0, 0], [0, 0]]);
+    const site = await of('site', { url: at(sound) });
+    assert.deepEqual([site.cookies, site.certificate], [[1, 0], [0, 0]]);
+    // every check that reports is in the list, once
+    const { checks, beyond } = (await c.api('/api/safety/checks')).json.value;
+    assert.deepEqual(checks.filter((x) => x.kind === 'folder').map((x) => x.id).sort(), Object.keys(code).sort());
+    assert.ok(beyond.length > 0 && beyond.every((b) => b.name && b.how));
   });
 
   it('shows it by how urgent it is, and makes one a task', async () => {
@@ -150,7 +168,7 @@ describe('Safety', () => {
     const found = panel.getByRole('region', { name: 'The code' });
     await found.getByRole('button', { name: 'Mend now (2)' }).waitFor();
     await found.getByRole('button', { name: 'Mend soon (2)' }).click();
-    await found.getByText('all checks nobody').click();
+    await found.getByText('all has no access check').click();
     await found.getByRole('button', { name: 'Make it a task' }).click();
     await found.getByText(/Task T\d+ is in the AI panel/).waitFor();
     await found.getByRole('button', { name: 'Set aside' }).click();
@@ -158,5 +176,14 @@ describe('Safety', () => {
     await found.getByText('Set aside (1)').click();
     await found.getByRole('button', { name: 'Bring back' }).click();
     await found.getByRole('button', { name: 'Mend soon (2)' }).waitFor();
+    // the list: what passed, what is to look at (and takes there), what was not run, what is not covered
+    const row = (name) => panel.getByRole('group', { name: 'Checks: The code' }).getByRole('listitem').filter({ hasText: name });
+    await row('Command injection').getByText('Pass').waitFor();
+    await row('Dockerfile settings').getByText('Nothing to check').waitFor();
+    await panel.getByRole('group', { name: 'Checks: Its history' }).getByText('Not run yet').waitFor();
+    await panel.getByRole('group', { name: 'Checks: Not covered' }).getByText('Broken access control (IDOR)').waitFor();
+    await row('Hardcoded secrets').getByRole('button', { name: '2 to look at' }).click();
+    assert.equal(await found.locator('li code').count(), 2);
+    await found.getByRole('button', { name: 'Show all' }).click();
   });
 });

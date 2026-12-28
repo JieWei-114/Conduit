@@ -6,9 +6,11 @@
 //! What was found is remembered, so that the next check says what is new and what is mended.
 //! What it finds is a place to look at, not a verdict; what it does not find is no proof.
 
+mod checklist;
 mod compare;
 mod danger;
 mod history;
+mod locks;
 mod setup;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,12 +30,14 @@ enum Level {
     Medium,
     Low,
 }
+use checklist::{Check, Looked};
 use Level::{High, Low, Medium};
 use crate::server::answer;
 
 #[derive(Debug, Clone, Serialize)]
 struct Finding {
     level: Level,
+    check: Check,
     title: String,
     /// The file and line, the header, the package.
     #[serde(rename = "where")]
@@ -48,8 +52,8 @@ struct Finding {
     /// Not there at the last check.
     new: bool,
 }
-fn finding(level: Level, title: impl Into<String>, at: impl Into<String>, why: impl Into<String>, fix: impl Into<String>) -> Finding {
-    Finding { level, title: title.into(), at: at.into(), why: why.into(), fix: fix.into(), line: String::new(), id: String::new(), new: false }
+fn finding(level: Level, check: Check, title: impl Into<String>, at: impl Into<String>, why: impl Into<String>, fix: impl Into<String>) -> Finding {
+    Finding { level, check, title: title.into(), at: at.into(), why: why.into(), fix: fix.into(), line: String::new(), id: String::new(), new: false }
 }
 
 /// A line told from others without repeating it.
@@ -65,7 +69,7 @@ fn headers(h: &[(String, String)], https: bool, page: bool) -> Vec<Finding> {
     let get = |n: &str| h.iter().find(|(k, _)| k == n).map(|(_, v)| v.to_lowercase());
     let mut out = vec![];
     if https && get("strict-transport-security").is_none() {
-        out.push(finding(Medium, "Browsers may still try it without encryption", "Strict-Transport-Security", "A visitor who types the name without https goes over plain HTTP first, where others on the network can read and change it.", "Send `Strict-Transport-Security: max-age=31536000` on every https answer; add `includeSubDomains` once every subdomain has https."));
+        out.push(finding(Medium, Check::Encrypted, "HSTS is not set", "Strict-Transport-Security", "A visitor who types the name without https goes over plain HTTP first, where others on the network can read and change it.", "Send `Strict-Transport-Security: max-age=31536000` on every https answer; add `includeSubDomains` once every subdomain has https."));
     }
     let csp = get("content-security-policy").unwrap_or_default();
     if page {
@@ -73,20 +77,20 @@ fn headers(h: &[(String, String)], https: bool, page: bool) -> Vec<Finding> {
         let rule = |name: &str| csp.split(';').map(str::trim).find(|d| d.split_whitespace().next() == Some(name));
         let scripts = rule("script-src").or_else(|| rule("default-src"));
         if scripts.is_none() {
-            out.push(finding(Medium, "Nothing limits which scripts a page may run", "Content-Security-Policy", "If someone gets their text into a page, it can run as a script with the visitor's session.", "Start with `Content-Security-Policy-Report-Only: default-src 'self'`, see what it reports, then send it as `Content-Security-Policy`."));
+            out.push(finding(Medium, Check::Scripts, "No Content Security Policy", "Content-Security-Policy", "If someone gets their text into a page, it can run as a script with the visitor's session.", "Start with `Content-Security-Policy-Report-Only: default-src 'self'`, see what it reports, then send it as `Content-Security-Policy`."));
         } else if scripts.is_some_and(|s| s.contains("'unsafe-inline'") && !s.contains("'nonce-") && !s.contains("'sha")) {
-            out.push(finding(Low, "The script policy lets inline scripts run", "Content-Security-Policy: 'unsafe-inline'", "That is the way injected scripts run, so the policy stops little.", "Give each inline script a nonce or a hash, and take 'unsafe-inline' out of script-src."));
+            out.push(finding(Low, Check::Scripts, "CSP allows inline scripts", "Content-Security-Policy: 'unsafe-inline'", "That is the way injected scripts run, so the policy stops little.", "Give each inline script a nonce or a hash, and take 'unsafe-inline' out of script-src."));
         }
         if get("x-frame-options").is_none() && !csp.contains("frame-ancestors") {
-            out.push(finding(Low, "Any site can show it inside its own page", "X-Frame-Options, frame-ancestors", "A page under a transparent copy of yours can have visitors press your buttons without knowing.", "Send `Content-Security-Policy: frame-ancestors 'self'` (name the sites that may embed it, if any do)."));
+            out.push(finding(Low, Check::Framed, "No clickjacking protection", "X-Frame-Options, frame-ancestors", "A page under a transparent copy of yours can have visitors press your buttons without knowing.", "Send `Content-Security-Policy: frame-ancestors 'self'` (name the sites that may embed it, if any do)."));
         }
     }
     if get("x-content-type-options").as_deref() != Some("nosniff") {
-        out.push(finding(Low, "Browsers may guess the kind of a file", "X-Content-Type-Options", "A file a user uploaded as text can be run as a script.", "Send `X-Content-Type-Options: nosniff` on every answer."));
+        out.push(finding(Low, Check::Sniffed, "MIME sniffing is not turned off", "X-Content-Type-Options", "A file a user uploaded as text can be run as a script.", "Send `X-Content-Type-Options: nosniff` on every answer."));
     }
     for name in ["server", "x-powered-by", "x-aspnet-version"] {
         if let Some(v) = get(name).filter(|v| v.chars().any(|c| c.is_ascii_digit()) || name != "server") {
-            out.push(finding(Low, "It says which software and version it runs", format!("{name}: {v}"), "It tells which known weaknesses to try.", if name == "server" { "Turn the version off (nginx: `server_tokens off;`)." } else { "Take the header out (Express: `app.disable('x-powered-by')`)." }));
+            out.push(finding(Low, Check::Version, "Software version is exposed", format!("{name}: {v}"), "It tells which known weaknesses to try.", if name == "server" { "Turn the version off (nginx: `server_tokens off;`)." } else { "Take the header out (Express: `app.disable('x-powered-by')`)." }));
         }
     }
     for (_, v) in h.iter().filter(|(k, _)| k == "set-cookie") {
@@ -105,8 +109,42 @@ fn headers(h: &[(String, String)], https: bool, page: bool) -> Vec<Finding> {
         }
         if !lacks.is_empty() {
             let (names, whys): (Vec<_>, Vec<_>) = lacks.into_iter().unzip();
-            out.push(finding(if session { Medium } else { Low }, format!("The cookie {name} is not closed off"), format!("Set-Cookie: {name}"), format!("As it is, {}.", whys.join(", and ")), format!("Add {} where it is set.", names.join("; "))));
+            out.push(finding(if session { Medium } else { Low }, Check::Cookies, format!("Cookie {name} lacks security flags"), format!("Set-Cookie: {name}"), format!("As it is, {}.", whys.join(", and ")), format!("Add {} where it is set.", names.join("; "))));
         }
+    }
+    out
+}
+
+/// What the page itself brings in from elsewhere, as it is sent (what a script adds is not seen).
+fn tags(html: &str, own: &str, https: bool) -> Vec<Finding> {
+    static TAG: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<(script|iframe|link|img|video|audio|source)\b([^>]*)>").expect("compiles"));
+    static FROM: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?is)\b(?:src|href)\s*=\s*["']?((?:https?:)?//[^\s"'>]+)"#).expect("compiles"));
+    // `cdn.example.com` and `www.example.com` are taken as one owner
+    let owner = |h: &str| h.rsplit('.').take(2).map(str::to_lowercase).collect::<Vec<_>>();
+    let (mut loose, mut plain, mut runs) = (BTreeSet::new(), BTreeSet::new(), false);
+    for t in TAG.captures_iter(html) {
+        let (tag, said) = (t[1].to_lowercase(), &t[2]);
+        let Some(from) = FROM.captures(said).map(|c| c[1].to_string()) else { continue };
+        let sheet = tag == "link" && said.to_lowercase().contains("stylesheet");
+        if tag == "link" && !sheet {
+            continue;
+        }
+        let host = from.split("//").nth(1).and_then(|r| r.split(['/', ':', '?']).next()).unwrap_or_default().to_string();
+        if https && from.to_lowercase().starts_with("http://") {
+            runs |= sheet || tag == "script" || tag == "iframe";
+            plain.insert(host.clone());
+        }
+        if (tag == "script" || sheet) && owner(&host) != owner(own) && !said.to_lowercase().contains("integrity") {
+            loose.insert(host);
+        }
+    }
+    let names = |all: BTreeSet<String>| all.into_iter().take(6).collect::<Vec<_>>().join(", ");
+    let mut out = vec![];
+    if !plain.is_empty() {
+        out.push(finding(if runs { Medium } else { Low }, Check::Mixed, "Parts of the page come over plain HTTP", names(plain), "They can be changed on the way; browsers refuse scripts and frames of this kind.", "Ask for them over https."));
+    }
+    if !loose.is_empty() {
+        out.push(finding(Low, Check::Integrity, "Third-party scripts without an integrity hash", names(loose), "If that site is taken over, its script runs in your page.", "Serve a copy of your own; or add `integrity` and `crossorigin` where the file never changes."));
     }
     out
 }
@@ -116,7 +154,7 @@ fn cors(h: &[(String, String)], asked_as: &str) -> Option<Finding> {
     let get = |n: &str| h.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
     let with_session = get("access-control-allow-credentials") == Some("true");
     (get("access-control-allow-origin") == Some(asked_as)).then(|| {
-        finding(if with_session { High } else { Low }, "It lets every other site read its answers", "Access-Control-Allow-Origin", if with_session { "It repeats whatever origin asks and allows cookies: any page a signed-in user opens can read their data here." } else { "It repeats whatever origin asks. Without cookies only public answers can be read, but one setting more would open everything." }, "Keep a list of the origins that may ask, compare the whole origin with it, and send the header only for those.")
+        finding(if with_session { High } else { Low }, Check::Origins, "CORS lets every site read its answers", "Access-Control-Allow-Origin", if with_session { "It repeats whatever origin asks and allows cookies: any page a signed-in user opens can read their data here." } else { "It repeats whatever origin asks. Without cookies only public answers can be read, but one setting more would open everything." }, "Keep a list of the origins that may ask, compare the whole origin with it, and send the header only for those.")
     })
 }
 
@@ -133,12 +171,42 @@ async fn site(s: Site) -> Result<Value, String> {
     let origin = "https://conduit-check.invalid";
     let head = |r: &reqwest::Response| -> Vec<(String, String)> { r.headers().iter().map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect() };
     let said = |e: reqwest::Error| format!("{} {}", u.host_str().unwrap_or_default(), if e.is_timeout() { "did not answer in time".to_string() } else if e.is_connect() { "could not be reached".into() } else { format!("broke off its answer ({})", e.without_url()) });
-    let r = http.get(u.clone()).send().await.map_err(said)?;
+    let mut r = http.get(u.clone()).send().await.map_err(said)?;
     let (status, h) = (r.status(), head(&r));
     let page = h.iter().any(|(k, v)| k == "content-type" && v.contains("html"));
     let mut found = headers(&h, https, page);
+    let mut looked = Looked::default();
+    for c in [Check::Encrypted, Check::Sniffed, Check::Version] {
+        looked.at(c, 1);
+    }
+    for c in [Check::Scripts, Check::Framed] {
+        looked.at(c, page.into());
+    }
+    if page {
+        let mut body = vec![];
+        let mut ended = false;
+        while body.len() < FILE_BYTES as usize {
+            match r.chunk().await {
+                Ok(Some(part)) => body.extend_from_slice(&part),
+                Ok(None) => {
+                    ended = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        found.extend(tags(&String::from_utf8_lossy(&body), u.host_str().unwrap_or_default(), https));
+        for c in [Check::Integrity, Check::Mixed].into_iter().filter(|c| https || *c != Check::Mixed) {
+            looked.at(c, 1);
+            looked.not(c, (!ended).into());
+        }
+    }
+    looked.at(Check::Cookies, h.iter().filter(|(k, _)| k == "set-cookie").count());
     if let Ok(r) = http.get(u.clone()).header("origin", origin).send().await {
         found.extend(cors(&head(&r), origin));
+        looked.at(Check::Origins, 1);
+    } else {
+        looked.not(Check::Origins, 1);
     }
     let own = u.host_str().is_some_and(|h| h == "localhost" || h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|i| i.is_loopback()));
     let mut unsure = String::new();
@@ -147,12 +215,15 @@ async fn site(s: Site) -> Result<Value, String> {
         if t["ok"] == true {
             let days = t["daysLeft"].as_i64().unwrap_or(999);
             if t["expired"] == true || t["authorized"] != true {
-                found.push(finding(High, "Its certificate is not trusted", t["subject"].as_str().unwrap_or_default(), format!("{}. Visitors get a warning, and learn to press past it.", if t["expired"] == true { "It has expired" } else { t["authError"].as_str().unwrap_or("It was not accepted") }), "Get a certificate from a public authority for this exact name (Let's Encrypt is free), and serve its whole chain."));
+                found.push(finding(High, Check::Certificate, "Its certificate is not trusted", t["subject"].as_str().unwrap_or_default(), format!("{}. Visitors get a warning, and learn to press past it.", if t["expired"] == true { "It has expired" } else { t["authError"].as_str().unwrap_or("It was not accepted") }), "Get a certificate from a public authority for this exact name (Let's Encrypt is free), and serve its whole chain."));
             } else if days < 21 {
-                found.push(finding(if days < 7 { High } else { Medium }, format!("Its certificate ends in {days} days"), t["validTo"].as_str().unwrap_or_default(), "After that nobody can open it without a warning.", "Renew it now, and find out why it was not renewed by itself."));
+                found.push(finding(if days < 7 { High } else { Medium }, Check::Certificate, format!("Its certificate ends in {days} days"), t["validTo"].as_str().unwrap_or_default(), "After that nobody can open it without a warning.", "Renew it now, and find out why it was not renewed by itself."));
             }
         }
-        if t["ok"] != true {
+        if t["ok"] == true {
+            looked.at(Check::Certificate, 1);
+        } else {
+            looked.not(Check::Certificate, 1);
             unsure = format!(" Its certificate could not be checked ({}).", t["error"].as_str().unwrap_or("no reason given"));
         }
         if u.port().is_none() {
@@ -161,15 +232,15 @@ async fn site(s: Site) -> Result<Value, String> {
             if let Ok(r) = http.get(plain).send().await {
                 let on = r.headers().get("location").and_then(|l| l.to_str().ok()).is_some_and(|l| l.starts_with("https://"));
                 if r.status().is_success() || (r.status().is_redirection() && !on) {
-                    found.push(finding(Medium, "It answers without encryption too", "http://, port 80", "What is sent there can be read and changed on the way.", "Answer every http:// request with a 301 to the same address on https://."));
+                    found.push(finding(Medium, Check::Encrypted, "Plain HTTP is not redirected to HTTPS", "http://, port 80", "What is sent there can be read and changed on the way.", "Answer every http:// request with a 301 to the same address on https://."));
                 }
             }
         }
     } else if !own {
-        found.push(finding(High, "It is not encrypted", u.origin().ascii_serialization(), "Everything sent to it, passwords and sessions too, can be read and changed on the way.", "Serve it over https, and redirect http there."));
+        found.push(finding(High, Check::Encrypted, "HTTPS is not used", u.origin().ascii_serialization(), "Everything sent to it, passwords and sessions too, can be read and changed on the way.", "Serve it over https, and redirect http there."));
     }
     let note = format!("It answered {}.{}{unsure}", status.as_u16(), if status.is_redirection() { " It leads on to another address: check that one too." } else { "" });
-    compare::report("site", u.as_str(), note, found, unsure.is_empty())
+    compare::report("site", u.as_str(), note, found, looked, unsure.is_empty())
 }
 
 // ---------- a folder of code ----------
@@ -265,12 +336,13 @@ fn secrets(path: &str, text: &str) -> Vec<Finding> {
         f
     };
     guessed.retain(|line| !hits.contains_key(line) && !in_tests(path) && *line <= tests_from);
-    let easy = guessed.into_iter().map(|line| marked(finding(Low, "A password that is guessed first", format!("{path}:{line}"), "It is one of those tried first. For a demo on one machine that is all right; for anything others can reach it is an open door.", "See that nothing but the demo takes it."), line));
+    let easy = guessed.into_iter().map(|line| marked(finding(Low, Check::Secrets, "A password that is easy to guess", format!("{path}:{line}"), "It is one of those tried first. For a demo on one machine that is all right; for anything others can reach it is an open door.", "See that nothing but the demo takes it."), line));
     hits.into_iter()
         .map(|(line, what)| {
             let test = in_tests(path) || line > tests_from;
             let f = finding(
                 if test { Low } else { High },
+                Check::Secrets,
                 if test { "What looks like a secret, in a test" } else { "What looks like a secret, written in the code" },
                 format!("{path}:{line}"),
                 format!("It looks like {what}. Everyone who can read the code can use it, and it stays in git's history after it is taken out."),
@@ -366,6 +438,10 @@ fn guards_all(text: &str) -> bool {
         })
 }
 
+fn has_handlers(path: &str, text: &str) -> bool {
+    path.ends_with(".ts") && !in_tests(path) && text.contains("@Controller")
+}
+
 /// NestJS handlers that nothing in the code stops a stranger from calling, as far as it shows.
 fn unguarded(path: &str, text: &str) -> Vec<(usize, String)> {
     static CALL: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\s*@(Get|Post|Put|Patch|Delete|All|GrpcMethod|GrpcStreamMethod|MessagePattern)\s*\(").expect("compiles"));
@@ -377,7 +453,7 @@ fn unguarded(path: &str, text: &str) -> Vec<(usize, String)> {
     // counting calls lets everybody in
     static LIMITS: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)@UseGuards\(\s*\w*(?:thrott|rate_?limit)\w*\s*\)").expect("compiles"));
     let thought_of = |block: &str| THOUGHT_OF.is_match(&LIMITS.replace_all(&ONLY_SAYS.replace_all(block, ""), ""));
-    if !path.ends_with(".ts") || in_tests(path) || !text.contains("@Controller") {
+    if !has_handlers(path, text) {
         return vec![];
     }
     let mut out = vec![];
@@ -458,6 +534,7 @@ fn root(path: &str) -> Result<PathBuf, String> {
 
 fn folder(path: &str) -> Result<Value, String> {
     let root = root(path)?;
+    let mut looked = Looked::default();
     let (mut found, mut handlers, mut guarded_apps, mut files, mut passed, mut seen) = (vec![], vec![], BTreeSet::new(), 0, 0, 0);
     for (name, text) in code_files(&root) {
         seen += 1;
@@ -466,12 +543,26 @@ fn folder(path: &str) -> Result<Value, String> {
         }
         let Some(text) = text else {
             passed += 1;
+            // a picture is no loss, a file of code is
+            let of = danger::reads(&name);
+            of.iter().for_each(|c| looked.not(*c, 1));
+            looked.not(Check::Secrets, (!of.is_empty()).into());
             continue;
         };
         files += 1;
+        looked.at(Check::Secrets, 1);
+        danger::reads(&name).into_iter().for_each(|c| looked.at(c, 1));
         found.extend(secrets(&name, &text));
         found.extend(danger::danger(&name, &text));
-        found.extend(setup::setup(&name, &text));
+        match setup::setup(&name, &text) {
+            Some((c, Some(f))) => {
+                looked.at(c, 1);
+                found.extend(f);
+            }
+            Some((c, None)) => looked.not(c, 1),
+            None => {}
+        }
+        looked.at(Check::Guards, has_handlers(&name, &text).into());
         if name.ends_with(".ts") && !in_tests(&name) && guards_all(&text) {
             guarded_apps.insert(app_of(&name).to_string());
         }
@@ -479,26 +570,27 @@ fn folder(path: &str) -> Result<Value, String> {
     }
     // .env files git keeps
     if let Ok(o) = history::git(&root).args(["ls-files", "-z"]).output() {
+        looked.at(Check::Settings, o.status.success().into());
         for f in String::from_utf8_lossy(&o.stdout).split('\0') {
             let base = f.rsplit('/').next().unwrap_or(f);
             if (base == ".env" || base.starts_with(".env.")) && !["example", "sample", "template", "dist", "test", "mock"].iter().any(|w| base.contains(w)) {
-                found.push(finding(Medium, "A settings file is kept in git", f, "Files like this fill up with secrets, and git keeps every version.", "`git rm --cached` it, name it in .gitignore, and keep a .env.example without values."));
+                found.push(finding(Medium, Check::Settings, "A settings file is kept in git", f, "Files like this fill up with secrets, and git keeps every version.", "`git rm --cached` it, name it in .gitignore, and keep a .env.example without values."));
             }
         }
     }
     for (file, (line, name)) in handlers {
         if !guarded_apps.contains(app_of(&file)) {
-            found.push(finding(Medium, format!("{name} checks nobody"), format!("{file}:{line}"), "No guard on it, on its class, or for the whole app was found in the code: anyone who reaches the service may be able to call it. A gateway in front may check instead; the code does not say.", "Put the guard your other handlers use on it (`@UseGuards(…)`), or mark it public on purpose (`@Public()`)."));
+            found.push(finding(Medium, Check::Guards, format!("{name} has no access check"), format!("{file}:{line}"), "No guard on it, on its class, or for the whole app was found in the code: anyone who reaches the service may be able to call it. A gateway in front may check instead; the code does not say.", "Put the guard your other handlers use on it (`@UseGuards(…)`), or mark it public on purpose (`@Public()`)."));
         }
     }
     let note = format!("{files} files read, on this Mac only.{}{}", if passed > 0 { format!(" {passed} were not: over 1 MB, or not text.") } else { String::new() }, if seen == FILES { format!(" It has more than {FILES}: the rest were not looked at.") } else { String::new() });
-    compare::report("folder", &root.to_string_lossy(), note, found, seen < FILES)
+    compare::report("folder", &root.to_string_lossy(), note, found, looked, seen < FILES)
 }
 
 fn past(path: &str) -> Result<Value, String> {
     let root = root(path)?;
-    let (note, found, whole) = history::history(&root)?;
-    compare::report("history", &root.to_string_lossy(), note, found, whole)
+    let (note, found, looked, whole) = history::history(&root)?;
+    compare::report("history", &root.to_string_lossy(), note, found, looked, whole)
 }
 
 // ---------- dependencies ----------
@@ -514,6 +606,16 @@ struct Package {
 fn private_scopes(npmrc: &str) -> Vec<String> {
     let all = npmrc.lines().filter_map(|l| l.trim().strip_prefix("registry")).any(|l| l.trim_start().starts_with('=') && !l.contains("registry.npmjs.org"));
     let scopes = npmrc.lines().filter_map(|l| l.trim().split_once(":registry")).filter(|(s, at)| s.starts_with('@') && !at.contains("registry.npmjs.org")).map(|(s, _)| s.to_string());
+    scopes.chain(all.then(|| "*".to_string())).collect()
+}
+
+/// The same, of yarn 2 and later.
+fn yarn_private(text: &str) -> Vec<String> {
+    let docs = super::config::yaml(text, "YAML").unwrap_or_default();
+    let Some(d) = docs.first() else { return vec![] };
+    let public = |r: &str| r.contains("registry.yarnpkg.com") || r.contains("registry.npmjs.org");
+    let all = d["npmRegistryServer"].as_str().is_some_and(|r| !public(r));
+    let scopes = d["npmScopes"].as_hash().into_iter().flatten().filter_map(|(k, _)| k.as_str()).map(|s| format!("@{s}"));
     scopes.chain(all.then(|| "*".to_string())).collect()
 }
 
@@ -567,6 +669,25 @@ fn packages(name: &str, text: &str, private: &[String]) -> (Vec<Package>, BTreeS
                 }
             }
         }
+        "yarn.lock" => {
+            // `"a@^1", "a@^1.2":`, and below it its version and where it came from
+            for part in text.split("\n\n") {
+                let line = |k: &str| part.lines().find_map(|l| l.trim().strip_prefix(k)).map(|v| v.trim().trim_matches('"'));
+                if let Some(told) = line("resolution:") {
+                    // yarn 2 and later say the registry only in their settings
+                    if let Some((full, version)) = told.split_once("@npm:") {
+                        npm(full, version, None);
+                    }
+                    continue;
+                }
+                let head = part.lines().find(|l| !l.starts_with([' ', '#']) && l.ends_with(':')).unwrap_or_default().trim_start_matches('"');
+                let asked = head.split([',', '"']).next().unwrap_or_default().trim_end_matches(':');
+                let asked = asked.split_once("@npm:").map_or(asked, |(_, real)| real);
+                if let (Some((full, _)), Some(version)) = (asked.rsplit_once('@').filter(|(n, _)| !n.is_empty()), line("version ")) {
+                    npm(full, version, Some(line("resolved ").is_some_and(|r| ["https://registry.yarnpkg.com/", "https://registry.npmjs.org/"].iter().any(|p| r.starts_with(p)))));
+                }
+            }
+        }
         "Cargo.lock" => {
             let v: toml::Value = toml::from_str(text).unwrap_or(toml::Value::Boolean(false));
             for p in v.get("package").and_then(|p| p.as_array()).into_iter().flatten() {
@@ -607,10 +728,13 @@ fn dependencies(root: &Path) -> Deps {
         private.push("*".into());
     }
     let (mut locks, mut own) = (vec![], BTreeSet::new());
-    for e in ignore::WalkBuilder::new(root).hidden(false).filter_entry(|e| !matches!(e.file_name().to_str(), Some(".git" | "node_modules" | "target"))).build().filter_map(Result::ok) {
+    let mut others: Vec<locks::Lock> = vec![];
+    for e in ignore::WalkBuilder::new(root).hidden(false).filter_entry(|e| !matches!(e.file_name().to_str(), Some(".git" | "node_modules" | "target" | "vendor" | ".venv"))).build().filter_map(Result::ok) {
         match e.file_name().to_str() {
             Some(".npmrc") => private.extend(std::fs::read_to_string(e.path()).map(|t| private_scopes(&t)).unwrap_or_default()),
             Some(n @ ("package-lock.json" | "pnpm-lock.yaml" | "Cargo.lock" | "yarn.lock")) => locks.push((n.to_string(), e.path().to_path_buf())),
+            Some(n) if locks::is_lock(n) => others.push((n.to_string(), e.path().to_path_buf())),
+            Some(".yarnrc.yml") => private.extend(std::fs::read_to_string(e.path()).map(|t| yarn_private(&t)).unwrap_or_default()),
             // the scope of what is written here is the project's own
             Some("package.json") => own.extend(std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["name"].as_str().and_then(|n| n.split_once('/')).map(|(s, _)| s.to_string()))),
             _ => {}
@@ -628,6 +752,19 @@ fn dependencies(root: &Path) -> Deps {
         }
         deps.left.extend(l);
         let at = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
+        for p in p {
+            deps.all.entry(p).or_default().insert(at.clone());
+        }
+    }
+    let not = locks::elsewhere(&home);
+    for (name, path) in others {
+        let at = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
+        let (p, l, unsure) = locks::packages(&name, &std::fs::read_to_string(&path).unwrap_or_default(), &not);
+        // a module of Go's may need nothing
+        if unsure || (p.is_empty() && l.is_empty() && name != "go.mod") {
+            deps.unread.push(at.clone());
+        }
+        deps.left.extend(l);
         for p in p {
             deps.all.entry(p).or_default().insert(at.clone());
         }
@@ -672,7 +809,7 @@ async fn vulnerable(path: &str) -> Result<Value, String> {
         return Err("every package here comes from a registry of your own, as far as the lock files say: which are public cannot be told, so none was asked about".into());
     }
     if all.is_empty() {
-        return Err("no lock file was found that names public packages (package-lock.json, pnpm-lock.yaml, Cargo.lock)".into());
+        return Err("no lock file was found that names public packages (of npm, pnpm, yarn, Cargo, Poetry, uv, pip, Go, Composer or Bundler)".into());
     }
     let http = reqwest::Client::builder().timeout(Duration::from_secs(40)).build().map_err(|e| e.to_string())?;
     let (base, list) = (osv(), all.keys().cloned().collect::<Vec<_>>());
@@ -731,7 +868,7 @@ async fn vulnerable(path: &str) -> Result<Value, String> {
             notes.retain(|(id, d)| !d["aliases"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|a| every.iter().any(|o| o == a && o < id)));
             let at = all.get(&p).map(|f| f.iter().cloned().collect::<Vec<_>>().join(", ")).unwrap_or_default();
             if notes.iter().all(|(_, d)| unkept(d, &p)) {
-                return finding(Low, format!("{} {} is no longer maintained", p.name, p.version), at, "No weakness is known, but one found from now on will not be mended.", "Nothing urgent: replace it, or what brings it in, when you next work there.");
+                return finding(Low, Check::Unkept, format!("{} {} is no longer maintained", p.name, p.version), at, "No weakness is known, but one found from now on will not be mended.", "Nothing urgent: replace it, or what brings it in, when you next work there.");
             }
             notes.retain(|(_, d)| !unkept(d, &p));
             notes.sort_by_key(|(_, d)| how_bad(d));
@@ -742,18 +879,25 @@ async fn vulnerable(path: &str) -> Result<Value, String> {
             let more = if notes.len() > 4 { format!(". And {} more", notes.len() - 4) } else { String::new() };
             let none = fixes.iter().filter(|f| f.is_none()).count();
             let fix = match to {
-                Some(v) if none == 0 => format!("Bring {} to {v} or later. If another package holds it back, update that one, or set the version in {}.", p.name, if p.ecosystem == "npm" { "overrides" } else { "[patch]" }),
+                Some(v) if none == 0 => format!("Bring {} to {v} or later. If another package holds it back, update that one, or set the version {}.", p.name, match p.ecosystem { "npm" => "in overrides", "crates.io" => "in [patch]", _ => "yourself" }),
                 Some(v) => format!("Bring {} to {v} or later; {none} of these have no mended version yet.", p.name),
                 None => format!("There is no mended version yet: see whether you use that part of {}, or replace it.", p.name),
             };
-            finding(level, format!("{} {} has {}", p.name, p.version, if notes.len() == 1 { "a known weakness".into() } else { format!("{} known weaknesses", notes.len()) }), at, format!("{why}{more}."), fix)
+            finding(level, Check::Known, format!("{} {} has {}", p.name, p.version, if notes.len() == 1 { "a known weakness".into() } else { format!("{} known weaknesses", notes.len()) }), at, format!("{why}{more}."), fix)
         })
         .collect();
     let whole = unread == 0;
+    let mut looked = Looked::default();
+    looked.at(Check::Known, list.len());
+    looked.not(Check::Known, left.len() + unread_locks.len() + unread);
+    // only Rust's list says so
+    let rust = list.iter().filter(|p| p.ecosystem == "crates.io").count();
+    looked.at(Check::Unkept, rust);
+    looked.not(Check::Unkept, if rust > 0 { unread } else { 0 });
     let left = if left.is_empty() { String::new() } else { format!(" Not asked about, as they are not public: {}.", left.iter().take(8).cloned().collect::<Vec<_>>().join(", ") + if left.len() > 8 { "…" } else { "" }) };
-    let locks = if unread_locks.is_empty() { String::new() } else { format!(" Not read, being of an older or another kind: {}.", unread_locks.join(", ")) };
+    let locks = if unread_locks.is_empty() { String::new() } else { format!(" Not read in full, being of another kind or naming no exact version: {}.", unread_locks.join(", ")) };
     let unread = if unread > 0 { format!(" {unread} notices could not be read: check again.") } else { String::new() };
-    compare::report("packages", &of.to_string_lossy(), format!("{} public packages asked about at osv.dev.{left}{unread}{locks}", list.len()), found, whole)
+    compare::report("packages", &of.to_string_lossy(), format!("{} public packages asked about at osv.dev.{left}{unread}{locks}", list.len()), found, looked, whole)
 }
 
 // ---------- the window ----------
@@ -766,6 +910,7 @@ struct At {
 pub fn routes() -> Router {
     use routing::post;
     Router::new()
+        .route("/checks", routing::get(|| async { answer(Ok(checklist::list())) }))
         .route("/site", post(|Json(s): Json<Site>| async move { answer(site(s).await) }))
         .route("/folder", post(|Json(a): Json<At>| async move { answer(tokio::task::spawn_blocking(move || folder(&a.path)).await.unwrap_or_else(|e| Err(e.to_string()))) }))
         .route("/history", post(|Json(a): Json<At>| async move { answer(tokio::task::spawn_blocking(move || past(&a.path)).await.unwrap_or_else(|e| Err(e.to_string()))) }))
@@ -809,9 +954,16 @@ mod tests {
         let says = |csp: &str| headers(&h(&[("content-security-policy", csp)]), false, true).iter().filter(|f| f.at.contains("Content-Security-Policy")).map(|f| f.title.clone()).collect::<Vec<_>>();
         assert!(says("script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'").is_empty());
         assert!(says("default-src 'self' 'unsafe-inline'; frame-ancestors 'self'")[0].contains("inline scripts"));
-        assert!(says("frame-ancestors 'self'")[0].contains("Nothing limits"));
+        assert!(says("frame-ancestors 'self'")[0].contains("No Content Security Policy"));
         // an API's answer is no page: no script policy is asked of it
         assert!(headers(&bad, true, false).iter().all(|f| !f.at.contains("Content-Security")));
+    }
+
+    #[test]
+    fn what_a_page_brings_in_from_elsewhere_is_named() {
+        let titles = |html: &str| tags(html, "www.shop.test", true).into_iter().map(|f| f.at).collect::<Vec<_>>();
+        assert_eq!(titles("<script src=\"https://cdn.other.test/a.js\"></script><img src='http://img.shop.test/a.png'>"), ["img.shop.test", "cdn.other.test"]);
+        assert!(titles("<script src='//static.shop.test/a.js'></script><script src='/b.js'></script><script src='https://cdn.other.test/a.js' integrity='sha384-x'></script><link rel=canonical href='http://www.shop.test/'><a href='http://x.test'>").is_empty());
     }
 
     #[test]
@@ -913,6 +1065,11 @@ mod tests {
         let lock = r#"{"packages":{"":{"name":"me"},"node_modules/ms":{"version":"2.0.0","resolved":"https://registry.npmjs.org/ms/-/ms-2.0.0.tgz"},"node_modules/a/node_modules/@acme/z":{"version":"1.0.0","resolved":"https://npm.acme.test/z.tgz"}}}"#;
         assert_eq!(names(packages("package-lock.json", lock, &[])), (vec!["ms@2.0.0".into()], vec!["@acme".into()]));
         let cargo = "[[package]]\nname = \"time\"\nversion = \"0.1.42\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"inhouse\"\nversion = \"1.0.0\"\nsource = \"sparse+https://nexus.acme.test/\"\n\n[[package]]\nname = \"me\"\nversion = \"0.1.0\"\n";
+        let yarn = "# yarn lockfile v1\n\n\"@acme/plan@^1.0.0\":\n  version \"1.0.0\"\n  resolved \"https://npm.acme.test/x\"\n\nms@2.0.0, ms@^2.0.0:\n  version \"2.0.0\"\n  resolved \"https://registry.yarnpkg.com/ms/-/ms-2.0.0.tgz#1\"\n";
+        assert_eq!(names(packages("yarn.lock", yarn, &[])), (vec!["ms@2.0.0".into()], vec!["@acme".into()]));
+        let berry = "\"@acme/plan@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"@acme/plan@npm:1.0.0\"\n\n\"ms@npm:^2.0.0\":\n  version: 2.0.0\n  resolution: \"ms@npm:2.0.0\"\n\n\"app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"app@workspace:.\"\n";
+        assert_eq!(names(packages("yarn.lock", berry, &yarn_private("npmScopes:\n  acme:\n    npmRegistryServer: https://npm.acme.test\n"))), (vec!["ms@2.0.0".into()], vec!["@acme".into()]));
+        assert_eq!(yarn_private("npmRegistryServer: \"https://npm.acme.test\"\n"), ["*"]);
         assert_eq!(names(packages("Cargo.lock", cargo, &[])), (vec!["time@0.1.42".into()], vec!["inhouse".into()]));
     }
 
