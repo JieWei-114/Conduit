@@ -193,7 +193,7 @@ export default function LoadPanel() {
         )}
       </div>
       {need && <Needed n={need} done={() => (setNeed(null), void start())} fail={setError} />}
-      {shown ? <Result r={shown} before={before ?? null} live={!!running} /> : <Empty icon="▤" title="No test yet">Write an address of yours above and press Start.</Empty>}
+      {shown ? <Result r={shown} before={before ?? null} live={!!running} /> : <Empty title="No test yet">Write an address of yours above and press Start.</Empty>}
       {!running && (all?.runs.length ?? 0) > 1 && (
         <Section title="Earlier tests">
           <ul className="load-runs" aria-label="Earlier tests">

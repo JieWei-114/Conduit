@@ -1,3 +1,4 @@
+import { HereIcon } from '../../components/Icon';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
@@ -41,10 +42,21 @@ export function ErrorLine({ error }: { error: string }) {
   );
 }
 
+/** A page's name, with the icon it has in the list of pages. */
+export function PageTitle({ children }: { children: ReactNode }) {
+  return (
+    <h2 className="page-title">
+      <HereIcon />
+      {children}
+    </h2>
+  );
+}
+
 /** An empty list or an unpicked item: a title and what to do. */
 export function Blank({ title, children }: { title: string; children?: ReactNode }) {
   return (
     <div className="tasks-empty">
+      <HereIcon large />
       <div className="tasks-empty-title">{title}</div>
       {children && <div className="hint">{children}</div>}
     </div>

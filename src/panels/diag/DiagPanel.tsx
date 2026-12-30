@@ -1,3 +1,4 @@
+import { Here, Icon, toneOf } from '../../components/Icon';
 import { useEffect, useRef, useState } from 'react';
 import { PUT_BACK, REPLACED, reportAiResult, useAiHeld, useAiPrepare, type AiTag } from '../../ai/assistant';
 import { AiNote } from '../../ai/AiNote';
@@ -141,6 +142,9 @@ interface Persisted {
   urls: string;
 }
 const DEF: Persisted = { tcpHost: '', tcpPort: '', tlsHost: '', tlsPort: '443', dnsHost: '', urls: '' };
+
+const TONE = Object.fromEntries(NAV.map((n) => [n.id, toneOf('Network checks')]));
+const HERE = Object.fromEntries(NAV.map((n) => [n.id, { icon: n.id, tone: TONE[n.id] }]));
 
 export default function DiagPanel() {
   const [sel, setSel] = useState<Tool>('tcp');
@@ -386,11 +390,13 @@ export default function DiagPanel() {
             aria-pressed={sel === n.id}
             onClick={() => setSel(n.id)}
           >
+            <Icon name={n.id} tone={TONE[n.id]} />
             {n.label}
           </button>
         ))}
       </div>
 
+      <Here.Provider value={HERE[sel]}>
       <div className="navcontent">
         <div className="navcontent-inner">
         {sel === 'tcp' && (
@@ -405,7 +411,6 @@ export default function DiagPanel() {
               <OutcomeView o={outcomeOf(tcp, tcp.open === true, `Passed · port open${tcp.peer ? ` · answered by ${tcp.peer}` : ''}`)} secrets={[]} />
             ) : (
               <Empty
-                icon="⇢"
                 title="No result yet"
                 hint={<>Enter a host and port, e.g. example.com and 443, then press <kbd>Check</kbd>. You get whether a TCP connection opened, and how long it took.</>}
               />
@@ -509,7 +514,6 @@ export default function DiagPanel() {
               )
             ) : (
               <Empty
-                icon="⚿"
                 title="No result yet"
                 hint={<>Enter a host and TLS port, e.g. example.com and 443, then press <kbd>Check</kbd>. You get the issuer, the expiry date and whether the chain is trusted.</>}
               />
@@ -560,7 +564,6 @@ export default function DiagPanel() {
               </div>
             ) : (
               <Empty
-                icon="⌕"
                 title="No result yet"
                 hint={<>Enter a hostname such as example.com, then press <kbd>Check</kbd> to see its A, AAAA, CNAME and MX records.</>}
               />
@@ -692,7 +695,6 @@ export default function DiagPanel() {
               </>
             ) : (
               <Empty
-                icon="◎"
                 title={urlList().length > 0 ? 'No results yet' : 'No URLs yet'}
                 hint={
                   urlList().length > 0 ? (
@@ -707,6 +709,7 @@ export default function DiagPanel() {
         )}
         </div>
       </div>
+      </Here.Provider>
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { call, openAiPage, sendFile, when, type Source, type SourcePage } from './api';
-import { Blank, ErrorLine, useLoad } from './ui';
+import { PageTitle, Blank, ErrorLine, useLoad } from './ui';
 
 const KINDS: Record<string, string> = { pdf: 'PDF', picture: 'Picture', word: 'Word', sheet: 'Sheet', text: 'Text', web: 'Web page' };
 /** What can be picked: what Conduit reads (`files::kind` in the backend). */
@@ -54,6 +54,7 @@ export default function SourcesPage({ focus = null }: { focus?: string | null })
   return (
     <div className={`split ${at ? 'split-has-detail' : ''}`}>
       <div className="split-list">
+        <PageTitle>Sources</PageTitle>
         <div
           className={`src-drop ${over ? 'src-over' : ''}`}
           onDragOver={(e) => {

@@ -3,7 +3,7 @@ import { type Call, type Source, call, openAiPage, when } from './api';
 import { Keep, WRITERS, nameOf } from './Ask';
 import { CallList } from './SessionsPage';
 import { ReadText } from './SourcesPage';
-import { Blank, ErrorLine, useLoad } from './ui';
+import { PageTitle, Blank, ErrorLine, useLoad } from './ui';
 
 /** An answer from the web: each source a page Conduit got itself, to look for the words copied. */
 interface WebAnswer {
@@ -92,7 +92,7 @@ export default function WebPage({ focus = null }: { focus?: string | null }) {
     <div className="ai-page web-page">
       <div className="ai-page-head">
         <div>
-          <h2>Web</h2>
+          <PageTitle>Web</PageTitle>
           <div className="hint m-0">Look something up, keep a site, or see what your assistants looked up.</div>
         </div>
       </div>

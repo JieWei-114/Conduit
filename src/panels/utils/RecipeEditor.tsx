@@ -452,7 +452,6 @@ export default function RecipeEditor({
       </label>
       {draft.steps.length === 0 ? (
         <Empty
-          icon="⛓"
           title="No steps yet"
           hint="Pick a step from the menu below, or start from a template. Each step takes the previous step's output."
         >

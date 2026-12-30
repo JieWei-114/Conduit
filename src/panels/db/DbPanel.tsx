@@ -1038,7 +1038,6 @@ export default function DbPanel() {
           )}
           {res == null && !busy && !startQueries && (picked || conns.length === 0) && (
             <Empty
-              icon="⛁"
               title="No rows yet"
               hint={
                 <>

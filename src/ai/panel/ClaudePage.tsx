@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { plural } from '../../lib/text';
-import { Blank, ErrorLine, useDraft, useLoad } from './ui';
+import { PageTitle, Blank, ErrorLine, useDraft, useLoad } from './ui';
 import {
   LS_CLAUDE,
   claudeCall,
@@ -145,7 +145,7 @@ export default function ClaudePage() {
     <div className="ai-page cc-page">
       <div className="ai-page-head">
         <div>
-          <h2>Claude Code: MCP servers and plugins</h2>
+          <PageTitle>Claude Code: MCP servers and plugins</PageTitle>
           <div className="hint m-0">
             What Claude Code loads in a project, read from every file it reads, and why each one is on or off. A switch writes one key in one file, keeping a copy of the file first.{' '}
             <b>{RESTART_MCP}</b>

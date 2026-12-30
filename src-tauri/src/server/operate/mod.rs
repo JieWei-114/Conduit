@@ -2,6 +2,7 @@
 //! engine behind Utils and request variables.
 
 pub mod ci;
+pub mod ci_guard;
 pub mod commands;
 pub mod kube;
 pub mod load;

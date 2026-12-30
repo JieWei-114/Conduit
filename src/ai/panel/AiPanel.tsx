@@ -16,28 +16,31 @@ import ConnectPage from './ConnectPage';
 import ClaudePage from './ClaudePage';
 import { OPEN_AI_PAGE, call } from './api';
 import { useLoad } from './ui';
+import { Here, HereIcon, Icon, toneOf } from '../../components/Icon';
 
 type Page = 'overview' | 'inbox' | 'tasks' | 'notes' | 'sources' | 'web' | 'code' | 'media' | 'bin' | 'skills' | 'agents' | 'rules' | 'claude' | 'sessions' | 'activity' | 'connect';
-/** The pages in the order they are used: the work, how the assistant works, what it did. */
+/** The pages by what they are for: what to do now, what is kept to look things up in, how the
+ *  assistant is set up, and what it did (with what was deleted). */
 export const AI_PAGES: { id: Page; label: string; title: string; group: string }[] = [
   { id: 'overview', label: 'Overview', title: 'Where things stand, and summaries of recent work', group: 'Work' },
   { id: 'inbox', label: 'Inbox', title: 'What the assistant asks you, and what waits for your yes', group: 'Work' },
   { id: 'tasks', label: 'Tasks', title: 'Work by topic: status, priority, due date, steps, sub-tasks, and how it was solved', group: 'Work' },
-  { id: 'notes', label: 'Notes', title: 'Knowledge, lessons, questions and notes, by topic', group: 'Work' },
-  { id: 'sources', label: 'Sources', title: 'Your files and the web pages you kept: read on this Mac, and answered from in Ask, with the page', group: 'Work' },
-  { id: 'web', label: 'Web', title: 'Search and read the web, keep a site, and see what your assistants looked up', group: 'Work' },
-  { id: 'code', label: 'Code', title: 'A map of your code: find a function by name or by what it does, and what uses it', group: 'Work' },
-  { id: 'media', label: 'Pictures', title: 'Pictures and video, made by OpenAI or Google with your own key: the price is shown first', group: 'Work' },
-  { id: 'bin', label: 'Recycle bin', title: 'Notes and tasks deleted in the last 30 days, each with why it went: restore one with its number', group: 'Work' },
+  { id: 'notes', label: 'Notes', title: 'Knowledge, lessons, questions and notes, by topic', group: 'Library' },
+  { id: 'sources', label: 'Sources', title: 'Your files and the web pages you kept: read on this Mac, and answered from in Ask, with the page', group: 'Library' },
+  { id: 'web', label: 'Web', title: 'Search and read the web, keep a site, and see what your assistants looked up', group: 'Library' },
+  { id: 'code', label: 'Code', title: 'A map of your code: find a function by name or by what it does, and what uses it', group: 'Library' },
+  { id: 'media', label: 'Pictures', title: 'Pictures and video, made by OpenAI or Google with your own key: the price is shown first', group: 'Library' },
+  { id: 'rules', label: 'Rules', title: 'Your instructions, pause, tools, what it may read and change, tokens', group: 'How it works' },
   { id: 'skills', label: 'Skills', title: 'Procedures for a kind of work, followed by every session and called as prompts', group: 'How it works' },
   { id: 'agents', label: 'Agents', title: 'Specialists you name, with their steps, standards and skills', group: 'How it works' },
-  { id: 'rules', label: 'Rules', title: 'Your instructions, pause, tools, what it may read and change, tokens', group: 'How it works' },
   { id: 'claude', label: 'MCP & plugins', title: "Claude Code's MCP servers and plugins: where each comes from, on or off and why, whether it answers", group: 'How it works' },
-  { id: 'sessions', label: 'Sessions', title: 'Each connection of an assistant, and what it did', group: 'What it did' },
-  { id: 'activity', label: 'Activity', title: 'Every call the assistant made', group: 'What it did' },
-  { id: 'connect', label: 'Connect', title: 'How to connect an AI assistant to Conduit', group: 'What it did' },
+  { id: 'connect', label: 'Connect', title: 'How to connect an AI assistant to Conduit', group: 'How it works' },
+  { id: 'sessions', label: 'Sessions', title: 'Each connection of an assistant, and what it did', group: 'History' },
+  { id: 'activity', label: 'Activity', title: 'Every call the assistant made', group: 'History' },
+  { id: 'bin', label: 'Recycle bin', title: 'Notes and tasks deleted in the last 30 days, each with why it went: restore one with its number', group: 'History' },
 ];
 const LS = 'conduit.ai.page.v1';
+const HERE = Object.fromEntries(AI_PAGES.map((p) => [p.id, { icon: p.id, tone: toneOf(p.group) }]));
 
 /** The AI panel: what the assistant works on, knows and did, and how to steer it. */
 export default function AiPanel() {
@@ -76,6 +79,10 @@ export default function AiPanel() {
   return (
     <div className="navlay ai-panel">
       <nav className="navlist" aria-label="AI panel">
+        <div className="navlist-title" aria-hidden>
+          <HereIcon />
+          AI assistant
+        </div>
         {AI_PAGES.map((p, i) => [
           i === 0 || AI_PAGES[i - 1].group !== p.group ? (
             <div key={`g-${p.group}`} className="navlist-label">
@@ -83,6 +90,7 @@ export default function AiPanel() {
             </div>
           ) : null,
           <button type="button" key={p.id} className={`navitem ${page === p.id ? 'active' : ''}`} aria-pressed={page === p.id} title={p.title} onClick={() => go(p.id)}>
+            <Icon name={p.id} tone={toneOf(p.group)} />
             {p.label}
             {p.id === 'inbox' && !!waiting?.inbox && (
               <span className={`nav-count ${waiting.blocking ? 'nav-count-bad' : ''}`} aria-label={`${waiting.inbox} waiting`}>
@@ -119,6 +127,7 @@ export default function AiPanel() {
         ))}
       </select>
       <div className={`navcontent ${['tasks', 'notes', 'sources', 'skills', 'agents', 'sessions'].includes(page) ? 'navcontent-wide' : ''}`}>
+        <Here.Provider value={HERE[page]}>
         <div className="navcontent-inner">
           {page === 'overview' && <OverviewPage />}
           {page === 'tasks' && <TasksPage focus={focus} show={show} />}
@@ -137,6 +146,7 @@ export default function AiPanel() {
           {page === 'activity' && <ActivityPage />}
           {page === 'connect' && <ConnectPage />}
         </div>
+        </Here.Provider>
       </div>
     </div>
   );

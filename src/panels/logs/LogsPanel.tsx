@@ -21,7 +21,7 @@ const LS_OPEN = 'conduit.logs.open.v1';
 /** Lines each open source keeps; older ones drop off the top. */
 const LINES_MAX = 50_000;
 /** One row's height in the list, in px: rows are drawn only where they show. */
-const ROW = 22;
+const ROW = 26;
 const LEVELS: (Level | 'none')[] = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'none'];
 
 type Kind = 'file' | 'command' | 'pod' | 'sls';

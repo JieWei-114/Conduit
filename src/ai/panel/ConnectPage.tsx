@@ -3,7 +3,7 @@ import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { CopyButton } from '../../components/AttemptLog';
 import { call, clientName, isIdle, useMinute, when, type OpenSession } from './api';
 import { plural } from '../../lib/text';
-import { ErrorLine, useLoad } from './ui';
+import { PageTitle, ErrorLine, useLoad } from './ui';
 import { LS_CLAUDE, readKept, tilde } from './claude';
 import { CAPABILITIES, CLIENTS, RULES_FILE, clientsCall, startHint, stateWords, type ClientId, type ClientState, type ClientsValue, type Done, type RulesState } from './clients';
 
@@ -135,7 +135,7 @@ export default function ConnectPage() {
     <div className="ai-page connect">
       <div className="ai-page-head">
         <div>
-          <h2>Connect an AI assistant</h2>
+          <PageTitle>Connect an AI assistant</PageTitle>
           <div className="hint m-0">Once connected, it reads and prepares through Conduit, and works by your tasks, notes and rules here.</div>
         </div>
       </div>

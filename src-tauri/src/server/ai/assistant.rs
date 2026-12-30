@@ -540,6 +540,26 @@ pub const DEPLOY_TARGETS: &str = "conduit.deploy.targets.v1";
 
 pub const CI_SOURCES: &str = "conduit.deploy.ci.v1";
 
+/// The saved entries under `key` the user ticked to be kept an eye on.
+pub fn watched(key: &str) -> Result<Vec<Value>, String> {
+    let unread = "the saved data cannot be read now";
+    let mut all = list_in(&crate::server::store::saved_as_kept().ok_or(unread)?, key);
+    all.retain(|c| c["watch"] == true);
+    // the keychain is asked only when there is something to look at
+    if all.is_empty() {
+        return Ok(all);
+    }
+    all = list_in(&crate::server::store::saved_now().ok_or(unread)?, key);
+    all.retain(|c| c["watch"] == true);
+    Ok(all)
+}
+
+/// Their names alone, without asking the keychain for anything.
+pub fn watched_names(key: &str) -> Vec<String> {
+    let all = crate::server::store::saved_as_kept().map(|v| list_in(&v, key)).unwrap_or_default();
+    all.iter().filter(|c| c["watch"] == true).filter_map(|c| c["name"].as_str().map(str::to_string)).collect()
+}
+
 /// The saved entry named `name` under `key`, with whether the assistant may read through it.
 pub fn saved_entry(key: &str, name: &str) -> Option<(String, bool)> {
     let c = named(saved_list(key), name)?;

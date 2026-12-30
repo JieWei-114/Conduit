@@ -31,6 +31,7 @@ pub use connect::info_routes;
 pub use hook::publish as publish_hook_file;
 pub use hook::file_routes;
 pub use hook::routes as hook_routes;
+pub use hook::wait_routes;
 pub(crate) use auth::token as mcp_token;
 pub(crate) use hook::{Client as HookClient, HOOK_FILE};
 

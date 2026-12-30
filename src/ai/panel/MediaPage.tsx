@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useArmedConfirm, confirmLabel } from '../../hooks/useArmedConfirm';
 import { call, when } from './api';
-import { Blank, ErrorLine, useDraft, useLoad } from './ui';
+import { PageTitle, Blank, ErrorLine, useDraft, useLoad } from './ui';
 
 interface Grade {
   id: string;
@@ -116,6 +116,7 @@ export default function MediaPage() {
 
   return (
     <div className="media-page" ref={top}>
+        <PageTitle>Pictures</PageTitle>
       <div className="media-kind" role="group" aria-label="Picture or video">
         {(['picture', 'video'] as const).map((k) => (
           <button key={k} type="button" className={`btn-sm ${model.kind === k ? 'btn-secondary btn-on' : 'btn-ghost'}`} aria-pressed={model.kind === k} onClick={() => kind(k)}>

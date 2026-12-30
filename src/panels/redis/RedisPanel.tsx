@@ -1118,7 +1118,6 @@ export default function RedisPanel() {
             <SavedStart title="No key open yet" what="connections" action="Use" items={conns.map((c) => ({ name: c.name, hint: `${c.host}:${c.port || '6379'}` }))} onOpen={applyConn} />
           ) : (
             <Empty
-              icon="⌗"
               title="No key open yet"
               hint={
                 <>

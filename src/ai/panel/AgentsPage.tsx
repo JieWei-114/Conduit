@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { CopyButton } from '../../components/AttemptLog';
 import { call, openAiPage, when, type Agent, type Skill, type ToolInfo, type Topic } from './api';
-import { Blank, ErrorLine, MarkdownField, useDraft, useLoad, useSaver } from './ui';
+import { PageTitle, Blank, ErrorLine, MarkdownField, useDraft, useLoad, useSaver } from './ui';
 import { skillHint } from './clients';
 import SkillTests from './SkillTests';
 
@@ -39,6 +39,7 @@ function Agents({ focus }: { focus: string | null }) {
   return (
     <div className={`split ${selected ? 'split-has-detail' : ''}`}>
       <div className="split-list">
+        <PageTitle>Agents</PageTitle>
         <form
           className="agent-new"
           onSubmit={(e) => {
@@ -259,6 +260,7 @@ export function Skills({ focus = null }: { focus?: string | null }) {
   return (
     <div className={`split ${selected ? 'split-has-detail' : ''}`}>
       <div className="split-list">
+        <PageTitle>Skills</PageTitle>
         <form
           className="tasks-new"
           onSubmit={(e) => {

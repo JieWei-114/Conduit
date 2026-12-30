@@ -84,12 +84,9 @@ export function RequestVarsBox({
   const summary = [
     env ? (
       <span key="env">
-        env <b>{env.name}</b>
-        {envCount > 0 && ` (${envCount})`}
+        {envCount} value{envCount === 1 ? '' : 's'} from <b>{env.name}</b>
       </span>
-    ) : (
-      <span key="env">no environment</span>
-    ),
+    ) : null,
     reqCount > 0 && <span key="req">{reqCount} request var{reqCount === 1 ? '' : 's'}</span>,
     value.computed.length > 0 && <span key="c">{value.computed.length} computed</span>,
     value.extract.length > 0 && <span key="x">{value.extract.length} extract</span>,
@@ -104,6 +101,11 @@ export function RequestVarsBox({
           </span>
           <span className="vars-title">Variables</span>
           <span className="vars-meta">
+            {summary.length === 0 && missing.length === 0 && (
+              <>
+                Write <code>{'{{host}}'}</code> once, use it in every request
+              </>
+            )}
             {summary.map((x, i) => (
               <span key={i}>
                 {i > 0 && ' · '}
@@ -112,25 +114,28 @@ export function RequestVarsBox({
             ))}
             {missing.length > 0 && (
               <span className="vars-warn">
-                {' · '}missing {missing.map((n) => `{{${n}}}`).join(', ')}
+                {summary.length > 0 && ' · '}missing {missing.map((n) => `{{${n}}}`).join(', ')}
               </span>
             )}
           </span>
         </button>
-        <select
-          className="env-select"
-          aria-label="Active environment"
-          title="Active environment: its values fill {{name}} in this request"
-          value={envs.active}
-          onChange={(e) => setEnvs({ ...envs, active: e.target.value })}
-        >
-          <option value="">No environment</option>
-          {envs.envs.map((e) => (
-            <option key={e.name} value={e.name}>
-              {e.name}
-            </option>
-          ))}
-        </select>
+        {/* with none made there is nothing to pick */}
+        {envs.envs.length > 0 && (
+          <select
+            className="env-select"
+            aria-label="Active environment"
+            title="Active environment: its values fill {{name}} in this request"
+            value={envs.active}
+            onChange={(e) => setEnvs({ ...envs, active: e.target.value })}
+          >
+            <option value="">No environment</option>
+            {envs.envs.map((e) => (
+              <option key={e.name} value={e.name}>
+                {e.name}
+              </option>
+            ))}
+          </select>
+        )}
       </div>
 
       {open && (

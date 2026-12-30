@@ -65,6 +65,8 @@ pub fn status() -> Result<Value, String> {
     // what it may read, panel by panel (nothing at all: the overview says how to open some): read
     // from the saved data, not the database, so not while holding it
     v["readable"] = crate::server::ai::assistant::readable_counts();
+    v["waits"] = super::waits::now();
+    v["ci"] = crate::server::operate::ci_guard::now();
     v["paused"] = super::rules::value("paused");
     v["usage"] = super::sessions::usage()
         .map(|u| json!({ "above": u["above"], "now": u["now"], "lines": u["lines"] }))

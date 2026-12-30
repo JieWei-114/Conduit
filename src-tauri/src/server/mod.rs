@@ -253,7 +253,7 @@ fn has_session(headers: &HeaderMap) -> bool {
 /// the receiver port only.
 pub(crate) fn needs_session(path: &str) -> bool {
     // what Claude Code's hooks and Slave call: they carry an MCP token instead (see `ai::mcp::hook`)
-    path.starts_with("/api/") && !matches!(path, "/api/ai/now" | "/api/ai/event") && !path.starts_with("/api/ai/files/")
+    path.starts_with("/api/") && !matches!(path, "/api/ai/now" | "/api/ai/event" | "/api/ai/waits") && !path.starts_with("/api/ai/files/")
 }
 
 /// Log a refused request: a few lines every ten seconds, then one line counting the rest, so a
@@ -397,6 +397,7 @@ pub fn app() -> Router {
             ai::assistant::routes().merge(ai::mcp::hook_routes()),
         )
         .nest("/api/ai/files", ai::mcp::file_routes())
+        .nest("/api/ai/waits", ai::mcp::wait_routes())
         .nest("/api/commands", operate::commands::routes())
         .nest("/api/config", observe::config::routes())
         .nest("/api/settings", settings::routes())
@@ -504,6 +505,7 @@ pub async fn serve(port: u16) -> std::io::Result<()> {
     // notes found by meaning: what changed is read again (nothing while the user has it off)
     tokio::spawn(ai::panel::meaning::follow());
     ai::panel::sources::read_on();
+    tokio::spawn(operate::ci_guard::follow());
     // an assistant whose client went away without closing its connection (killed, cut off):
     // its session ends within a minute or so, not after the idle limit
     tokio::spawn(async {

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { goTo } from '../../lib/nav';
 import { NOTE_KINDS, PRIORITIES, REVIEW_KINDS, STATUSES, byWord, call, clientName, openAiPage, when, type InboxItem } from './api';
-import { Blank, ErrorLine, Markdown, Prose, RefChip, useLoad, useResetWhenGone } from './ui';
+import { PageTitle, Blank, ErrorLine, Markdown, Prose, RefChip, useLoad, useResetWhenGone } from './ui';
 
 /** What the user is asked: questions from the assistant, proposals for changes it may not make
  *  itself, and fields it asked the user to fill. Many are gone through by topic, by search and
@@ -118,7 +118,7 @@ export default function InboxPage() {
     <div className="ai-page" tabIndex={-1} onKeyDown={onKey}>
       <div className="ai-page-head">
         <div>
-          <h2>Inbox</h2>
+          <PageTitle>Inbox</PageTitle>
           <div className="hint m-0">What the AI assistant asks you, and the changes it may not make without your yes.</div>
         </div>
         <div className="seg seg-sm" role="group" aria-label="Show">

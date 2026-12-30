@@ -18,6 +18,7 @@ import CommandsPanel from './panels/commands/CommandsPanel';
 import LogsPanel from './panels/logs/LogsPanel';
 import ConfigPanel from './panels/config/ConfigPanel';
 import MetricsPanel from './panels/metrics/MetricsPanel';
+import { Here, Icon, toneOf } from './components/Icon';
 import SettingsPanel from './panels/settings/SettingsPanel';
 import { startAi, useAiWaiting } from './ai/assistant';
 import { AiArrivals } from './ai/AiArrivals';
@@ -52,7 +53,8 @@ function applyTheme(t: Theme): void {
 }
 
 /** The panels in groups, in order: what Conduit talks to first, then what it watches and runs,
- *  then the tools. A thin line on the tab row marks where a group starts. */
+ *  then the tools. Down the side of a wide window each group has its name; in a narrow one the
+ *  panels are a row, and a thin line marks where a group starts. */
 const TABS: { id: Tab; label: string; group: string; Panel: () => JSX.Element }[] = [
   { id: 'http', label: 'HTTP', group: 'Requests', Panel: HttpPanel },
   { id: 'grpc', label: 'gRPC', group: 'Requests', Panel: GrpcPanel },
@@ -60,8 +62,8 @@ const TABS: { id: Tab; label: string; group: string; Panel: () => JSX.Element }[
   { id: 'webhook', label: 'Webhook', group: 'Requests', Panel: WebhookPanel },
   { id: 'db', label: 'DB', group: 'Data', Panel: DbPanel },
   { id: 'redis', label: 'Redis', group: 'Data', Panel: RedisPanel },
-  { id: 'kafka', label: 'Kafka', group: 'Messaging', Panel: KafkaPanel },
-  { id: 'pulsar', label: 'Pulsar', group: 'Messaging', Panel: PulsarPanel },
+  { id: 'kafka', label: 'Kafka', group: 'Data', Panel: KafkaPanel },
+  { id: 'pulsar', label: 'Pulsar', group: 'Data', Panel: PulsarPanel },
   { id: 'logs', label: 'Logs', group: 'Observe', Panel: LogsPanel },
   { id: 'metrics', label: 'Metrics', group: 'Observe', Panel: MetricsPanel },
   { id: 'config', label: 'Config', group: 'Observe', Panel: ConfigPanel },
@@ -71,8 +73,12 @@ const TABS: { id: Tab; label: string; group: string; Panel: () => JSX.Element }[
   { id: 'load', label: 'Load', group: 'Operate', Panel: LoadPanel },
   { id: 'safety', label: 'Safety', group: 'Operate', Panel: SafetyPanel },
   { id: 'utils', label: 'Utils', group: 'Tools', Panel: UtilsPanel },
-  { id: 'ai', label: 'AI', group: 'AI', Panel: AiPanel },
+  { id: 'ai', label: 'AI', group: 'Assistant', Panel: AiPanel },
 ];
+
+/** Kept whole: a new object each time would draw every panel again. */
+const HERE = Object.fromEntries(TABS.map((t) => [t.id, { icon: t.id, tone: toneOf(t.group) }]));
+const SETTINGS = { icon: 'settings' };
 
 const IS_MAC = navigator.platform.startsWith('Mac');
 const MOD = IS_MAC ? '⌘' : 'Ctrl+';
@@ -166,9 +172,17 @@ export default function App() {
 
   // the tab row is one stop for Tab: the arrows move along it (and open what they reach), Home
   // and End go to its ends
+  // the list of panels stands at the side, or lies along the top (as in style.css)
+  const [aside, setAside] = useState(() => matchMedia('(min-width: 1100px)').matches);
+  useEffect(() => {
+    const wide = matchMedia('(min-width: 1100px)');
+    const follow = () => setAside(wide.matches);
+    wide.addEventListener('change', follow);
+    return () => wide.removeEventListener('change', follow);
+  }, []);
   const shownTab = welcome || settings ? null : tab;
   const onTabKey = (e: React.KeyboardEvent, i: number) => {
-    const to = e.key === 'ArrowRight' ? i + 1 : e.key === 'ArrowLeft' ? i - 1 : e.key === 'Home' ? 0 : e.key === 'End' ? TABS.length - 1 : null;
+    const to = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? i + 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? i - 1 : e.key === 'Home' ? 0 : e.key === 'End' ? TABS.length - 1 : null;
     if (to === null) {
       if (e.key === 'Enter' || e.key === ' ') select(TABS[i].id);
       return;
@@ -188,38 +202,6 @@ export default function App() {
           </span>
           <span className="brand-text">Conduit</span>
         </span>
-        <nav className="toptabs" role="tablist" aria-label="Panels">
-          {TABS.map((t, i) => [
-            i > 0 && TABS[i - 1].group !== t.group && <span key={`sep-${t.group}`} className="toptab-sep" aria-hidden title={t.group} />,
-            <span
-              key={t.id}
-              id={`toptab-${t.id}`}
-              className={`toptab ${!welcome && !settings && tab === t.id ? 'active' : ''}`}
-              role="tab"
-              // named by the panel alone; how many things wait there is said beside the name
-              aria-label={t.label}
-              aria-describedby={waitingIn(t.id) > 0 ? `waiting-${t.id}` : undefined}
-              aria-selected={!welcome && !settings && tab === t.id}
-              // one tab in the Tab order: the open one, or the first while none is
-              tabIndex={(shownTab ?? TABS[0].id) === t.id ? 0 : -1}
-              title={i < 10 ? `${t.label} (${MOD}${i === 9 ? 0 : i + 1})` : `${t.label} (${MOD}K, then its name)`}
-              onClick={() => select(t.id)}
-              onKeyDown={(e) => onTabKey(e, i)}
-            >
-              {t.label}
-              {waitingIn(t.id) > 0 && (
-                <span
-                  className={`toptab-count ${t.id === 'ai' && inbox?.blocking ? 'toptab-count-bad' : ''}`}
-                  id={`waiting-${t.id}`}
-                  title={t.id === 'ai' ? 'Waiting for you in the inbox' : 'Prepared by the AI assistant, waiting for you'}
-                >
-                  {waitingIn(t.id)}
-                  <span className="sr-only">{t.id === 'ai' ? ' waiting in the inbox' : ' prepared by the AI assistant, waiting'}</span>
-                </span>
-              )}
-            </span>,
-          ])}
-        </nav>
         {/* a phone: the panels as one menu rather than rows of tabs */}
         <select
           className="toptabs-select"
@@ -297,9 +279,52 @@ export default function App() {
           onClose={() => setSwitching(false)}
         />
       )}
+      <div className="app-body">
+        <nav className="toptabs" role="tablist" aria-label="Panels" aria-orientation={aside ? 'vertical' : 'horizontal'}>
+          {TABS.map((t, i) => [
+            TABS[i - 1]?.group !== t.group && (
+              // one panel alone needs no name above its own
+              <span key={`sep-${t.group}`} className={`toptab-sep ${TABS.filter((x) => x.group === t.group).length === 1 ? 'toptab-sep-bare' : ''}`} aria-hidden title={t.group}>
+                {t.group}
+              </span>
+            ),
+            <span
+              key={t.id}
+              id={`toptab-${t.id}`}
+              className={`toptab ${!welcome && !settings && tab === t.id ? 'active' : ''}`}
+              role="tab"
+              // named by the panel alone; how many things wait there is said beside the name
+              aria-label={t.label}
+              aria-describedby={waitingIn(t.id) > 0 ? `waiting-${t.id}` : undefined}
+              aria-selected={!welcome && !settings && tab === t.id}
+              // one tab in the Tab order: the open one, or the first while none is
+              tabIndex={(shownTab ?? TABS[0].id) === t.id ? 0 : -1}
+              title={i < 10 ? `${t.label} (${MOD}${i === 9 ? 0 : i + 1})` : `${t.label} (${MOD}K, then its name)`}
+              onClick={() => select(t.id)}
+              onKeyDown={(e) => onTabKey(e, i)}
+            >
+              <Icon name={t.id} tone={toneOf(t.group)} />
+              {t.label}
+              {waitingIn(t.id) > 0 && (
+                <span
+                  className={`toptab-count ${t.id === 'ai' && inbox?.blocking ? 'toptab-count-bad' : ''}`}
+                  id={`waiting-${t.id}`}
+                  title={t.id === 'ai' ? 'Waiting for you in the inbox' : 'Prepared by the AI assistant, waiting for you'}
+                >
+                  {waitingIn(t.id)}
+                  <span className="sr-only">{t.id === 'ai' ? ' waiting in the inbox' : ' prepared by the AI assistant, waiting'}</span>
+                </span>
+              )}
+            </span>,
+          ])}
+        </nav>
       <main className="panel">
         {welcome && <Welcome onStart={start} onOpen={select} onClose={closeWelcome} />}
-        {settings && !welcome && <SettingsPanel onClose={() => setSettings(false)} backTo={TABS.find((t) => t.id === tab)?.label ?? 'the panels'} />}
+        {settings && !welcome && (
+          <Here.Provider value={SETTINGS}>
+            <SettingsPanel onClose={() => setSettings(false)} backTo={TABS.find((t) => t.id === tab)?.label ?? 'the panels'} />
+          </Here.Provider>
+        )}
         {TABS.map((t) => (
           <div
             key={t.id}
@@ -309,21 +334,21 @@ export default function App() {
             hidden={welcome || settings || tab !== t.id}
           >
             <AiFlagList panel={t.label} />
-            <PanelBoundary name={t.label}>
-              {(others || tab === t.id) && <t.Panel />}
-            </PanelBoundary>
+            <Here.Provider value={HERE[t.id]}>
+              <PanelBoundary name={t.label}>{(others || tab === t.id) && <t.Panel />}</PanelBoundary>
+            </Here.Provider>
           </div>
         ))}
       </main>
+      </div>
     </div>
   );
 }
 
-const STARTS: { tab: Tab; example: ExampleTarget; icon: string; title: string; desc: string; sample: string }[] = [
+const STARTS: { tab: Tab; example: ExampleTarget; title: string; desc: string; sample: string }[] = [
   {
     tab: 'http',
     example: 'http',
-    icon: 'H',
     title: 'Send an HTTP request',
     desc: 'A REST client with tabs, history, auth, cURL import and variables.',
     sample: 'GET https://httpbin.org/get?hello=conduit',
@@ -331,7 +356,6 @@ const STARTS: { tab: Tab; example: ExampleTarget; icon: string; title: string; d
   {
     tab: 'grpc',
     example: 'grpc',
-    icon: 'G',
     title: 'Call gRPC with reflection',
     desc: 'No .proto files needed: Conduit asks the server which services it has.',
     sample: 'grpcb.in:9000  ->  addsvc.Add/Sum',
@@ -339,7 +363,6 @@ const STARTS: { tab: Tab; example: ExampleTarget; icon: string; title: string; d
   {
     tab: 'redis',
     example: 'redis',
-    icon: 'R',
     title: 'Connect to Redis or a database',
     desc: 'Browse Redis keys by prefix, or query Postgres, MySQL, MongoDB and ClickHouse in DB.',
     sample: 'redis://127.0.0.1:6379  ·  list keys',
@@ -347,11 +370,17 @@ const STARTS: { tab: Tab; example: ExampleTarget; icon: string; title: string; d
   {
     tab: 'utils',
     example: 'utils',
-    icon: 'U',
     title: 'Build a signing recipe',
     desc: 'Chain encode, hash, sign and encrypt steps, then reuse the result as a request variable.',
     sample: 'HMAC-SHA256 of a string, as hex',
   },
+];
+
+/** When to reach for it, and what that saves. */
+const WHEN: { when: string; then: string; tab: Tab; open: string }[] = [
+  { when: 'Something is broken', then: 'The request, the rows behind it and the log of the same minute, side by side. No terminal, database client and browser to go back and forth between.', tab: 'logs', open: 'Open Logs' },
+  { when: 'Before you release', then: 'What a flood of requests does to it, which weak spots its code and site have, whether its pipelines are green.', tab: 'safety', open: 'Open Safety' },
+  { when: 'You work with an AI', then: 'It reads what you allow and keeps tasks and notes, so a new conversation goes on where the last one stopped. You do not explain it all again.', tab: 'ai', open: 'Open the AI panel' },
 ];
 
 function Welcome({
@@ -367,18 +396,28 @@ function Welcome({
     <div className="welcome">
       <div className="welcome-inner">
         <div className="welcome-kicker">Welcome to Conduit</div>
-        <h1>Talk to any backend from one window.</h1>
+        <h1>Everything you check a backend with, in one window.</h1>
         <p className="welcome-lead">
-          Conduit is a local console for HTTP, gRPC, Redis, databases, Kafka, Pulsar and WebSockets, and for watching
-          and running what you ship: logs, metrics, config, deploys and your own shell commands. Pick a starting point
-          below; each one opens with a working example filled in.
+          Send a request, look in the database, follow the log, see the deploy: without changing apps, and with each request, query and connection kept for the next time.
         </p>
+        <div className="welcome-when">
+          {WHEN.map((w) => (
+            <div key={w.when}>
+              <b>{w.when}</b>
+              <span>{w.then}</span>
+              <button type="button" className="btn-link" onClick={() => onOpen(w.tab)}>
+                {w.open} →
+              </button>
+            </div>
+          ))}
+        </div>
+        <h2>Try one now</h2>
         <div className="welcome-cards">
           {STARTS.map((s) => (
             <button type="button" key={s.title} className="welcome-card" onClick={() => onStart(s.tab, s.example)}>
               <div className="welcome-card-top">
-                <span className="welcome-icon" aria-hidden>
-                  {s.icon}
+                <span className="tile" data-tone={HERE[s.tab].tone} aria-hidden>
+                  <Icon name={s.tab} />
                 </span>
                 <span className="welcome-card-title">{s.title}</span>
                 <span className="welcome-card-go">Try it →</span>
@@ -402,6 +441,9 @@ function Welcome({
               </li>
             </ol>
             <div className="welcome-tip">It reads only what you let it, every change waits for you, and the AI panel shows everything it did: tasks, notes, questions, rules.</div>
+            <div className="welcome-tip">
+              Do you also use Slave? Conduit is what the agents know and what there is to do; Slave is who does it and how. What waits for your yes there shows in the Overview here.
+            </div>
           </div>
           <button
             type="button"

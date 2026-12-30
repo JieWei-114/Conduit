@@ -3,7 +3,7 @@ import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { downloadText } from '../../lib/share';
 import { STATUSES, call, clientName, closed, dayOf, isIdle, madeWords, openAiPage, size, span, useMinute, when, type Call, type Session } from './api';
 import { plural } from '../../lib/text';
-import { Blank, ErrorLine, useLoad } from './ui';
+import { PageTitle, Blank, ErrorLine, useLoad } from './ui';
 
 type Show = 'calls' | 'working' | 'all';
 const SHOW_LS = 'conduit.ai.sessions.show.v1';
@@ -59,6 +59,7 @@ export default function SessionsPage() {
   return (
     <div className={`split ${selected ? 'split-has-detail' : ''}`}>
       <div className="split-list">
+        <PageTitle>Sessions</PageTitle>
         <ErrorLine error={error} />
         {all.length > 0 && (
           <div className="tasks-bar">

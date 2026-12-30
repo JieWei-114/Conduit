@@ -2543,7 +2543,6 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
               {result == null ? (
                 !busy && (
                   <Empty
-                    icon="↗"
                     title="No response yet"
                     hint={
                       reflecting && reflSvcs?.length ? (
@@ -2597,7 +2596,6 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
               )}
               {histEntries.length === 0 && pins.length === 0 && (
                 <Empty
-                  icon="↺"
                   title="No calls yet"
                   hint={
                     <>

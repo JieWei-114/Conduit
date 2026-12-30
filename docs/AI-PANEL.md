@@ -11,7 +11,8 @@ tools.
 
 ## Pages
 
-In the order of the panel's nav, in three groups (Work; How it works; What it did):
+In the order of the panel's nav, in four groups (Work: Overview to Tasks; Library: Notes to
+Pictures; How it works: Rules to Connect; History: Sessions to Recycle bin):
 
 | Page | Holds |
 |---|---|
@@ -22,15 +23,15 @@ In the order of the panel's nav, in three groups (Work; How it works; What it di
 | Sources | Files and web pages the assistant may read and search: PDF, Word, Excel, pictures (their text), Markdown, code |
 | Web | Search and read the web, choose the search engines, keep a site, and what the assistants looked up |
 | Code | A map of the code folders added: what is defined where, what uses it, the parts most used |
-| Recycle bin | Notes and tasks deleted in the last 30 days, each with why it went and who deleted it; Restore |
-| Skills | Procedures for a kind of work, followed by every session; each with tests, its versions, and Improve |
-| Agents | Specialist roles |
 | Pictures | Pictures and videos made by a paid maker, with the price before and the month's limit |
 | Rules | What it may change by itself, reminders, what is kept, tools, what it may read and run, instructions, usage, tokens, pause |
+| Skills | Procedures for a kind of work, followed by every session; each with tests, its versions, and Improve |
+| Agents | Specialist roles |
 | MCP & plugins | Claude Code's MCP servers and plugins in a project: source, on or off and where, reachable, a switch |
+| Connect | How to connect an assistant, and whether one is connected |
 | Sessions | One per conversation of an assistant, with its timeline and its review |
 | Activity | Every call of every session, filterable |
-| Connect | How to connect an assistant, and whether one is connected |
+| Recycle bin | Notes and tasks deleted in the last 30 days, each with why it went and who deleted it; Restore |
 
 Start here gets a card "Use it with an AI assistant" leading to Connect. On a phone (680 px and
 narrower) the pages are one menu, grouped and counted as the list is, like the panels above.
@@ -116,7 +117,7 @@ numbers already kept: the model does not run for it.
   Notes first. The store is copied once a day (the last 7 kept), and Conduit can open at login so
   an assistant can always reach it.
 - Needs a look: a task overdue, urgent and untouched for 3 days (high: 7), or in progress with
-  where it stands not written for 7 days. Shown in Overview and on the task (Still on it, Done,
+  where it stands not written for 7 days. Shown in Overview, under What to do first, and on the task (Still on it, Done,
   Won't do); the assistant asks about it once a session; once a day (from 9:00) a notification
   names them (Rules → Reminders). "Still on it" puts it off for 3 days.
 - Status: open, in progress, blocked (with a reason: the assistant's is refused without one), done,
@@ -355,6 +356,9 @@ a video at 1080p or 4K can only be fetched from its storage, so that copy is del
 
 ## Overview
 
+- What to do first: one ranked list with the reason of each line (`src/ai/panel/today.ts`):
+  what an assistant stands still for, here and in other apps (`waits.rs`), red pipelines, what is
+  late, due and waiting in the inbox, then work under way.
 - Live status, computed: tasks in progress, blocked (and why), overdue, waiting in the Inbox, due
   soon, done this week, sessions connected, whether the assistant is paused, usage above its line.
   Each number opens its page on what it counts (Tasks filtered on in progress, blocked, overdue or

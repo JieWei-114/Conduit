@@ -658,7 +658,7 @@ describe('Picking up where a session left off', () => {
       await t.close();
     }
     await nav('Overview');
-    const look = panel().getByRole('region', { name: 'Needs a look' });
+    const look = panel().getByRole('region', { name: 'What to do first' });
     await look.getByText('Renew the UAT certificate').waitFor();
     await look.locator('li', { hasText: 'Renew the UAT certificate' }).getByRole('button', { name: 'Open', exact: true }).click();
     await detail().getByText(/Needs a look: overdue since 2020-01-01/).waitFor();
@@ -1332,14 +1332,28 @@ describe('Sessions, activity and connecting', () => {
     await showing('done_week');
     // still on it: out of the red card and list until that day
     await nav('Overview');
-    const look = panel().getByRole('region', { name: 'Needs a look' }).locator('li', { hasText: 'Renew the certificate' });
+    const look = panel().getByRole('region', { name: 'What to do first' }).locator('li', { hasText: 'Renew the certificate' });
     await look.getByRole('button', { name: 'Still on it' }).click();
     await page.waitForFunction((was) => [...document.querySelectorAll('.ov-card')].find((x) => x.textContent.includes('Overdue'))?.querySelector('.ov-n')?.textContent === String(was - 1), n);
     // each task once on the page, whatever headings it would fit
     const refs = await panel().locator('.ov-line .ref-no').allTextContents();
     assert.equal(new Set(refs).size, refs.length, refs.join(' '));
-    assert.equal(await panel().getByRole('region', { name: 'Overdue' }).locator('li', { hasText: 'Renew the certificate' }).count(), 0);
+    assert.equal(await panel().getByRole('region', { name: 'What to do first' }).locator('li', { hasText: 'Renew the certificate' }).count(), 0);
     await c.api(`/api/ai-panel/tasks/${late.id}`, { method: 'DELETE' });
+  });
+
+  it('lists what waits in another app, for as long as it says so', async () => {
+    const tok = (await c.api('/api/ai-panel/rules/tokens', { method: 'POST', body: { name: 'another app' } })).json.value.token;
+    const say = (items, token) => fetch(`${c.base}/api/ai/waits`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ app: 'com.example.app', name: 'Example', items }) });
+    const item = { id: 'a1', title: 'Run pnpm test?', about: 'Codex in shop-api', at: Date.now() };
+    assert.equal((await say([item], 'not-a-token')).status, 401);
+    assert.ok((await say([item], await c.token())).status >= 400, 'not with the token every client holds');
+    assert.equal((await say([item], tok)).status, 200);
+    await nav('Overview');
+    const first = panel().getByRole('region', { name: 'What to do first' });
+    await first.getByText('Run pnpm test?').waitFor();
+    await say([], tok);
+    await first.getByText('Run pnpm test?').waitFor({ state: 'detached' });
   });
 
   it('sums it up on the overview, on a phone too', async () => {
@@ -1353,7 +1367,7 @@ describe('Sessions, activity and connecting', () => {
     const menu = panel().getByRole('combobox', { name: 'AI page' });
     await menu.waitFor();
     assert.equal(await panel().getByRole('navigation', { name: 'AI panel' }).isVisible(), false);
-    assert.deepEqual(await menu.locator('optgroup').evaluateAll((gs) => gs.map((g) => g.label)), ['Work', 'How it works', 'What it did']);
+    assert.deepEqual(await menu.locator('optgroup').evaluateAll((gs) => gs.map((g) => g.label)), ['Work', 'Library', 'How it works', 'History']);
     for (const p of ['Overview', 'Inbox', 'Tasks', 'Notes', 'Skills', 'Agents', 'Rules', 'Sessions', 'Activity', 'Connect']) {
       await nav(p);
       const wide = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);

@@ -48,6 +48,18 @@ function ghState(r) {
   if (age < 4000) return { status: 'in_progress', conclusion: null, ...moved };
   return { status: 'completed', conclusion: r.fails && !again ? 'failure' : 'success', ...moved };
 }
+/** Another project, one the user keeps an eye on: its last run, and an open issue. */
+const eyed = { id: 1, red: true };
+function ghEyed(path, json) {
+  const run = { ...ghRun(eyed.id), name: 'Tests', workflow_id: 9, run_number: eyed.id, display_title: 'Fix the parser', event: 'push', status: 'completed', conclusion: eyed.red ? 'failure' : 'success' };
+  const step = { name: 'pnpm test', number: 1, status: 'completed', conclusion: run.conclusion };
+  if (path === '') return json({ default_branch: 'main' });
+  if (path === '/actions/runs') return json({ workflow_runs: eyed.again ? [{ ...run, status: 'in_progress', conclusion: null }, { ...run, id: 0, conclusion: 'success' }] : [run] });
+  if (path === `/actions/runs/${run.id}`) return json(run);
+  if (path === `/actions/runs/${run.id}/jobs`) return json({ jobs: [{ id: 90, name: 'unit', status: 'completed', conclusion: run.conclusion, steps: [step] }] });
+  if (path === '/issues') return json([{ number: 5, title: 'It cannot open a big file', html_url: 'https://github.com/o/eyed/issues/5', created_at: run.created_at }]);
+  return json({ message: 'Not Found' }, 404);
+}
 let blobBase = '';
 const github = createServer((req, res) => {
   gh.seenAuth.push(req.headers.authorization ?? '');
@@ -62,6 +74,7 @@ const github = createServer((req, res) => {
     res.end(JSON.stringify(v));
   };
   const p = url.pathname;
+  if (p.startsWith('/repos/o/eyed')) return ghEyed(p.slice('/repos/o/eyed'.length), json);
   if (p === '/repos/o/r') return json({ default_branch: 'main' });
   if (p === '/repos/o/r/branches') return json([{ name: 'main' }, { name: 'release' }]);
   if (p === '/repos/o/r/actions/workflows') return json({ workflows: [{ id: 7, name: 'Deploy', path: '.github/workflows/deploy.yml', state: 'active' }] });
@@ -244,6 +257,7 @@ before(async () => {
     'conduit.deploy.ci.v1': [
       { name: 'gh', provider: 'github', url: ghUrl, token: 'GH-TOKEN-SECRET', user: '', project: 'o/r', then: '', aiRead: true },
       { name: 'gh-bad', provider: 'github', url: ghUrl, token: 'GH-BAD-SECRET-TOKEN', user: '', project: 'o/r', then: '', aiRead: true },
+      { name: 'eyed', provider: 'github', url: ghUrl, token: 'GH-TOKEN-SECRET', user: '', project: 'o/eyed', then: '' },
       { name: 'gl', provider: 'gitlab', url: glUrl, token: 'GL-TOKEN', user: '', project: 'group/app', then: '' },
       { name: 'gl-ai', provider: 'gitlab', url: glUrl, token: 'GL-TOKEN', user: '', project: 'group/app', then: '', aiRead: true },
       { name: 'jk', provider: 'jenkins', url: jkUrl, token: 'JK-TOKEN', user: 'jie', project: '', then: '' },
@@ -317,6 +331,42 @@ describe('Pipelines', () => {
     assert.notEqual(await page.title(), 'PWNED');
     assert.equal(await page.locator('img[src="x"]').count(), 0);
     await shot(page, 'conduit-e2e-deploy-ci', { fullPage: true });
+  });
+
+  it('keeps an eye on the one ticked: red opens one task with the reason, green closes it', async () => {
+    const tasks = async () => (await c.api('/api/ai-panel/tasks?q=CI%20is%20red&status=all')).json.value;
+    const look = () => c.api('/api/deploy/ci/look', { method: 'POST', body: {} });
+    await connectCi('eyed');
+    await panel().getByLabel('Keep an eye on it').check();
+    await shows(panel().getByText(/Red now: Tests/), panel().locator('.left'), 15000);
+    const [task, ...more] = await tasks();
+    assert.equal(more.length, 0);
+    assert.equal(task.title, 'CI is red: Tests (eyed)');
+    const whole = JSON.stringify((await c.api(`/api/ai-panel/tasks/${task.id}`)).json.value);
+    assert.match(whole, /unit: failed at .{1,3}pnpm test/);
+    assert.doesNotMatch(whole, /exit 1|Fix the parser|registry\.example/, 'the log and the commit stay out: the assistant may not read this source');
+    // looked at again, and red once more: the same task
+    await look();
+    eyed.id = 2;
+    await look();
+    assert.equal((await tasks()).length, 1);
+    // started again, with an older green one under it: it stands as it stood
+    eyed.again = true;
+    await look();
+    assert.equal((await tasks())[0].status, 'open', 'a run still going is no green one');
+    eyed.again = false;
+    // on the Overview: the task once, and the project's open issue
+    await page.getByRole('tab', { name: /^AI/ }).first().click();
+    const first = page.getByRole('region', { name: 'What to do first' });
+    const red = first.locator('li', { hasText: 'CI is red: Tests' }).filter({ hasText: 'eyed' });
+    await red.waitFor();
+    await first.getByText('It cannot open a big file').waitFor();
+    Object.assign(eyed, { id: 3, red: false });
+    await look();
+    await red.waitFor({ state: 'detached' });
+    assert.equal((await tasks())[0].status, 'done');
+    await page.getByRole('tab', { name: 'Deploy', exact: true }).click();
+    await connectCi('gh');
   });
 
   it('reports a run that started as started, even when finding it fails', async () => {

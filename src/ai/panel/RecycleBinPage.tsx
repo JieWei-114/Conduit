@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { call, NOTE_KINDS, openAiPage, STATUSES, when, type Binned } from './api';
-import { Blank, ErrorLine, Markdown, useLoad } from './ui';
+import { PageTitle, Blank, ErrorLine, Markdown, useLoad } from './ui';
 
 const DAY = 86_400_000;
 
@@ -41,7 +41,7 @@ export default function RecycleBinPage() {
     <div className="ai-page">
       <div className="ai-page-head">
         <div>
-          <h2>Recycle bin</h2>
+          <PageTitle>Recycle bin</PageTitle>
           <div className="hint m-0">Notes and tasks deleted in the last 30 days, each with why it went. Restore puts one back with its number.</div>
         </div>
         {all.length > 0 && (

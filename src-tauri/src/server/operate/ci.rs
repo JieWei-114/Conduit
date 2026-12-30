@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use axum::{routing::post, Json, Router};
 use base64::Engine;
 use reqwest::{header::HeaderMap, Method, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use yaml_rust2::{Yaml, YamlLoader};
 
@@ -43,13 +43,14 @@ pub fn routes() -> Router {
         .route("/trigger", post(trigger_route))
         .route("/cancel", post(cancel_route))
         .route("/rerun", post(rerun_route))
+        .route("/look", post(look_route))
 }
 
 // ---------- a provider ----------
 
 /// Where the pipelines are: which provider, its address, the token, and the project (GitHub's
 /// `owner/repo`, GitLab's path or id; Jenkins has none).
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct Source {
     pub provider: String,
     #[serde(default)]
@@ -575,12 +576,30 @@ pub async fn pipelines(src: &Source) -> Result<Vec<Value>, String> {
         _ => {
             let tree = "jobs[name,_class,jobs[name,_class,jobs[name,_class]]]";
             let v = get_json(src, &format!("{}/api/json?tree={}", src.base(), enc(tree))).await?;
+            let side = jenkins_side_branches(&v, "");
             Ok(jenkins_jobs(&v, "")
                 .into_iter()
-                .map(|p| json!({ "id": p, "name": p }))
+                .map(|p| json!({ "id": p, "name": p, "side": side.contains(&p) }))
                 .collect())
         }
     }
+}
+
+/// The branches and pull requests of its multibranch projects, but for the main one: each is a job
+/// of its own there.
+fn jenkins_side_branches(v: &Value, prefix: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for j in v["jobs"].as_array().into_iter().flatten() {
+        let name = j["name"].as_str().unwrap_or_default();
+        let path = if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
+        if j["_class"].as_str().unwrap_or_default().contains("MultiBranch") {
+            let main = |b: &String| ["main", "master", "trunk"].iter().any(|m| *b == format!("{path}/{m}"));
+            out.extend(jenkins_jobs(j, &path).into_iter().filter(|b| !main(b)));
+        } else {
+            out.extend(jenkins_side_branches(j, &path));
+        }
+    }
+    out
 }
 
 /// Jenkins' buildable jobs as paths (`folder/sub/job`): what holds jobs (a folder, a multibranch
@@ -888,6 +907,108 @@ pub async fn runs(src: &Source, pipeline: &str) -> Result<Vec<Value>, String> {
                 .collect())
         }
     }
+}
+
+/// A run that ended well or badly: one still going, cancelled or skipped says nothing yet.
+fn has_ended(run: &Value) -> bool {
+    matches!(run["status"].as_str(), Some("success" | "failed"))
+}
+
+/// The last finished run of each pipeline on the default branch (a red pull request is its
+/// author's to see): `{ pipeline, name, run, newer }`, `newer` the ids of the runs after it, which
+/// say nothing yet: a run started again keeps its id and its place, and the one before it is not
+/// the last while it runs, nor when it was cancelled. And what could not be read.
+pub async fn heads(src: &Source) -> Result<(Vec<Value>, Option<String>), String> {
+    src.check()?;
+    let mut out: Vec<Value> = Vec::new();
+    let mut problem = None;
+    match src.provider.as_str() {
+        "github" => {
+            let repo = get_json(src, &src.github_repo()).await?;
+            let branch = enc(repo["default_branch"].as_str().unwrap_or("main"));
+            let url = format!("{}/actions/runs?per_page=100&branch={branch}", src.github_repo());
+            let v = get_json(src, &url).await?;
+            // one switched off or deleted stays as it last ended for good
+            let off: Vec<Value> = pipelines(src)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter(|w| w["state"].as_str().is_some_and(|s| s != "active"))
+                .map(|w| w["id"].clone())
+                .collect();
+            out = github_heads(&v, &off);
+        }
+        "gitlab" => {
+            let project = get_json(src, &src.gitlab_project()).await?;
+            let branch = enc(project["default_branch"].as_str().unwrap_or("main"));
+            let url = format!("{}/pipelines?per_page={RUNS_SHOWN}&ref={branch}", src.gitlab_project());
+            let v = get_json(src, &url).await?;
+            let all: Vec<Value> = v.as_array().into_iter().flatten().map(gitlab_run).collect();
+            out.extend(head(&json!("project"), &json!(src.project.trim()), &all));
+        }
+        _ => {
+            for p in pipelines(src).await?.iter().filter(|p| p["side"] != true).take(JENKINS_JOBS_FOLLOWED) {
+                let id = p["id"].as_str().unwrap_or_default();
+                match runs(src, id).await {
+                    Ok(all) => out.extend(head(&p["id"], &p["name"], &all)),
+                    // the others are looked at all the same
+                    Err(e) => problem = Some(format!("{id}: {e}")),
+                }
+            }
+        }
+    }
+    Ok((out, problem))
+}
+
+/// Of one pipeline's runs, the latest first.
+fn head(pipeline: &Value, name: &Value, runs: &[Value]) -> Option<Value> {
+    let run = runs.iter().find(|r| has_ended(r))?;
+    let newer: Vec<&Value> = runs.iter().take_while(|r| !has_ended(r)).map(|r| &r["id"]).collect();
+    Some(json!({ "pipeline": pipeline, "name": name, "run": run, "newer": newer }))
+}
+
+/// What runs for the branch itself. A pull request from a fork whose branch has the same name comes
+/// in the same list, and so does what GitHub runs for its own ends (Dependabot).
+const BRANCH_EVENTS: &[&str] = &["push", "schedule", "workflow_dispatch", "repository_dispatch", "workflow_run", "merge_group"];
+
+fn github_heads(listed: &Value, off: &[Value]) -> Vec<Value> {
+    let mut of: Vec<(Value, Value, Vec<Value>)> = Vec::new();
+    for r in listed["workflow_runs"].as_array().into_iter().flatten() {
+        let pipeline = s(&r["workflow_id"]);
+        if !r["event"].as_str().is_some_and(|e| BRANCH_EVENTS.contains(&e)) || off.contains(&pipeline) {
+            continue;
+        }
+        match of.iter_mut().find(|(p, ..)| *p == pipeline) {
+            Some((.., runs)) => runs.push(github_run(r)),
+            None => of.push((pipeline, r["name"].clone(), vec![github_run(r)])),
+        }
+    }
+    of.iter().filter_map(|(pipeline, name, runs)| head(pipeline, name, runs)).collect()
+}
+
+/// Each job of a Jenkins is asked for on its own: not hundreds at every look.
+const JENKINS_JOBS_FOLLOWED: usize = 20;
+
+/// The project's open issues, the latest first. Jenkins has none.
+pub async fn issues(src: &Source) -> Result<Vec<Value>, String> {
+    src.check()?;
+    let (url, number, link) = match src.provider.as_str() {
+        "github" => (format!("{}/issues?state=open&per_page=30", src.github_repo()), "number", "html_url"),
+        "gitlab" => (format!("{}/issues?state=opened&per_page=30", src.gitlab_project()), "iid", "web_url"),
+        _ => return Ok(vec![]),
+    };
+    let v = get_json(src, &url).await?;
+    Ok(v.as_array()
+        .into_iter()
+        .flatten()
+        // GitHub lists pull requests among them
+        .filter(|i| i["pull_request"].is_null())
+        .map(|i| json!({ "number": i[number], "title": i["title"], "url": i[link], "at": i["created_at"] }))
+        .collect())
+}
+
+async fn look_route() -> Json<Value> {
+    reply(super::ci_guard::look().await.map(|()| json!({ "sources": super::ci_guard::now() })))
 }
 
 // ---------- one run ----------
@@ -1693,6 +1814,27 @@ mod tests {
     }
 
     #[test]
+    fn the_last_run_of_a_branch_is_not_a_forks_and_a_cancelled_one_hides_no_newer() {
+        let run = |id: u64, workflow: u64, event: &str, ended: &str| {
+            json!({ "id": id, "workflow_id": workflow, "name": format!("w{workflow}"), "event": event, "status": "completed", "conclusion": ended })
+        };
+        let listed = json!({ "workflow_runs": [
+            run(9, 1, "pull_request_target", "failure"),
+            run(8, 1, "push", "cancelled"),
+            run(7, 1, "push", "success"),
+            run(6, 1, "push", "cancelled"),
+            run(5, 2, "push", "failure"),
+            run(4, 3, "dynamic", "failure"),
+        ] });
+
+        let heads = github_heads(&listed, &["2".into()]);
+
+        assert_eq!(heads.len(), 1, "one switched off and one of GitHub's own are left out: {heads:?}");
+        assert_eq!(heads[0]["run"]["id"], "7");
+        assert_eq!(heads[0]["newer"], json!(["8"]), "6 is older: it holds nothing back");
+    }
+
+    #[test]
     fn a_workflows_inputs_of_every_kind_and_every_way_of_writing_on() {
         let wf = r#"
 name: deploy
@@ -1766,12 +1908,14 @@ on:
                 { "name": "deploy", "_class": "org.jenkinsci.plugins.workflow.job.WorkflowJob" },
                 { "name": "svc", "_class": "org.jenkinsci.plugins.workflow.multibranch.WorkflowMultiBranchProject", "jobs": [
                     { "name": "main", "_class": "org.jenkinsci.plugins.workflow.job.WorkflowJob" },
+                    { "name": "PR-7", "_class": "org.jenkinsci.plugins.workflow.job.WorkflowJob" },
                 ] },
             ] },
         ] });
+        assert_eq!(jenkins_side_branches(&tree, ""), ["team/svc/PR-7"]);
         assert_eq!(
             jenkins_jobs(&tree, ""),
-            ["build", "team/deploy", "team/svc/main"]
+            ["build", "team/deploy", "team/svc/main", "team/svc/PR-7"]
         );
         assert_eq!(
             jenkins_job(

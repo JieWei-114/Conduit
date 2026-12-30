@@ -1625,7 +1625,6 @@ export default function WsPanel() {
             )}
             {msgs.length === 0 && connState !== 'live' && (
               <Empty
-                icon="⇅"
                 title="No messages yet"
                 hint={
                   sse ? (
@@ -1648,7 +1647,6 @@ export default function WsPanel() {
             )}
             {msgs.length === 0 && connState === 'live' && (
               <Empty
-                icon="⇅"
                 title="No messages yet"
                 hint={
                   sse ? (

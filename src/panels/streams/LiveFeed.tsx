@@ -76,7 +76,7 @@ export function LiveFeed<R extends object>({
   notes?: ReactNode;
   onClear: () => void;
 }) {
-  if (entries.length === 0) return <Empty className="mt-3" icon="⇣" title={`No ${noun}s yet`} hint={emptyHint} />;
+  if (entries.length === 0) return <Empty className="mt-3" title={`No ${noun}s yet`} hint={emptyHint} />;
   const filtering = !!filter.trim();
   const shown = filterFeed(entries, filter, match);
   const count = entries.filter(isFeedRecord).length;

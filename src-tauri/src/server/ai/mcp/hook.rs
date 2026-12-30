@@ -55,6 +55,19 @@ pub fn file_routes() -> Router {
     panel::sources::chat_routes().layer(middleware::from_fn(may)).layer(middleware::from_fn(super::auth::require_token))
 }
 
+/// What waits for the user in another app (`/api/ai/waits`, see `panel::waits`): with a token the
+/// user made for it, never the one every assistant has.
+pub fn wait_routes() -> Router {
+    async fn may(Extension(who): Extension<panel::rules::TokenIdentity>, request: Request, next: middleware::Next) -> Response {
+        if who.token_id.is_none() {
+            let why = "an app says what waits with a token of its own: make one in Conduit (AI, Rules, Tokens)";
+            return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": why }))).into_response();
+        }
+        next.run(request).await
+    }
+    panel::waits::said_routes().layer(middleware::from_fn(may)).layer(middleware::from_fn(super::auth::require_token))
+}
+
 /// The file Conduit's hook helper reads to find the running Conduit: its port, and the hook token
 /// (made once, kept across starts). Beside the settings, owner-only.
 pub const HOOK_FILE: &str = "conduit-hook.json";

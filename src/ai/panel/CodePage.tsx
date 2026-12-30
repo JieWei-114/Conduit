@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { callCode, type CodeDef, type CodeFolder } from './api';
-import { Blank, ErrorLine, useLoad } from './ui';
+import { PageTitle, Blank, ErrorLine, useLoad } from './ui';
 
 /** The user's code as a map: what is defined where, what uses it, what it uses. Made on this Mac
  *  from the folders added here, with no AI. */
@@ -34,6 +34,7 @@ export default function CodePage() {
 
   return (
     <div className="code-page">
+        <PageTitle>Code</PageTitle>
       <form
         className="ask-bar"
         onSubmit={(e) => {

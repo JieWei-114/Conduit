@@ -1789,7 +1789,6 @@ export default function HttpPanel() {
               ) : (
                 !busy && (
                   <Empty
-                    icon="↗"
                     title="No response yet"
                     hint={
                       <>
@@ -1810,7 +1809,6 @@ export default function HttpPanel() {
 
           {tab === 'history' && hist.length === 0 && (
             <Empty
-              icon="↺"
               title="No requests yet"
               hint={
                 <>

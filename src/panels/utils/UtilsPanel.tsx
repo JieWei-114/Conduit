@@ -1,3 +1,4 @@
+import { Here, Icon, toneOf } from '../../components/Icon';
 import { onOpenItem } from '../../lib/nav';
 import { MAX_RANDOM, opensslFor, randomText, sizeProblem, type RandomFormat } from './random';
 import { useEffect, useState } from 'react';
@@ -117,6 +118,11 @@ const NAV: { id: Tool; label: string; desc: string; group?: string }[] = [
   { id: 'uuid', group: 'Generate', label: 'UUID v4', desc: 'Generate throwaway random UUIDs for test data and fixtures.' },
   { id: 'random', label: 'Random', desc: 'Random secrets and keys as openssl rand makes them (hex, Base64), or passwords.' },
 ];
+
+const TONE: Record<string, string | undefined> = {};
+let group = '';
+for (const n of NAV) TONE[n.id] = toneOf((group = n.group ?? group));
+const HERE = Object.fromEntries(NAV.map((n) => [n.id, { icon: n.id, tone: TONE[n.id] }]));
 
 export default function UtilsPanel() {
   // the tool last used comes back when the panel opens again
@@ -249,11 +255,13 @@ export default function UtilsPanel() {
             aria-pressed={sel === n.id}
             onClick={() => setSel(n.id)}
           >
+            <Icon name={n.id} tone={TONE[n.id]} />
             {n.label}
           </button>,
         ])}
       </div>
 
+      <Here.Provider value={HERE[sel]}>
       <div className="navcontent">
         <div className="navcontent-inner">
         {/* kept while another tool is shown: a recipe the assistant prepared waits here */}
@@ -270,7 +278,7 @@ export default function UtilsPanel() {
             {title('jwt')}
             <textarea rows={4} className="mono" value={jwtIn} spellCheck={false} aria-label="JWT" placeholder="eyJhbGciOi…  (Bearer and Authorization: are dropped)" onChange={(e) => setJwtIn(e.target.value)} />
             {!jwt ? (
-              <Empty icon="⚿" title="No token yet" hint="Paste a JWT above, alone or as a whole Authorization header. It is decoded in this window and never sent anywhere." />
+              <Empty title="No token yet" hint="Paste a JWT above, alone or as a whole Authorization header. It is decoded in this window and never sent anywhere." />
             ) : 'error' in jwt ? (
               <div className="error">{jwt.error}</div>
             ) : (
@@ -346,7 +354,7 @@ export default function UtilsPanel() {
                 <CopyOut soft {...safe(() => unb64utf8(b64in), b64in)} />
               </>
             ) : (
-              <Empty icon="⇄" title="No input yet" hint="Paste text or a Base64 string above. Both directions are computed as you type." />
+              <Empty title="No input yet" hint="Paste text or a Base64 string above. Both directions are computed as you type." />
             )}
           </>
         )}
@@ -364,7 +372,7 @@ export default function UtilsPanel() {
                 <CopyOut {...safe(() => fromHex(hexin), hexin)} />
               </>
             ) : (
-              <Empty icon="⇄" title="No input yet" hint="Type text to see its bytes, or paste hex bytes to read them back as text." />
+              <Empty title="No input yet" hint="Type text to see its bytes, or paste hex bytes to read them back as text." />
             )}
           </>
         )}
@@ -382,7 +390,7 @@ export default function UtilsPanel() {
                 <CopyOut {...safe(() => utf8Guard(() => decodeURIComponent(urlin)), urlin)} />
               </>
             ) : (
-              <Empty icon="⇄" title="No input yet" hint="Paste a raw value or an already-encoded one. Both directions are computed as you type." />
+              <Empty title="No input yet" hint="Paste a raw value or an already-encoded one. Both directions are computed as you type." />
             )}
           </>
         )}
@@ -399,7 +407,7 @@ export default function UtilsPanel() {
                 <CopyOut {...safe(() => formatJson(jsonin, 0), jsonin)} />
               </>
             ) : (
-              <Empty icon="{ }" title="No JSON yet" hint="Paste a JSON object or array above to get an indented and a one-line version." />
+              <Empty title="No JSON yet" hint="Paste a JSON object or array above to get an indented and a one-line version." />
             )}
           </>
         )}
@@ -441,7 +449,6 @@ export default function UtilsPanel() {
               </div>
             ) : (
               <Empty
-                icon="⏱"
                 title="No timestamp yet"
                 hint={<>Enter a Unix timestamp such as 1700000000 or an ISO date, or press <kbd>Now (s)</kbd> to start from the current time.</>}
               />
@@ -501,7 +508,7 @@ export default function UtilsPanel() {
                 </div>
               )
             ) : (
-              <Empty icon="⏲" title="No expression yet" hint="Enter a cron expression above to check it, read back the schedule it describes and see when it runs next." />
+              <Empty title="No expression yet" hint="Enter a cron expression above to check it, read back the schedule it describes and see when it runs next." />
             )}
           </>
         )}
@@ -569,7 +576,7 @@ export default function UtilsPanel() {
                 <CopyOut value={randoms.join('\n')} />
               </div>
             ) : (
-              <Empty icon="⌗" title="Nothing generated yet" hint={<>Pick a format and a size, then press <kbd>Generate</kbd>. The last 20 are kept until you leave, so you can copy them as a block.</>} />
+              <Empty title="Nothing generated yet" hint={<>Pick a format and a size, then press <kbd>Generate</kbd>. The last 20 are kept until you leave, so you can copy them as a block.</>} />
             )}
           </>
         )}
@@ -596,13 +603,14 @@ export default function UtilsPanel() {
                 <CopyOut value={uuids.join('\n')} />
               </div>
             ) : (
-              <Empty icon="⌗" title="No UUIDs yet" hint={<>Press <kbd>Generate</kbd> for a fresh v4 UUID. The last 20 are kept so you can copy them as a block.</>} />
+              <Empty title="No UUIDs yet" hint={<>Press <kbd>Generate</kbd> for a fresh v4 UUID. The last 20 are kept so you can copy them as a block.</>} />
             )}
           </>
         )}
         </PanelBoundary>
         </div>
       </div>
+      </Here.Provider>
     </div>
   );
 }

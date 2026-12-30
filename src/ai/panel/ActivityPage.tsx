@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { call, type Call, type Session, type ToolInfo, type Topic } from './api';
 import { CallList } from './SessionsPage';
-import { ErrorLine, useLoad } from './ui';
+import { PageTitle, ErrorLine, useLoad } from './ui';
 
 /** Every call of every session on one timeline, filtered; older ones a page at a time. */
 export default function ActivityPage() {
@@ -52,7 +52,7 @@ export default function ActivityPage() {
     <div className="ai-page">
       <div className="ai-page-head">
         <div>
-          <h2>Activity</h2>
+          <PageTitle>Activity</PageTitle>
           <div className="hint m-0">Every call the AI assistant made, newest first: what it sent, and what it was given back (as masked as it saw it).</div>
         </div>
       </div>

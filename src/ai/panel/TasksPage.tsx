@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
-import { DateField, MarkdownField, RefChip, useDraft, useLoad } from './ui';
+import { PageTitle, DateField, MarkdownField, RefChip, useDraft, useLoad } from './ui';
 import { openNotesOf } from './NotesPage';
 import { TopicTools } from './TopicTools';
 import { goTo } from '../../lib/nav';
@@ -174,6 +174,7 @@ export default function TasksPage({ focus, show }: { focus?: string | null; show
   return (
     <div className={`tasks ${current || selected ? 'tasks-has-detail' : ''}`}>
       <div className="tasks-list">
+        <PageTitle>Tasks</PageTitle>
         <input className="tasks-search" aria-label="Find tasks" placeholder="Find tasks…" value={q} spellCheck={false} onChange={(e) => setQ(e.target.value)} />
         <div className="tasks-bar">
           <select aria-label="Show" value={view.show} onChange={(e) => keepView({ ...view, show: e.target.value as Show })}>

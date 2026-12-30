@@ -5,7 +5,7 @@ import { LineChart } from '../../components/LineChart';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { plural } from '../../lib/text';
 import { call, size, when, type Agent, type ToolInfo, type Topic } from './api';
-import { ErrorLine, MarkdownField, useDraft, useLoad, useResetWhenGone } from './ui';
+import { PageTitle, ErrorLine, MarkdownField, useDraft, useLoad, useResetWhenGone } from './ui';
 
 /** Where each panel keeps its saved items, and what lets the assistant use one. */
 const GRANTS: { key: string; panel: string; flag: 'aiRead' | 'aiRun' }[] = [
@@ -81,7 +81,7 @@ export default function RulesPage() {
     <div className="ai-page rules">
       <div className="ai-page-head">
         <div>
-          <h2>Rules</h2>
+          <PageTitle>Rules</PageTitle>
           <div className="hint m-0">How the AI assistant works through Conduit: what it may do by itself, what it is told, and how much it does.</div>
         </div>
       </div>

@@ -36,7 +36,7 @@ function keep(key: string, v: unknown) {
     /* kept in memory only */
   }
 }
-const flush = () => void (window as unknown as { __conduitFlush?: () => Promise<void> }).__conduitFlush?.();
+const flush = async () => (window as unknown as { __conduitFlush?: () => Promise<void> }).__conduitFlush?.();
 
 /** How long ago, short: "40s", "5m", "3h", "2d". */
 function ago(iso?: string | null, now = Date.now()): string {
@@ -445,7 +445,7 @@ const KubeSide = {
               confirm.disarm();
               persist(s.saved.filter((x) => x.name !== s.picked));
               kube.set((x) => ({ ...x, picked: '' }));
-              flush();
+              void flush();
             }}
             onBlur={confirm.disarm}
             onMouseLeave={confirm.disarm}
@@ -1012,6 +1012,8 @@ interface CiSource {
 interface SavedCi extends CiSource {
   name: string;
   aiRead?: boolean;
+  /** looked at every quarter of an hour; a red pipeline opens a task */
+  watch?: boolean;
 }
 
 interface Pipeline {
@@ -1092,6 +1094,29 @@ type CiConfirm = CiAction & {
   /** what may be wrong but can still be confirmed (an input the pipeline does not declare) */
   caution?: string;
 };
+
+/** Whether a saved source is looked at by itself, and how it stood at the last look. */
+function EyeToggle({ name, checked, onChange }: { name: string; checked: boolean; onChange: (on: boolean) => Promise<void> }) {
+  const [said, setSaid] = useState('');
+  const look = async () => {
+    setSaid('Looking…');
+    const r = await post('/api/deploy/ci/look', {});
+    const seen = (r.sources as { source: string; problem: string | null; heads: { name: string; red: boolean }[] }[] | undefined)?.find((x) => x.source === name);
+    const red = seen?.heads.filter((h) => h.red).map((h) => h.name) ?? [];
+    setSaid(!r.ok ? r.error : !seen ? '' : seen.problem ? `Could not be read: ${seen.problem}` : red.length ? `Red now: ${red.join(', ')}. The reason is in a task (AI, Tasks).` : seen.heads.length ? 'All green now.' : 'No finished run on the default branch yet.');
+  };
+  return (
+    <div className="ai-read">
+      <label className="check">
+        <input type="checkbox" checked={checked} onChange={(e) => void onChange(e.target.checked).then(look)} />
+        Keep an eye on it
+      </label>
+      <div className="hint" role="status">
+        {said || 'Looks every 15 minutes while Conduit is open. When the default branch turns red, it opens a task with the job and step that failed (and the end of its log, if AI can read is ticked) and tells you once.'}
+      </div>
+    </div>
+  );
+}
 
 interface CiState {
   saved: SavedCi[];
@@ -1382,7 +1407,7 @@ const CiSide = {
       const old = s.saved.find((x) => x.name === name);
       const strip = (c: CiSource) => JSON.stringify([c.provider, c.url.trim(), c.token, c.user.trim(), c.project.trim(), c.then]);
       const same = old && strip(old) === strip(f);
-      persist([...s.saved.filter((x) => x.name !== name), { name, ...f, aiRead: same ? old.aiRead : undefined }].sort((a, b) => a.name.localeCompare(b.name)));
+      persist([...s.saved.filter((x) => x.name !== name), { name, ...f, aiRead: same ? old.aiRead : undefined, watch: same ? old.watch : undefined }].sort((a, b) => a.name.localeCompare(b.name)));
       ci.set((x) => ({ ...x, picked: name }));
       setReplacing('');
       return `Saved "${name}"`;
@@ -1422,7 +1447,7 @@ const CiSide = {
               confirm.disarm();
               persist(s.saved.filter((x) => x.name !== s.picked));
               ci.set((x) => ({ ...x, picked: '' }));
-              flush();
+              void flush();
             }}
             onBlur={confirm.disarm}
             onMouseLeave={confirm.disarm}
@@ -1440,6 +1465,17 @@ const CiSide = {
                 ? `The assistant may read "${current.name}" (its runs, jobs and logs, secrets masked), wait for a run to end, and prepare a run, cancel or re-run for you to confirm.`
                 : 'The assistant cannot read this source.'
             }
+          />
+        )}
+        {current && (
+          <EyeToggle
+            key={current.name}
+            name={current.name}
+            checked={!!current.watch}
+            onChange={async (on) => {
+              persist(s.saved.map((x) => (x.name === current.name ? { ...x, watch: on } : x)));
+              await flush();
+            }}
           />
         )}
         {flashMsg && <div className="toast">{flashMsg}</div>}

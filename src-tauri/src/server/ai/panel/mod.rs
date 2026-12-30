@@ -21,6 +21,7 @@ pub mod sections;
 pub mod sessions;
 pub mod sources;
 pub mod tasks;
+pub mod waits;
 pub mod web;
 
 use std::convert::Infallible;
@@ -184,6 +185,7 @@ pub fn routes() -> Router {
         .nest("/evolve", evolve::routes())
         .nest("/overview", overview::routes())
         .nest("/bin", recycle::routes())
+        .nest("/waits", waits::routes())
         .nest("/backups", backups::routes())
 }
 

@@ -1,9 +1,10 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useState } from 'react';
 import { diffLines } from '../../lib/lineDiff';
 import { goTo } from '../../lib/nav';
-import { byWord, call, clientName, daysOn, dueOf, isIdle, openAiPage, useMinute, when, type Agent, type Attention, type OpenSession, type Summary, type Topic } from './api';
-import { Blank, ByMark, ErrorLine, Prose, useLoad, useResetWhenGone } from './ui';
+import { byWord, call, clientName, daysOn, isIdle, openAiPage, useMinute, when, type Agent, type Attention, type OpenSession, type Summary, type Topic } from './api';
+import { PageTitle, Blank, ByMark, ErrorLine, Prose, useLoad, useResetWhenGone } from './ui';
 import { AI_TARGET_LABEL, aiNotNow, aiOpen, useAiWaiting } from '../assistant';
+import { today, type CiSeen, type Go, type Row, type Waits } from './today';
 
 interface Item {
   id: string;
@@ -31,6 +32,10 @@ interface Status {
   usage: { above: boolean; now: { calls: number; kb: number }; lines: { calls: number; kb: number } } | null;
   /** per panel: how many are saved, and how many of those the assistant may read */
   readable: Record<string, { saved: number; readable: number }>;
+  /** what waits in other apps on this Mac */
+  waits: Waits[];
+  /** the pipelines kept an eye on */
+  ci: CiSeen[];
 }
 
 /** Who is working, in a few words: each name once with how many share it, the most first, then
@@ -79,17 +84,13 @@ function ReadsNothing({ readable }: { readable: Status['readable'] }) {
 
 /** Where things stand, as of now, and what was written about recent work. */
 export default function OverviewPage() {
-  const status = useLoad(() => call<Status>('GET', '/overview/status'), ['tasks', 'inbox', 'sessions', 'rules', 'activity']);
+  const status = useLoad(() => call<Status>('GET', '/overview/status'), ['tasks', 'inbox', 'sessions', 'rules', 'activity', 'waits', 'ci']);
   const s = status.value;
   const looks = useLoad(() => call<Attention[]>('GET', '/tasks/attention'), ['tasks']);
-  // each task is listed once, under the first heading that has it
-  const seen = new Set((looks.value ?? []).map((a) => a.task.id));
-  const once = (items: Item[]) => {
-    const mine = items.filter((t) => !seen.has(t.id));
-    mine.forEach((t) => seen.add(t.id));
-    return mine;
-  };
-  const lists = s && { overdue: once(s.overdue), dueSoon: once(s.dueSoon), blocked: once(s.blocked), inProgress: once(s.inProgress) };
+  const first = s && (looks.value || looks.error) ? today({ ...s, looks: looks.value ?? [], day: new Date().toLocaleDateString('sv') }) : null;
+  // each task is listed once: what goes on or is blocked, unless it stands in the first list
+  const seen = new Set(first?.map((r) => r.key));
+  const rest = (items: Item[]) => items.filter((t) => !seen.has(t.id));
   // a connection that never made a call (a client's probe beside the one it works in) is not work
   const open: OpenSession[] = (s?.sessions ?? []).filter((x) => x.calls > 0);
   const minute = useMinute();
@@ -106,8 +107,8 @@ export default function OverviewPage() {
     <div className="ai-page">
       <div className="ai-page-head">
         <div>
-          <h2>Overview</h2>
-          <div className="hint m-0">Where things stand now, and the summaries of recent work.</div>
+          <PageTitle>Overview</PageTitle>
+          <div className="hint m-0">What to do first, where things stand, and the summaries of recent work.</div>
         </div>
       </div>
       <ErrorLine error={status.error} />
@@ -140,16 +141,15 @@ export default function OverviewPage() {
           <Card label="Done this week" n={s.doneThisWeek} go="tasks" show="done_week" />
         </div>
       )}
-      <NeedsALook load={looks} />
-      <Prepared />
-      {lists && (
-        <>
-          <TaskList title="Overdue" items={lists.overdue} level="bad" show="overdue" />
-          <TaskList title="Due soon" items={lists.dueSoon} level="warn" show="active" />
-          <TaskList title="In progress" items={lists.inProgress} show="in_progress" />
-          <TaskList title="Blocked" items={lists.blocked} show="blocked" />
-        </>
-      )}
+      <div className="ov-columns">
+        {first && <First rows={first} load={looks} />}
+        <div className="ov-side">
+          <Prepared />
+          {s && <TaskList title="In progress" items={rest(s.inProgress)} show="in_progress" />}
+          {s && <TaskList title="Blocked" items={rest(s.blocked)} show="blocked" />}
+          {!!s?.ci.length && <Pipelines ci={s.ci} />}
+        </div>
+      </div>
       <Summaries />
     </div>
   );
@@ -172,11 +172,10 @@ function Prepared() {
   useMinute();
   if (!waiting.length) return null;
   return (
-    <section className="ov-list ov-prepared" aria-label="Prepared for you to run">
-      <div className="tasks-group-head">
-        <span>Prepared for you to run</span>
-        <span className="faint">{waiting.length}</span>
-      </div>
+    <section className="ov-box ov-list ov-prepared" aria-label="Prepared for you to run">
+      <h3>
+        Prepared for you to run <span className="faint">{waiting.length}</span>
+      </h3>
       <ul>
         {waiting.map((w) => (
           <li key={w.id}>
@@ -206,41 +205,35 @@ function Prepared() {
 /** How many of a list show before the rest is asked for. */
 const FIRST = 5;
 
-/** A task on a line of its own: its number and title, under them what matters about it here, and
- *  what to do with it at the end, in the same place on every line. */
-function TaskLine({ t, about, tone, children }: { t: Pick<Item, 'id' | 'ref' | 'title' | 'topic'>; about?: string | null; tone?: 'bad' | 'warn'; children?: ReactNode }) {
+/** A task on a line of its own: its number and title, and under them what matters about it here. */
+function TaskLine({ t, about }: { t: Item; about?: string | null }) {
   return (
     <li className="ov-line">
       <button type="button" className="ov-line-main" title={t.title} onClick={() => openAiPage('tasks', t.id)}>
-        <span className="ref-no">{t.ref}</span>
-        <span className="ov-line-title">{t.title}</span>
-        <span className="ov-line-about">
-          {about && <span className={tone ? `text-${tone}` : ''}>{about}</span>}
-          {about && t.topic ? ' · ' : ''}
-          {t.topic}
+        <span className="ov-line-title">
+          <span className="ref-no">{t.ref}</span> {t.title}
         </span>
+        <span className="ov-line-about">{[about, t.topic].filter(Boolean).join(' · ')}</span>
       </button>
-      {children && <span className="ov-line-actions">{children}</span>}
     </li>
   );
 }
 
-/** `extra` is the due date on the dated lists, and why it is blocked on the blocked one. */
-function TaskList({ title, items, level, show }: { title: string; items: Item[]; level?: 'bad' | 'warn'; show: string }) {
+/** `extra` is why it is blocked, on the blocked list. */
+function TaskList({ title, items, show }: { title: string; items: Item[]; show: string }) {
   const [all, setAll] = useState(false);
   if (!items.length) return null;
   return (
-    <section className="ov-list" aria-label={title}>
-      <div className="tasks-group-head">
+    <section className="ov-box ov-list" aria-label={title}>
+      <h3>
         <button type="button" className="ov-head" title="Show them in Tasks" onClick={() => openAiPage('tasks', undefined, show)}>
           {title}
         </button>
-      </div>
+      </h3>
       <ul>
-        {(all ? items : items.slice(0, FIRST)).map((t) => {
-          const due = t.extra ? dueOf(t.extra) : null;
-          return <TaskLine key={t.id} t={t} about={due?.text ?? t.extra ?? (t.next && `Next: ${t.next}`)} tone={due ? level : undefined} />;
-        })}
+        {(all ? items : items.slice(0, FIRST)).map((t) => (
+          <TaskLine key={t.id} t={t} about={t.extra ?? (t.next && `Next: ${t.next}`)} />
+        ))}
       </ul>
       {items.length > FIRST && (
         <button type="button" className="btn-ghost btn-sm ov-more" aria-expanded={all} onClick={() => setAll(!all)}>
@@ -281,7 +274,7 @@ function Summaries() {
   const diff = useMemo(() => (older && current ? diffLines(older.body.split('\n'), current.body.split('\n')) : null), [older, current]);
   const label = (s: Summary) => (s.scope === 'global' ? 'Overall' : `${s.scope === 'topic' ? 'Topic' : 'Agent'}: ${s.name}`);
   return (
-    <section className="ov-summaries" aria-label="Summaries">
+    <section className="ov-box ov-summaries" aria-label="Summaries">
       <div className="ai-page-head">
         <h3>Summaries</h3>
         <select aria-label="Summary of" value={pick} onChange={(e) => (setPick(e.target.value), setEditing(null), setCompare(null))}>
@@ -362,11 +355,27 @@ function Summaries() {
   );
 }
 
-/** Tasks that need a look, and why: each goes on ("still on it", asked again in 3 days), or is
- *  opened to be closed with how it went, or not done. */
-function NeedsALook({ load }: { load: ReturnType<typeof useLoad<Attention[]>> }) {
-  const items = load.value ?? [];
-  if (!items.length && !load.error) return null;
+/** How many of the first list show before the rest is asked for: a day's worth. */
+const TODAY = 7;
+
+const GO_WORD = (go: Go) => (go.to === 'app' ? `Open ${go.name}` : go.to === 'url' ? 'Open page' : 'Open');
+
+async function follow(go: Go) {
+  if (go.to === 'inbox') openAiPage('inbox');
+  else if (go.to === 'task') openAiPage('tasks', go.id);
+  else if (go.to === 'panel') goTo(go.panel);
+  else if (go.to === 'app') await call('POST', '/waits/open', { app: go.app });
+  else {
+    const r = await fetch('/api/open', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url: go.url }) }).then((x) => x.json());
+    if (!r.ok) throw new Error(r.error);
+  }
+}
+
+/** What to do first, in order, each with why (see `today.ts`). A task that has waited a while goes
+ *  on ("Still on it", asked again in 3 days), or is opened to be closed with how it went. */
+function First({ rows, load }: { rows: Row[]; load: ReturnType<typeof useLoad<Attention[]>> }) {
+  const [all, setAll] = useState(false);
+  const go = (to: Go) => follow(to).catch((e) => load.setError((e as Error).message));
   const stillOn = async (id: string) => {
     try {
       await call('PATCH', `/tasks/${id}`, { snoozeUntil: daysOn(3) });
@@ -375,24 +384,63 @@ function NeedsALook({ load }: { load: ReturnType<typeof useLoad<Attention[]>> })
     }
   };
   return (
-    <section className="ov-list ov-look" aria-label="Needs a look">
+    <section className="ov-box ov-first" aria-label="What to do first">
+      <h3>What to do first</h3>
       <ErrorLine error={load.error} />
-      <div className="tasks-group-head">
-        <span>Needs a look</span>
-        <span className="faint">{items.length}</span>
-      </div>
-      <div className="hint m-0">These have waited a while. Still doing it? You are asked again in 3 days. Finished or not doing it? Open it and close it.</div>
-      <ul>
-        {items.map(({ task: t, why }) => (
-          <TaskLine key={t.id} t={t} about={why} tone="warn">
-            <button type="button" className="btn-secondary btn-sm" title="Not raised again for 3 days" onClick={() => void stillOn(t.id)}>
-              Still on it
+      {rows.length === 0 && <Blank title="Nothing waits for you">What is late, red, or stands still until you answer shows here, the most pressing first.</Blank>}
+      <ol>
+        {(all ? rows : rows.slice(0, TODAY)).map((r) => (
+          <li key={r.key} className="ov-line">
+            <button type="button" className="ov-line-main" title={r.title} onClick={() => void go(r.go)}>
+              <span className="ov-line-title">
+                {r.ref && <span className="ref-no">{r.ref}</span>} {r.title}
+              </span>
+              <span className={`ov-line-about ${r.tone ? `text-${r.tone}` : ''}`}>{r.why}</span>
             </button>
-            <button type="button" className="btn-secondary btn-sm" onClick={() => openAiPage('tasks', t.id)}>
-              Open
-            </button>
-          </TaskLine>
+            <span className="ov-line-actions">
+              {r.look && r.go.to === 'task' && (
+                <button type="button" className="btn-ghost btn-sm" title="Not raised again for 3 days" onClick={() => void stillOn(r.key)}>
+                  Still on it
+                </button>
+              )}
+              <button type="button" className="btn-secondary btn-sm" onClick={() => void go(r.go)}>
+                {GO_WORD(r.go)}
+              </button>
+            </span>
+          </li>
         ))}
+      </ol>
+      {rows.length > TODAY && (
+        <button type="button" className="btn-ghost btn-sm ov-more" aria-expanded={all} onClick={() => setAll(!all)}>
+          {all ? 'Show fewer' : `Show ${rows.length - TODAY} more`}
+        </button>
+      )}
+    </section>
+  );
+}
+
+/** The pipelines kept an eye on, each source in a line. */
+function Pipelines({ ci }: { ci: CiSeen[] }) {
+  return (
+    <section className="ov-box ov-list" aria-label="Pipelines">
+      <h3>
+        <button type="button" className="ov-head" title="Open Deploy" onClick={() => goTo('deploy')}>
+          Pipelines
+        </button>
+      </h3>
+      <ul>
+        {ci.map((c) => {
+          const red = c.heads.filter((h) => h.red);
+          return (
+            <li key={c.source} className="ov-ci">
+              <span className={`dot ${c.problem ? 'connecting' : red.length ? 'error' : 'live'}`} aria-hidden />
+              <span className="grow">{c.source}</span>
+              <span className="faint">
+                {c.problem ? 'cannot be read' : red.length ? `red: ${red.map((h) => h.name).join(', ')}` : c.heads.length ? 'all green' : 'no run yet'} · {when(c.at)}
+              </span>
+            </li>
+          );
+        })}
       </ul>
     </section>
   );

@@ -616,7 +616,6 @@ export default function WebhookPanel() {
         <OutcomeView o={listOutcome} secrets={[]} />
         {hits.length === 0 && (
           <Empty
-            icon="⇲"
             title="No hits yet"
             hint={
               <>
@@ -629,11 +628,13 @@ export default function WebhookPanel() {
             <CopyButton text={curlExample} label="Copy command" />
           </Empty>
         )}
-        <div className="feed">
-          {shown.map((h) => (
-            <HitRow key={h.id} h={h} keep={bodyKeep} open={expanded === h.id} onToggle={toggleHit} receiverOrigin={receiverOrigin} />
-          ))}
-        </div>
+        {hits.length > 0 && (
+          <div className="feed">
+            {shown.map((h) => (
+              <HitRow key={h.id} h={h} keep={bodyKeep} open={expanded === h.id} onToggle={toggleHit} receiverOrigin={receiverOrigin} />
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

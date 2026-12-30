@@ -5,7 +5,7 @@ import { AskBar } from './Ask';
 import { MeaningOffer, MeaningProgress } from './Meaning';
 import { NotesMap, Related } from './NotesMap';
 import { TopicTools } from './TopicTools';
-import { Blank, ByMark, ErrorLine, MarkdownField, RefChip, useDraft, useLoad, useResetWhenGone, useSaver } from './ui';
+import { PageTitle, Blank, ByMark, ErrorLine, MarkdownField, RefChip, useDraft, useLoad, useResetWhenGone, useSaver } from './ui';
 
 const SORTS = [
   { id: 'newest', label: 'Newest first' },
@@ -146,6 +146,7 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
   return (
     <div className={`split ${selected ? 'split-has-detail' : ''} ${map ? 'split-map' : ''}`}>
       <div className="split-list">
+        <PageTitle>Notes</PageTitle>
         <div className="seg seg-sm notes-as" role="group" aria-label="Show the notes as">
           <button type="button" className={map ? '' : 'on'} aria-pressed={!map} onClick={() => setMap(false)}>
             List

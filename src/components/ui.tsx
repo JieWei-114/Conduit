@@ -18,6 +18,7 @@ import {
   type ReactNode,
   type TextareaHTMLAttributes,
 } from 'react';
+import { HereIcon } from './Icon';
 import { LongValue } from './LongValue';
 
 /** For a list of pages that becomes a sideways row on a narrow window: the picked one is brought
@@ -54,6 +55,7 @@ export function PanelHead({
     <div className="panel-head">
       <div className="panel-head-text">
         <h2 className="panel-title">
+          <HereIcon />
           {title}
           {badge && <span className="badge">{badge}</span>}
         </h2>
@@ -94,14 +96,12 @@ export function Section({
 }
 
 export function Empty({
-  icon,
   title,
   hint,
   children,
   compact,
   className,
 }: {
-  icon?: ReactNode;
   title: ReactNode;
   hint?: ReactNode;
   children?: ReactNode;
@@ -110,7 +110,7 @@ export function Empty({
 }) {
   return (
     <div className={`empty ${compact ? 'compact' : ''} ${className ?? ''}`}>
-      {icon && <div className="empty-icon" aria-hidden>{icon}</div>}
+      {!compact && <HereIcon large />}
       <div className="empty-title">{title}</div>
       {hint && <div className="empty-hint">{hint}</div>}
       {children && <div className="empty-actions">{children}</div>}
@@ -541,6 +541,7 @@ export function AiReadToggle({
 export function SavedStart({ title, what, items, action, onOpen }: { title: string; what: string; items: { name: string; hint?: string }[]; action: string; onOpen: (name: string) => void }) {
   return (
     <div className="empty saved-start">
+      <HereIcon large />
       <div className="empty-title">{title}</div>
       <div className="empty-hint">
         Your saved {what}: {action.toLowerCase()} one, or set up another on the left.
@@ -583,7 +584,6 @@ export class PanelBoundary extends Component<{ name: string; tool?: boolean; chi
     return (
       <div className="panel-boundary" role="alert">
         <Empty
-          icon="⚠"
           title={`The ${this.props.name} ${this.props.tool ? 'tool' : 'panel'} hit a problem`}
           hint={
             this.props.tool ? (

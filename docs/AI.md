@@ -368,6 +368,18 @@ from a web page:
   goes on under the key the next start gives). The line says why in Conduit's words (`/compact`,
   `auto`, `Codex exited`, `Cursor ended the session: aborted`…; any other value is `other`).
 
+Another app on this Mac can say what waits for the user in it, with `POST /api/ai/waits` and a token
+made in Rules → Tokens (the default one is refused):
+
+```json
+{ "app": "com.example.app", "name": "Example", "items": [
+  { "id": "a1", "title": "May I run the tests?", "about": "Claude, in shop-api", "at": 1767060000000 } ] }
+```
+
+`app` is its bundle id (pressing a line brings it forward), `at` is since when, in milliseconds. Each
+call replaces what the app said before; an empty `items` clears it. Say it again within 90 seconds, or
+it is taken to be closed. The Overview shows it under What to do first.
+
 **Which session a hook is about.** A hook goes to the sessions of its own token, never one the
 user paused. First the conversation it names: the session that conversation's briefing tied to
 its key, that one and no other. Else the process: a hook names Claude Code's process (its pid),
