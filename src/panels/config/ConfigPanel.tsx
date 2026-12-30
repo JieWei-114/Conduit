@@ -1,3 +1,4 @@
+import { Halves } from '../../components/Fold';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useFlash } from '../../hooks/useFlash';
 import { CopyButton } from '../../components/AttemptLog';
@@ -190,7 +191,7 @@ export default function ConfigPanel() {
   const tShown = t?.text == null ? undefined : reveal ? t.text : t.maskedText;
 
   return (
-    <div className="layout">
+    <Halves>
       <div className="left">
         <PanelHead
           title="Config"
@@ -521,6 +522,6 @@ export default function ConfigPanel() {
           </>
         )}
       </div>
-    </div>
+    </Halves>
   );
 }

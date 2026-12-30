@@ -1,3 +1,4 @@
+import { DetailBar, Split } from '../../components/Fold';
 import { useEffect, useRef, useState } from 'react';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { call, openAiPage, sendFile, when, type Source, type SourcePage } from './api';
@@ -21,10 +22,10 @@ export function pageOf(ref: string | null): { file: number; n: number } | null {
 
 /** The user's files: read by Conduit on this Mac, page by page, and answered from in Ask. Each is
  *  kept once; what was read stands beside the page itself, to hold one against the other. */
-export default function SourcesPage({ focus = null }: { focus?: string | null }) {
+export default function SourcesPage({ focus = null, asked = 0 }: { focus?: string | null; asked?: number }) {
   const files = useLoad(() => call<Source[]>('GET', '/sources'), ['sources']);
   const [at, setAt] = useState(() => pageOf(focus));
-  useEffect(() => setAt(pageOf(focus)), [focus]);
+  useEffect(() => setAt(pageOf(focus)), [focus, asked]);
   const [q, setQ] = useState('');
   const [sending, setSending] = useState<string[]>([]);
   const [said, setSaid] = useState<{ text: string; bad: boolean }[]>([]);
@@ -52,8 +53,11 @@ export default function SourcesPage({ focus = null }: { focus?: string | null })
     void files.reload();
   };
   return (
-    <div className={`split ${at ? 'split-has-detail' : ''}`}>
-      <div className="split-list">
+    <Split
+      open={!!at && (!!open || !!files.value)}
+      onClose={() => setAt(null)}
+      list={
+        <>
         <PageTitle>Sources</PageTitle>
         <div
           className={`src-drop ${over ? 'src-over' : ''}`}
@@ -123,17 +127,18 @@ export default function SourcesPage({ focus = null }: { focus?: string | null })
             </li>
           ))}
         </ul>
-      </div>
-      <div className="split-detail">
-        {open && at ? (
-          <FileView key={open.id} f={open} n={at.n} onPage={(n) => setAt({ file: open.id, n })} onBack={() => setAt(null)} />
-        ) : at && files.value ? (
-          <Blank title={`F${at.file} is not here any more`}>It was deleted.</Blank>
-        ) : (
-          <Blank title="Pick a file">You see each page beside what Conduit read from it.</Blank>
-        )}
-      </div>
-    </div>
+        </>
+      }
+    >
+      {open && at ? (
+        <FileView key={open.id} f={open} n={at.n} onPage={(n) => setAt({ file: open.id, n })} onBack={() => setAt(null)} />
+      ) : (
+        <>
+          <DetailBar backTo="Sources" />
+          <Blank title={`F${at?.file} is not here any more`}>It was deleted.</Blank>
+        </>
+      )}
+    </Split>
   );
 }
 
@@ -164,12 +169,7 @@ function FileView({ f, n, onPage, onBack }: { f: Source; n: number; onPage: (n: 
   const looks = f.kind === 'pdf' || f.kind === 'picture';
   return (
     <div className="src-view">
-      <div className="task-detail-top">
-        <button type="button" className="btn-ghost btn-sm task-back" onClick={onBack}>
-          ← Sources
-        </button>
-        <span className="ref-chip">{f.ref}</span>
-        <span className="grow" />
+      <DetailBar backTo="Sources" lead={<span className="ref-chip">{f.ref}</span>}>
         {f.state !== 'reading' && (
           <button type="button" className="btn-ghost btn-sm" title={f.kind === 'web' ? 'Get the page from the web again' : 'Read the file from its beginning again'} onClick={() => does(call('POST', `/sources/${f.id}/again`))}>
             {f.kind === 'web' ? 'Get it again' : 'Read again'}
@@ -187,7 +187,7 @@ function FileView({ f, n, onPage, onBack }: { f: Source; n: number; onPage: (n: 
         >
           {del.showsArmed('d') ? confirmLabel("delete Conduit's copy") : 'Delete'}
         </button>
-      </div>
+      </DetailBar>
       <h2 className="src-name">{f.name}</h2>
       <div className="src-meta">
         <span>{KINDS[f.kind] ?? f.kind}</span>

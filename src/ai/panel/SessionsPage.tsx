@@ -1,3 +1,4 @@
+import { DetailBar, Split } from '../../components/Fold';
 import { useMemo, useState } from 'react';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { downloadText } from '../../lib/share';
@@ -57,8 +58,11 @@ export default function SessionsPage() {
     return [...by.entries()];
   }, [list]);
   return (
-    <div className={`split ${selected ? 'split-has-detail' : ''}`}>
-      <div className="split-list">
+    <Split
+      open={!!current}
+      onClose={() => setSelected(null)}
+      list={
+        <>
         <PageTitle>Sessions</PageTitle>
         <ErrorLine error={error} />
         {all.length > 0 && (
@@ -110,9 +114,11 @@ export default function SessionsPage() {
             </section>
           ))
         )}
-      </div>
-      <div className="split-detail">{current ? <SessionDetail key={current.id} s={current} minute={minute} onBack={() => setSelected(null)} /> : <Blank title="Pick a session">Where it worked, what it did and left, and every call in order open here.</Blank>}</div>
-    </div>
+        </>
+      }
+    >
+      {current && <SessionDetail key={current.id} s={current} minute={minute} onBack={() => setSelected(null)} />}
+    </Split>
   );
 }
 
@@ -160,11 +166,7 @@ function SessionDetail({ s, minute, onBack }: { s: Session; minute: number; onBa
   const del = useArmedConfirm();
   return (
     <div className="task-detail">
-      <div className="task-detail-top">
-        <button type="button" className="btn-ghost btn-sm task-back" onClick={onBack}>
-          ← Sessions
-        </button>
-        <span className="grow" />
+      <DetailBar backTo="Sessions">
         {!s.endedAt && (
           <button
             className="btn-secondary btn-sm"
@@ -206,7 +208,7 @@ function SessionDetail({ s, minute, onBack }: { s: Session; minute: number; onBa
         >
           {del.showsArmed('d') ? confirmLabel(s.endedAt ? 'delete it' : 'end and delete it') : 'Delete'}
         </button>
-      </div>
+      </DetailBar>
       {del.showsArmed('d') && (
         <div className="status warn" role="status">
           <span>

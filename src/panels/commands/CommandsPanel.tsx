@@ -1,3 +1,4 @@
+import { Halves } from '../../components/Fold';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { SaveAs } from '../../components/SaveAs';
 import { useFlash } from '../../hooks/useFlash';
@@ -332,7 +333,7 @@ export default function CommandsPanel() {
   };
 
   return (
-    <div className="layout">
+    <Halves>
       <div className="left">
         <PanelHead
           title="Commands"
@@ -725,6 +726,6 @@ export default function CommandsPanel() {
           </>
         )}
       </div>
-    </div>
+    </Halves>
   );
 }

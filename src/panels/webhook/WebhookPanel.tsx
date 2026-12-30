@@ -1,3 +1,4 @@
+import { Halves } from '../../components/Fold';
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { AiReadToggle, ConnPill, Empty, LongField, PanelHead, Section, tryJson } from '../../components/ui';
 import { CopyButton, OutcomeView, useCopy, type Outcome } from '../../components/AttemptLog';
@@ -429,7 +430,7 @@ export default function WebhookPanel() {
     setResp((f) => ({ ...f, rules: f.rules.map((r) => (r.key === key ? { ...r, ...patch } : r)) }));
 
   return (
-    <div className="layout">
+    <Halves>
       <div className="left">
         <PanelHead
           title="Webhook"
@@ -636,7 +637,7 @@ export default function WebhookPanel() {
           </div>
         )}
       </div>
-    </div>
+    </Halves>
   );
 }
 

@@ -2,6 +2,7 @@
 // (a label, a placeholder, a row's name). A marked field is drawn red with the assistant's note;
 // typing in it takes the mark off. Marks are kept with the window's other data.
 
+import { unfoldFor } from '../lib/folds';
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 
@@ -577,6 +578,7 @@ export function AiFlagList({ panel }: { panel: string }) {
     }
     const root = scopeRoot(f.panel, f.scope);
     const hit = root && findField(root, f.field);
+    if (hit) unfoldFor(hit.control);
     hit?.control.scrollIntoView({ block: 'center' });
     hit?.control.focus();
   };

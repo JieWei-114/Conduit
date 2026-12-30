@@ -81,7 +81,7 @@ describe('Layout', () => {
         // a phone picks the page from the menu; a wider screen, from the side list
         const menu = panel.getByRole('combobox', { name: 'AI page' });
         if (await menu.isVisible()) await menu.selectOption(id);
-        else await panel.getByRole('navigation', { name: 'AI panel' }).locator('button').nth(pages.indexOf(id)).click();
+        else await panel.getByRole('navigation', { name: 'AI panel' }).locator('.navitem').nth(pages.indexOf(id)).click();
         await ai.waitForTimeout(250);
         // Assert
         assert.deepEqual(await sideways(), [], `${id} at ${width}px`);
@@ -89,7 +89,7 @@ describe('Layout', () => {
       // the task open beside the list (on a phone, in its place)
       const menu = panel.getByRole('combobox', { name: 'AI page' });
       if (await menu.isVisible()) await menu.selectOption('tasks');
-      else await panel.getByRole('navigation', { name: 'AI panel' }).locator('button').nth(pages.indexOf('tasks')).click();
+      else await panel.getByRole('navigation', { name: 'AI panel' }).locator('.navitem').nth(pages.indexOf('tasks')).click();
       const row = panel.locator('.task-row', { hasText: 'Conduit 问题' });
       // the title in two lines at most, the next step one line ending in an ellipsis
       const [lines, next] = await row.evaluate((r) => {
@@ -134,5 +134,118 @@ describe('Layout', () => {
     // the request tabs were reached (HTTP, gRPC, DB, Kafka, Pulsar, WS)
     assert.ok(closers >= 12, `only ${closers} close buttons were found`);
     assert.deepEqual(page.errors, []);
+  });
+
+  it('gives a list the whole width until something is picked, and closes what is open with its button or Esc', async () => {
+    for (const title of ['First of two', 'Second of two']) await c.api('/api/ai-panel/notes', { method: 'POST', body: { kind: 'knowledge', title, topic: 'Folding' } });
+    const p = await c.page(browser, { tab: 'AI', width: 1280, height: 860 });
+    await p.locator('.ai-panel .navitem', { hasText: 'Notes' }).click();
+    const list = p.locator('.ai-panel .split-list');
+    const detail = p.locator('.ai-panel .split-detail');
+    const row = p.locator('.task-row-main', { hasText: 'First of two' });
+    await row.waitFor();
+    assert.equal(await detail.count(), 0);
+    const whole = (await list.boundingBox()).width;
+    await row.click();
+    await detail.waitFor();
+    assert.ok((await list.boundingBox()).width < whole / 1.5);
+    await p.getByRole('button', { name: 'Close (Esc)' }).click();
+    await detail.waitFor({ state: 'detached' });
+    assert.equal((await list.boundingBox()).width, whole);
+    // Esc in a field is the field's; anywhere else it closes
+    await row.click();
+    await p.getByLabel('Find notes', { exact: true }).press('Escape');
+    assert.equal(await detail.count(), 1);
+    await row.press('Escape');
+    await detail.waitFor({ state: 'detached' });
+    // closed from inside: the keyboard goes on from its row
+    await row.click();
+    await p.getByRole('button', { name: 'Close (Esc)' }).press('Enter');
+    await detail.waitFor({ state: 'detached' });
+    await p.waitForFunction(() => document.activeElement?.matches('.task-row-main') && document.activeElement.textContent.includes('First of two'));
+    // the list folded away while reading, and brought back
+    await row.click();
+    await p.getByRole('button', { name: 'Hide the list' }).click();
+    assert.equal(await list.isVisible(), false);
+    await p.getByRole('button', { name: 'Show the list' }).click();
+    assert.equal(await list.isVisible(), true);
+    assert.deepEqual(p.errors, []);
+    await p.context().close();
+  });
+
+  it('opens a task again when it is asked for again, and says what is typed and not added before it closes', async () => {
+    const made = await c.api('/api/ai-panel/tasks', { method: 'POST', body: { title: 'Asked for twice', topic: 'Folding' } });
+    const p = await c.page(browser, { tab: 'AI', width: 1280, height: 860 });
+    const detail = p.locator('.ai-panel .split-detail');
+    const ask = async () => {
+      await p.getByRole('button', { name: /^Go to/ }).click();
+      await p.keyboard.type(made.json.value.ref);
+      await p.locator('.switcher-box [role="option"]', { hasText: 'Asked for twice' }).first().click();
+      await detail.waitFor();
+    };
+    await ask();
+    await p.getByRole('button', { name: 'Close (Esc)' }).click();
+    await detail.waitFor({ state: 'detached' });
+    await ask();
+    const step = detail.locator('[data-unsent] input').first();
+    await step.fill('not added yet');
+    await p.getByRole('button', { name: 'Close (Esc)' }).click();
+    await detail.getByText('“not added yet” is not added yet').waitFor();
+    assert.equal(await step.inputValue(), 'not added yet');
+    await p.getByRole('button', { name: 'Close (Esc)' }).click();
+    await detail.waitFor({ state: 'detached' });
+    assert.deepEqual(p.errors, []);
+    await p.context().close();
+  });
+
+  it('keeps the fields of a row as tall as each other, empty or with a long host', async () => {
+    const p = await c.page(browser, { tab: 'HTTP', width: 1280, height: 860 });
+    const box = (l) => l.boundingBox();
+    const http = p.getByRole('tabpanel', { name: 'HTTP' });
+    await http.getByText('Write {{host}} once', { exact: false }).click();
+    await http.getByText('Advanced: computed and').click();
+    await http.getByText('+ Extract rule').click();
+    const [name, path] = [await box(http.getByLabel('Extracted variable name')), await box(http.getByLabel('JSON path'))];
+    assert.equal(path.height, name.height);
+    assert.ok(path.width > 120, `the path has ${path.width}px`);
+    await p.getByRole('tab', { name: 'Redis', exact: true }).click();
+    await p.locator('#redis-host').fill('redis-orders-main.cluster-abcdefghijkl.ap-southeast-1.cache.example.com');
+    const [port, db, ping] = [await box(p.locator('#redis-port')), await box(p.locator('#redis-db')), await box(p.getByRole('tabpanel', { name: 'Redis' }).getByRole('button', { name: 'Ping', exact: true }))];
+    assert.deepEqual([port.y, port.height, Math.round(port.width)], [db.y, db.height, Math.round(db.width)]);
+    assert.equal(ping.y + ping.height, port.y + port.height);
+    await p.context().close();
+  });
+
+  it('folds the names of the panels, and either half of one, and has them so after a reload', async () => {
+    // the window the tests above share would take what the assistant prepares
+    await page.goto('about:blank');
+    const p = await c.page(browser, { tab: 'HTTP', width: 1280, height: 860 });
+    const panel = p.getByRole('tabpanel', { name: 'HTTP' });
+    const [form, results] = [panel.locator('.layout > .left'), panel.locator('.layout > .right')];
+    await p.getByRole('button', { name: 'Show only the icons of the panels' }).click();
+    assert.ok((await p.locator('.toptabs').boundingBox()).width < 70);
+    await panel.getByRole('button', { name: 'Hide the form, on the left' }).click();
+    assert.deepEqual([await form.isVisible(), await results.isVisible()], [false, true]);
+    await p.reload();
+    await results.waitFor();
+    assert.equal(await form.isVisible(), false);
+    assert.ok((await p.locator('.toptabs').boundingBox()).width < 70);
+    // still named for a screen reader
+    await p.getByRole('tab', { name: 'Redis', exact: true }).click();
+    await p.getByRole('tab', { name: 'HTTP', exact: true }).click();
+    // what the assistant prepares is seen: the half it goes to opens by itself
+    await c.mcp('http_prepare', { method: 'GET', url: 'http://127.0.0.1:9/fold', note: 'for the fold' });
+    await form.waitFor({ state: 'visible' });
+    // a half with nothing to say is hidden; what arrives in it is marked on its strip
+    await panel.getByRole('button', { name: 'Hide the results, on the right' }).click();
+    assert.equal(await panel.locator('.halves-news').count(), 0);
+    // the window itself stays where it is, its top bar in sight
+    assert.deepEqual(await p.evaluate(() => [document.scrollingElement.scrollTop, document.scrollingElement.scrollHeight <= innerHeight]), [0, true]);
+    await panel.getByRole('button', { name: 'Send', exact: true }).click();
+    await panel.locator('.halves-news').waitFor();
+    await panel.getByRole('button', { name: 'Show the results' }).click();
+    assert.equal(await results.isVisible(), true);
+    assert.deepEqual(p.errors, []);
+    await p.context().close();
   });
 });

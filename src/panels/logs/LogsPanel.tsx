@@ -1,3 +1,4 @@
+import { Halves } from '../../components/Fold';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useFlash } from '../../hooks/useFlash';
 import { CopyButton } from '../../components/AttemptLog';
@@ -591,7 +592,7 @@ export default function LogsPanel() {
   }, [all]);
 
   return (
-    <div className="layout">
+    <Halves>
       <div className="left">
         <PanelHead
           title="Logs"
@@ -1099,7 +1100,7 @@ export default function LogsPanel() {
           </>
         )}
       </div>
-    </div>
+    </Halves>
   );
 }
 

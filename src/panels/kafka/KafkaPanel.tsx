@@ -1,3 +1,4 @@
+import { Halves } from '../../components/Fold';
 import { useEffect, useRef, useState } from 'react';
 import { useFlash } from '../../hooks/useFlash';
 import { SaveAs } from '../../components/SaveAs';
@@ -612,7 +613,7 @@ export default function KafkaPanel() {
         addTitle="New tab with the same connection"
       />
 
-      <div className="layout">
+      <Halves>
         <div className="left">
           <PanelHead title="Kafka" badge="rdkafka" tagline="Connect to brokers, pick a topic, then consume live or publish a record. Each tab is its own consumer." />
           {active.ai && (
@@ -709,7 +710,9 @@ export default function KafkaPanel() {
                 <label htmlFor="kafka-sasl-pass">SASL password</label>
                 <input id="kafka-sasl-pass" type="password" placeholder="optional" value={conn.saslPass} onChange={(e) => setConn('saslPass', e.target.value)} />
               </div>
-              <div>
+            </div>
+            <div className="conn-row">
+              <div className="grow">
                 <label htmlFor="kafka-sasl-mech">Mechanism</label>
                 <select id="kafka-sasl-mech" value={conn.saslMechanism} title="Used when a SASL user and password are set" onChange={(e) => setConn('saslMechanism', e.target.value as SaslMechanism)}>
                   {SASL_MECHANISMS.map((m) => (
@@ -1206,7 +1209,7 @@ export default function KafkaPanel() {
             />
           </div>
         </div>
-      </div>
+      </Halves>
     </div>
   );
 }

@@ -33,6 +33,11 @@ Pictures; How it works: Rules to Connect; History: Sessions to Recycle bin):
 | Activity | Every call of every session, filterable |
 | Recycle bin | Notes and tasks deleted in the last 30 days, each with why it went and who deleted it; Restore |
 
+The pages with a list (Tasks, Notes and its Map, Sources, Skills, Agents, Sessions) share one shape
+(`Split` and `DetailBar` in `src/components/Fold.tsx`): the list alone until something is picked, then
+beside it what is open, closed by its button or Esc. What is folded is kept with the other settings
+(`conduit.folds.v1`).
+
 Start here gets a card "Use it with an AI assistant" leading to Connect. On a phone (680 px and
 narrower) the pages are one menu, grouped and counted as the list is, like the panels above.
 Markdown the assistant or the user writes keeps a single line break as typed (a handoff's

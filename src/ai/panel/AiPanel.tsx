@@ -1,3 +1,5 @@
+import { NavTop } from '../../components/Fold';
+import { useFold } from '../../lib/folds';
 import { useEffect, useState } from 'react';
 import OverviewPage from './OverviewPage';
 import TasksPage from './TasksPage';
@@ -16,7 +18,7 @@ import ConnectPage from './ConnectPage';
 import ClaudePage from './ClaudePage';
 import { OPEN_AI_PAGE, call } from './api';
 import { useLoad } from './ui';
-import { Here, HereIcon, Icon, toneOf } from '../../components/Icon';
+import { Here, Icon, toneOf } from '../../components/Icon';
 
 type Page = 'overview' | 'inbox' | 'tasks' | 'notes' | 'sources' | 'web' | 'code' | 'media' | 'bin' | 'skills' | 'agents' | 'rules' | 'claude' | 'sessions' | 'activity' | 'connect';
 /** The pages by what they are for: what to do now, what is kept to look things up in, how the
@@ -53,11 +55,14 @@ export default function AiPanel() {
     }
   });
   const [focus, setFocus] = useState<string | null>(null);
+  // counted, so the item closed a moment ago opens again when it is asked for again
+  const [asked, setAsked] = useState(0);
   // a filter to open Tasks on (an overview card's), new each time so the same card works twice
   const [show, setShow] = useState<{ show: string; n: number } | null>(null);
   const go = (p: Page, f: string | null = null, sh: string | null = null) => {
     setPage(p);
     setFocus(f);
+    setAsked((n) => n + 1);
     setShow(sh ? { show: sh, n: Date.now() } : null);
     try {
       localStorage.setItem(LS, p);
@@ -74,24 +79,22 @@ export default function AiPanel() {
     window.addEventListener(OPEN_AI_PAGE, on);
     return () => window.removeEventListener(OPEN_AI_PAGE, on);
   }, []);
+  const [fold] = useFold('ai.nav');
   const waiting = useLoad(() => call<{ inbox: number; blocking: number; paused: boolean; openQuestions: number }>('GET', '/overview/status'), ['inbox', 'rules', 'notes']).value;
 
   return (
-    <div className="navlay ai-panel">
+    <div className={`navlay ai-panel ${fold ? 'nav-folded' : ''}`}>
       <nav className="navlist" aria-label="AI panel">
-        <div className="navlist-title" aria-hidden>
-          <HereIcon />
-          AI assistant
-        </div>
+        <NavTop title="AI assistant" fold="ai.nav" />
         {AI_PAGES.map((p, i) => [
           i === 0 || AI_PAGES[i - 1].group !== p.group ? (
             <div key={`g-${p.group}`} className="navlist-label">
               {p.group}
             </div>
           ) : null,
-          <button type="button" key={p.id} className={`navitem ${page === p.id ? 'active' : ''}`} aria-pressed={page === p.id} title={p.title} onClick={() => go(p.id)}>
+          <button type="button" key={p.id} className={`navitem ${page === p.id ? 'active' : ''}`} aria-pressed={page === p.id} title={fold ? `${p.label}: ${p.title}` : p.title} onClick={() => go(p.id)}>
             <Icon name={p.id} tone={toneOf(p.group)} />
-            {p.label}
+            <span className="nav-name">{p.label}</span>
             {p.id === 'inbox' && !!waiting?.inbox && (
               <span className={`nav-count ${waiting.blocking ? 'nav-count-bad' : ''}`} aria-label={`${waiting.inbox} waiting`}>
                 {waiting.inbox}
@@ -103,7 +106,7 @@ export default function AiPanel() {
               </span>
             )}
             {p.id === 'rules' && waiting?.paused && (
-              <span className="nav-count nav-count-bad" title="The assistant is paused">
+              <span className="nav-count nav-count-bad nav-paused" title="The assistant is paused">
                 paused
               </span>
             )}
@@ -130,16 +133,16 @@ export default function AiPanel() {
         <Here.Provider value={HERE[page]}>
         <div className="navcontent-inner">
           {page === 'overview' && <OverviewPage />}
-          {page === 'tasks' && <TasksPage focus={focus} show={show} />}
+          {page === 'tasks' && <TasksPage focus={focus} asked={asked} show={show} />}
           {page === 'inbox' && <InboxPage />}
-          {page === 'notes' && <NotesPage focus={focus} />}
-          {page === 'sources' && <SourcesPage focus={focus} />}
+          {page === 'notes' && <NotesPage focus={focus} asked={asked} />}
+          {page === 'sources' && <SourcesPage focus={focus} asked={asked} />}
           {page === 'web' && <WebPage focus={focus} />}
           {page === 'code' && <CodePage />}
           {page === 'media' && <MediaPage />}
           {page === 'bin' && <RecycleBinPage />}
-          {page === 'skills' && <Skills focus={focus} />}
-          {page === 'agents' && <AgentsPage focus={focus} />}
+          {page === 'skills' && <Skills focus={focus} asked={asked} />}
+          {page === 'agents' && <AgentsPage focus={focus} asked={asked} />}
           {page === 'rules' && <RulesPage />}
           {page === 'claude' && <ClaudePage />}
           {page === 'sessions' && <SessionsPage />}

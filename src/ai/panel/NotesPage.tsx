@@ -1,3 +1,4 @@
+import { DetailBar, Split } from '../../components/Fold';
 import { useEffect, useState } from 'react';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { NOTE_KINDS, byWord, call, openAiPage, when, type Meaning, type NearNote, type Note, type NoteKind, type Topic } from './api';
@@ -52,7 +53,7 @@ export async function openNotesOf(topic: string) {
 /** Notes: knowledge, lessons, questions and notes, each a tab; a topic is a label on any of them.
  *  None is given to the assistant every session: it is told how many there are, and the few
  *  that bear on what it starts. What it learns waits in the inbox for the user's yes. */
-export default function NotesPage({ focus = null }: { focus?: string | null }) {
+export default function NotesPage({ focus = null, asked = 0 }: { focus?: string | null; asked?: number }) {
   const [view, setView] = useState<View>(keptView);
   const keep = (v: View) => {
     setView(v);
@@ -83,7 +84,7 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
       () => undefined,
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focus]);
+  }, [focus, asked]);
   const list = value ?? [];
   const meaning = useLoad(() => call<Meaning>('GET', '/notes/meaning'), ['meaning']);
   const near = useNear(q, view.topic, meaning.value?.state).filter((n) => !list.some((l) => l.id === n.id));
@@ -144,8 +145,12 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
   );
 
   return (
-    <div className={`split ${selected ? 'split-has-detail' : ''} ${map ? 'split-map' : ''}`}>
-      <div className="split-list">
+    <Split
+      className={map ? 'split-map' : ''}
+      open={!!selected}
+      onClose={() => setSelected(null)}
+      list={
+        <>
         <PageTitle>Notes</PageTitle>
         <div className="seg seg-sm notes-as" role="group" aria-label="Show the notes as">
           <button type="button" className={map ? '' : 'on'} aria-pressed={!map} onClick={() => setMap(false)}>
@@ -241,15 +246,18 @@ export default function NotesPage({ focus = null }: { focus?: string | null }) {
             )}
           </>
         )}
-      </div>
-      <div className="split-detail">
+        </>
+      }
+    >
         {current ? (
           <NoteDetail key={current.id} n={current} hidden={!map && !listed} topics={topics} onBack={() => setSelected(null)} onOpen={setSelected} />
         ) : (
-          <Blank title={selected ? 'Not in this list' : 'Pick one'}>{selected ? 'It does not match what is shown.' : 'Its text, its topic, and a question’s answer open here.'}</Blank>
+          <>
+            <DetailBar backTo="Notes" />
+            <Blank title="Not in this list">It does not match what is shown.</Blank>
+          </>
         )}
-      </div>
-    </div>
+    </Split>
   );
 }
 
@@ -328,12 +336,7 @@ function NoteDetail({ n: kept, hidden, topics, onBack, onOpen }: { n: Note; hidd
 
   return (
     <div className="task-detail">
-      <div className="task-detail-top">
-        <button type="button" className="btn-ghost btn-sm task-back" onClick={onBack}>
-          ← Notes
-        </button>
-        <RefChip short={n.ref} />
-        <span className="grow" />
+      <DetailBar backTo="Notes" lead={<RefChip short={n.ref} />}>
         {!question && (
           <>
             <button type="button" className="btn-ghost btn-sm" title="What you want followed every time belongs in your instructions" onClick={() => setToInstructions((v) => !v)}>
@@ -361,7 +364,7 @@ function NoteDetail({ n: kept, hidden, topics, onBack, onOpen }: { n: Note; hidd
         >
           {del.showsArmed('d') ? confirmLabel('delete it') : 'Delete'}
         </button>
-      </div>
+      </DetailBar>
       {toInstructions && (
         <div className="status mem-to-skill">
           <span className="grow">Adds it to your instructions {n.topic ? `for ${n.topic}` : 'for every session'}, followed every time as written; this one then goes to the recycle bin.</span>

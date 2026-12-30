@@ -67,7 +67,7 @@ describe('Tasks', () => {
     const r = row('Fix the rollout');
     await r.locator('.prio-3').waitFor();
     // each change reaches the list as it is saved
-    await shows(r.filter({ hasText: /0\/1 steps.*#k8s/s }), panel().locator('.tasks-list'));
+    await shows(r.filter({ hasText: /0\/1 steps.*#k8s/s }), panel().locator('.split-list'));
     // its history, as it happened
     await detail().locator('summary', { hasText: 'History' }).click();
     const h = detail().locator('.task-history-list');

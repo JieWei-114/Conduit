@@ -1,3 +1,4 @@
+import { Halves } from '../../components/Fold';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { SaveAs } from '../../components/SaveAs';
 import { ConfirmButton } from '../../components/ConfirmButton';
@@ -1666,7 +1667,7 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
         addTitle="New tab with the same connection, auth and metadata"
       />
 
-      <div className="layout">
+      <Halves>
         <div className="left" data-ai-scope={tabScope(active)}>
           <PanelHead
             title="gRPC"
@@ -1813,7 +1814,9 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
                       onChange={(v) => set('targetHost', v)}
                     />
                   </div>
-                  <div className="conn-sm">
+                </div>
+                <div className="conn-row">
+                  <div className="grow">
                     <label htmlFor="grpc-port">Port</label>
                     <input
                       id="grpc-port"
@@ -2635,7 +2638,7 @@ protoc -I . -I ${shellQuote(dir)} --decode=${fq(current.res)} ${shellQuote(form.
             </div>
           )}
         </div>
-      </div>
+      </Halves>
     </div>
   );
 }

@@ -396,6 +396,9 @@ kbd {
 /* on a phone a row of several fields wraps rather than squeezing each to a sliver */
 @media (max-width: 680px) { .conn-row > .grow { flex-basis: 9rem; } }
 .conn-row label { margin-top: 0; }
+/* a field that grew to several lines: its neighbours stay level with its first */
+.conn-row:has(textarea.long) { align-items: flex-start; }
+.conn-row:has(textarea.long) > :is(button, label.check) { align-self: flex-end; }
 .conn-sm { flex: 0 0 auto; width: var(--w-xs); }
 .conn-row > button, .conn-row > label.check { flex: 0 0 auto; }
 
@@ -428,7 +431,7 @@ kbd {
 .kv-row > button { height: var(--h-ctl); }
 .kv-row > button.btn-icon { width: var(--h-ctl); }
 .kv-row.computed { grid-template-columns: minmax(0, 2fr) auto minmax(0, 3fr) auto var(--h-ctl); }
-.kv-row.extract { grid-template-columns: minmax(0, 2fr) auto 88px minmax(0, 2fr) auto var(--h-ctl); }
+.kv-row.extract { grid-template-columns: minmax(0, 2fr) auto 84px minmax(0, 3fr) auto var(--h-ctl); }
 .kv-row > .arrow { color: var(--text-faint); font-size: var(--fs-sm); line-height: var(--h-ctl); }
 .var-problem { margin: 2px 0 0; }
 
@@ -542,7 +545,6 @@ span.bad, td .bad { color: var(--bad); font-weight: 600; }
   .right:has(> * > .empty:last-child:not(.compact)) { display: flex; flex-direction: column; }
   .right > :has(> .empty:last-child:not(.compact)) { flex: 1 0 auto; display: flex; flex-direction: column; }
   .right > .empty:last-child:not(.compact), .right > * > .empty:last-child:not(.compact) { flex: 1 0 auto; border-radius: var(--r-lg); }
-  .split-detail:has(> .tasks-empty:only-child), .tasks-detail:has(> .tasks-empty:only-child) { display: grid; place-content: center; }
 }
 /* a panel that failed to draw: the reason and a way back, the rest of the window untouched */
 .panel-boundary { padding: var(--s-5); overflow: auto; display: flex; flex-direction: column; gap: var(--s-3); }
@@ -956,6 +958,8 @@ textarea.long {
   padding: calc((var(--h-ctl) - 18px) / 2) 10px calc((var(--h-ctl) - 22px) / 2); line-height: 18px;
   white-space: pre-wrap; word-break: normal; overflow-wrap: anywhere; overflow-wrap: anywhere;
 }
+/* an example is one line, cut where the field ends: it wrapped, and made an empty field taller than the ones beside it */
+textarea.long:placeholder-shown, textarea.long::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 textarea.long[readonly] { color: var(--text-dim); }
 /* room for the eye only while it shows (there is a value to hide); a field the assistant marked
    keeps room for its note too, the eye's on top when both are there */
@@ -1127,8 +1131,8 @@ button.eye[aria-pressed='true'] { color: var(--accent); }
   .top-actions .btn-sm, .top-actions .seg-sm button { padding: 0 7px; }
   .toptab { padding: 0 10px; font-size: var(--fs-sm); }
   .conn-sm, .w-xs { width: 64px; }
-  .kv-row.computed, .kv-row.extract { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  .kv-row.computed .arrow, .kv-row.extract .arrow { display: none; }
+  .kv-row.computed { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .kv-row.computed .arrow { display: none; }
   .step-desc, .step-params, .step-output, .step > .status, .step-blocked { margin-left: 0; }
   /* a step's group word gives way to its name and switches on a phone */
   .step-group { display: none; }
@@ -1462,9 +1466,9 @@ button.btn-primary.btn-danger-solid:hover:not(:disabled) { background: var(--bad
 }
 
 /* tasks: the list beside the task open, each scrolling on its own */
-.tasks, .split { display: grid; grid-template-columns: minmax(270px, min(36%, 440px)) minmax(0, 1fr); height: 100%; }
-.tasks-list, .split-list { background: var(--panel); border-right: 1px solid var(--border-soft); overflow-y: auto; padding: var(--s-4); display: flex; flex-direction: column; gap: var(--s-2); }
-.tasks-detail, .split-detail { overflow-y: auto; padding: var(--s-4) var(--s-6) var(--s-6); }
+.split { display: grid; grid-template-columns: minmax(270px, min(36%, 440px)) minmax(0, 1fr); height: 100%; }
+.split-list { background: var(--panel); border-right: 1px solid var(--border-soft); overflow-y: auto; padding: var(--s-4); display: flex; flex-direction: column; gap: var(--s-2); }
+.split-detail { overflow-y: auto; padding: var(--s-4) var(--s-6) var(--s-6); }
 /* the list's filters: what to find, then two choices side by side, as wide as each other */
 .tasks-bar { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s-2); }
 .tasks-bar select { min-width: 0; }
@@ -1475,7 +1479,7 @@ button.btn-primary.btn-danger-solid:hover:not(:disabled) { background: var(--bad
 .tasks-empty { padding: var(--s-6) var(--s-3); text-align: center; }
 .tasks-empty .tile { margin-inline: auto; }
 /* the list has its title just above */
-.split-list .tasks-empty .tile, .tasks-list .tasks-empty .tile { display: none; }
+.split-list .tasks-empty .tile { display: none; }
 .page-title { display: flex; align-items: center; gap: 10px; margin: 0; font: 600 var(--fs-lg)/1.3 var(--sans); }
 .tasks-empty-title { font: 600 var(--fs-md) var(--sans); color: var(--text); margin-bottom: var(--s-1); }
 .tasks-group { margin-top: var(--s-2); }
@@ -1487,10 +1491,7 @@ button.btn-primary.btn-danger-solid:hover:not(:disabled) { background: var(--bad
    each of a dozen topics could not be told apart) */
 .notes-as { align-self: start; }
 @media (min-width: 961px) {
-  .split-map { grid-template-columns: minmax(0, 1fr); }
   .split-map.split-has-detail { grid-template-columns: minmax(0, 3fr) minmax(320px, 2fr); }
-  .split-map:not(.split-has-detail) .split-detail { display: none; }
-  .split-map:not(.split-has-detail) .split-list { border-right: 0; }
 }
 .notes-map { display: grid; gap: var(--s-3); width: 100%; }
 .map-topics { display: flex; flex-wrap: wrap; gap: var(--s-1); }
@@ -1735,7 +1736,14 @@ button.chip-pick.on { background: var(--accent-dim); }
 
 /* the task open */
 .task-detail { display: grid; gap: var(--s-2); width: 100%; }
-.task-detail-top { display: flex; align-items: center; gap: var(--s-2); }
+.task-detail-top { display: flex; align-items: flex-start; gap: var(--s-2); }
+.task-detail-top > :not(.detail-actions) { flex: 0 0 auto; }
+.task-detail-top > .ref-chip, .task-detail-top > .ref-no { align-self: center; }
+/* what does not fit goes to a second line whole; the close mark stays in its corner */
+.task-detail-top { flex-wrap: wrap; }
+.task-detail-top > .detail-unsent { flex: 1 0 100%; margin: 0; }
+.detail-actions { flex: 1 1 0; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--s-1) var(--s-2); }
+.detail-actions > button:not(.btn-on) { white-space: nowrap; }
 .task-back { display: none; }
 .task-title-input { font: 600 var(--fs-xl, 18px) var(--sans); border-color: transparent; background: none; resize: none; padding: var(--s-1) var(--s-2); margin-left: calc(var(--s-2) * -1); min-height: 0; overflow-wrap: anywhere; field-sizing: content; }
 .task-title-input:hover { border-color: var(--border-soft); }
@@ -1770,11 +1778,10 @@ button.chip-pick.on { background: var(--accent-dim); }
 /* one column: the list, or the task open with a way back */
 @media (max-width: 960px) {
   .navcontent.navcontent-wide { overflow: visible; }
-  .tasks, .split { grid-template-columns: minmax(0, 1fr); height: auto; }
-  .tasks-list, .split-list { background: none; border-right: 0; overflow: visible; }
-  .tasks-detail, .split-detail { overflow: visible; padding: var(--s-4); }
-  .tasks.tasks-has-detail .tasks-list, .split.split-has-detail .split-list { display: none; }
-  .tasks:not(.tasks-has-detail) .tasks-detail, .split:not(.split-has-detail) .split-detail { display: none; }
+  .split { grid-template-columns: minmax(0, 1fr); height: auto; }
+  .split-list { background: none; border-right: 0; overflow: visible; }
+  .split-detail { overflow: visible; padding: var(--s-4); }
+  .split.split-has-detail .split-list { display: none; }
   .task-back { display: inline-flex; }
   .task-fields { grid-template-columns: 80px minmax(0, 1fr); }
   .task-fields > .check, .task-fields > .tags-input, .task-fields > .task-wide { grid-column: span 1; }
@@ -1806,7 +1813,10 @@ button.chip-pick.on { background: var(--accent-dim); }
 .inbox-title { overflow-wrap: anywhere; min-width: 0; }
 .inbox-link { justify-self: start; font-size: var(--fs-sm); }
 .inbox-body { display: grid; gap: var(--s-2); }
-.topic-tools { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; font-size: var(--fs-sm); }
+.topic-tools { display: flex; align-items: center; gap: var(--s-1); font-size: var(--fs-sm); }
+.topic-tools > .faint.grow { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topic-tools > button:not(.btn-on) { flex: 0 0 auto; white-space: nowrap; }
+.topic-tools:has(> .btn-on), .topic-tools:has(> form) { flex-wrap: wrap; }
 .inbox-note { font-size: var(--fs-sm); line-height: 1.45; padding: var(--s-2) var(--s-3); border-radius: var(--r-sm); border: 1px solid; }
 .inbox-note.warn { background: var(--warn-bg); color: var(--text); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
 .inbox-note.bad { background: var(--bad-bg); color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, transparent); }
@@ -2295,3 +2305,85 @@ span.task-fold { cursor: default; }
 .saved-query:has(> .save-name) > .btn-danger { display: none; }
 /* the longer "Click again" stays on its line, under the pointer: moved, it would disarm */
 .saved-query:has(> .btn-danger.btn-on) > .btn-secondary:not(.btn-danger) { display: none; }
+
+/* ---------- folding: the lists of names, the halves of a panel, a list beside what is open ---------- */
+.mark-btn { display: inline-grid; place-items: center; flex: 0 0 auto; color: var(--text-dim); }
+.mark-btn .icon { width: 18px; height: 18px; }
+.panels-fold { display: none; }
+.nav-whose { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1 1 auto; }
+@media (min-width: 1100px) {
+  .panels-fold { display: inline-grid; align-self: center; }
+  .nav-folded > .toptabs { flex-basis: 56px; padding-inline: var(--s-2); }
+  .nav-folded > .toptabs .toptab { position: relative; justify-content: center; padding: 0; }
+  .nav-folded > .toptabs .nav-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .nav-folded > .toptabs .toptab-sep { height: 1px; padding: 0; margin: var(--s-2) 6px; overflow: hidden; font-size: 0; }
+  .nav-folded > .toptabs .toptab-sep:first-child { display: none; }
+  .nav-folded > .toptabs .toptab-count { position: absolute; top: 0; right: 0; margin: 0; }
+}
+@media (min-width: 961px) {
+  .navlay.nav-folded { grid-template-columns: 56px minmax(0, 1fr); }
+  .nav-folded > .navlist { padding-inline: var(--s-2); }
+  .nav-folded > .navlist .nav-whose { display: none; }
+  .nav-folded > .navlist .navlist-title { justify-content: center; padding-inline: 0; }
+  .nav-folded > .navlist .navlist-label { height: 1px; margin: var(--s-2) 6px; padding: 0; overflow: hidden; font-size: 0; }
+  .nav-folded > .navlist .navlist-title + .navlist-label { display: none; }
+  .nav-folded > .navlist .navitem { justify-content: center; padding: 0; }
+  .nav-folded > .navlist .nav-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .nav-folded > .navlist .nav-count { position: absolute; top: 0; right: 0; min-width: 16px; height: 16px; padding: 0 4px; }
+  /* a word would cover the icon: a dot, with the word in its title */
+  .nav-folded > .navlist .nav-paused { min-width: 9px; width: 9px; height: 9px; padding: 0; top: 4px; right: 4px; overflow: hidden; font-size: 0; }
+}
+
+/* the edge between the halves takes no room of its own; a folded half leaves a strip */
+.halves-edge { display: none; }
+@media (min-width: 961px) {
+  /* one row, never taller than the panel: a taller one let the whole window scroll */
+  .layout { grid-template-columns: minmax(400px, 40%) 0 minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .layout > .left { grid-area: 1 / 1; }
+  .layout > .right { grid-area: 1 / 3; }
+  .layout > .halves-edge { grid-area: 1 / 2; display: block; position: relative; z-index: 3; }
+  .halves-grip { position: absolute; top: 50%; left: 0; transform: translateY(-50%); display: grid; border: 1px solid var(--border-soft); border-left: 0; border-radius: 0 10px 10px 0; background: var(--panel); }
+  .halves-grip .mark-btn { width: 18px; height: 26px; min-height: 0; padding: 0; border-radius: 9px; }
+  .halves-grip .mark-btn .icon { width: 14px; height: 14px; }
+  .layout.left-away { grid-template-columns: 0 34px minmax(0, 1fr); }
+  .layout.right-away { grid-template-columns: minmax(0, 1fr) 34px 0; }
+  .layout.left-away > .left, .layout.right-away > .right { display: none !important; }
+  .halves-strip {
+    position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
+    border: 0; border-radius: 0; background: var(--side); color: var(--text-dim); font: 600 var(--fs-sm) var(--sans); writing-mode: vertical-rl; cursor: pointer;
+  }
+  .left-away .halves-strip { border-right: 1px solid var(--border-soft); }
+  .right-away .halves-strip { border-left: 1px solid var(--border-soft); }
+  .halves-strip:hover { background: var(--bg-hover); color: var(--text); }
+  .halves-news { position: absolute; top: calc(50% - 44px); left: 13px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent-fill); }
+
+  .split:not(.split-has-detail), .split.split-list-away { grid-template-columns: minmax(0, 1fr); }
+  .split:not(.split-has-detail) > .split-list { border-right: 0; }
+  .split:not(.split-has-detail):not(.split-map) > .split-list > :not(.seg, button) { width: 100%; }
+  .split:not(.split-has-detail):not(.split-map) > .split-list > :is(.seg, button) { align-self: flex-start; }
+  .split-list-away > .split-list { display: none; }
+}
+@media (max-width: 960px) { .detail-wide, .nav-fold { display: none; } }
+
+/* what is open in a narrow column: each field on its own line rather than two squeezed side by side */
+.task-detail { container-type: inline-size; }
+@container (max-width: 520px) {
+  .task-fields { grid-template-columns: 80px minmax(0, 1fr); }
+  .task-fields > .check, .task-fields > .tags-input, .task-fields > .task-wide { grid-column: span 1; }
+}
+/* the topic is named in the menu just above: a narrow list keeps the room for what can be done */
+@container (max-width: 380px) { .topic-tools:not(:has(> .btn-on)) > .faint.grow { display: none; } }
+
+/* a rule in a narrow form, on two lines: the name and where from, then the path with room to be read */
+.kv { container-type: inline-size; }
+@container (max-width: 560px) {
+  .kv-row.extract { grid-template-columns: minmax(0, 1fr) 96px 64px; }
+  .kv-row.extract + .kv-row.extract { margin-top: var(--s-2); }
+  .kv-row.extract > .arrow { display: none; }
+  .kv-row.extract > .btn-icon { grid-area: 1 / 3; width: 100%; }
+  .kv-row.extract > textarea.long { grid-area: 2 / 1 / auto / span 2; }
+  .kv-row.extract > .btn-sm:not(.btn-icon) { grid-area: 2 / 3; }
+}
+
+/* where the database is: the URL has a line of its own, long as they are */
+.db-where { display: grid; gap: var(--s-2); }

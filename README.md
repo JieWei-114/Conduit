@@ -166,6 +166,13 @@ arrow keys move between panels, Home and End to its ends. A panel with nothing o
 there (sources, connections), each a click away. On a phone the panels are one
 **Panel** menu.
 
+Every side can be folded away, and stays so the next time: the button beside **Conduit** leaves only the
+icons of the panels (the one at the top of the list in AI, Diag and Utils does the same there), and the
+two arrows on the line between a panel's form and its results hide one for the other to take the width;
+the strip left at the edge brings it back, with a dot when something changed there. In the AI panel a
+list has the whole width until you pick something; **✕** or <kbd>Esc</kbd> closes what is open, and the
+button at its top left hides the list while you read.
+
 The **gRPC, HTTP, DB, WS/SSE, Pulsar, and Kafka** panels use Chrome-style tabs
 (`+` / `✕` above the panel; an HTTP tab with changes neither sent nor saved asks for a second click
 before it closes). Each tab is an independent request or connection;

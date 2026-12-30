@@ -1,3 +1,4 @@
+import { Halves } from '../../components/Fold';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { SaveAs } from '../../components/SaveAs';
 import { useFlash } from '../../hooks/useFlash';
@@ -122,7 +123,7 @@ export default function DeployPanel() {
   // a pipeline that succeeded hands over to the rollout it deploys
   const [handOff, setHandOff] = useState<{ target: string; why: string } | null>(null);
   return (
-    <div className="layout">
+    <Halves>
       <div className="left">
         <PanelHead
           title="Deploy"
@@ -160,7 +161,7 @@ export default function DeployPanel() {
           pick('k8s');
         }}
       />
-    </div>
+    </Halves>
   );
 }
 

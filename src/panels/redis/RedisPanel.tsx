@@ -1,3 +1,4 @@
+import { Halves } from '../../components/Fold';
 import { memo, useEffect, useRef, useState } from 'react';
 import { redisChange, targetOf } from '../../lib/queryChanges';
 import { looksProd } from '../../components/KubeTarget';
@@ -757,7 +758,7 @@ export default function RedisPanel() {
   );
 
   return (
-    <div className="layout">
+    <Halves>
       {delAsk && (
         <ConfirmChange
           title={delAsk.title}
@@ -842,7 +843,9 @@ export default function RedisPanel() {
                 onChange={setHost}
               />
             </div>
-            <div className="conn-sm">
+          </div>
+          <div className="conn-row">
+            <div className="grow">
               <label htmlFor="redis-port">Port</label>
               <input
                 id="redis-port"
@@ -855,6 +858,27 @@ export default function RedisPanel() {
                 onChange={(e) => setPort(e.target.value)}
               />
             </div>
+            <div className="grow">
+              <label htmlFor="redis-db">DB</label>
+              <input
+                id="redis-db"
+                value={fromUrl.db ? parseUrl(host.trim()).db : db}
+                placeholder="0"
+                inputMode="numeric"
+                disabled={fromUrl.db}
+                title={fromUrl.db ? byUrl : 'The database number, 0 by default'}
+                aria-invalid={dbBad || undefined}
+                onChange={(e) => setDb(e.target.value)}
+              />
+            </div>
+            <button
+              className="btn-secondary"
+              disabled={!!pingStatus?.busy || !host.trim()}
+              onClick={ping}
+              title={host.trim() ? 'Send PING to check the connection' : 'Enter a host first'}
+            >
+              {pingStatus?.busy ? 'Pinging…' : 'Ping'}
+            </button>
           </div>
           <div className="conn-row">
             <div className="grow">
@@ -883,27 +907,6 @@ export default function RedisPanel() {
                 onChange={(e) => setPassword(e.target.value)}
               />
             </div>
-            <div className="conn-sm">
-              <label htmlFor="redis-db">DB</label>
-              <input
-                id="redis-db"
-                value={fromUrl.db ? parseUrl(host.trim()).db : db}
-                placeholder="0"
-                inputMode="numeric"
-                disabled={fromUrl.db}
-                title={fromUrl.db ? byUrl : 'The database number, 0 by default'}
-                aria-invalid={dbBad || undefined}
-                onChange={(e) => setDb(e.target.value)}
-              />
-            </div>
-            <button
-              className="btn-secondary"
-              disabled={!!pingStatus?.busy || !host.trim()}
-              onClick={ping}
-              title={host.trim() ? 'Send PING to check the connection' : 'Enter a host first'}
-            >
-              {pingStatus?.busy ? 'Pinging…' : 'Ping'}
-            </button>
           </div>
           <div className="inline mt-2">
             <label className="check" title={hostWantsTls(host) ? 'The Host is a rediss:// URL, so TLS is always on' : 'Connect over TLS (rediss://)'}>
@@ -1285,7 +1288,7 @@ export default function RedisPanel() {
           <InfoTab url={url} secrets={secrets} />
         </div>
       </div>
-    </div>
+    </Halves>
   );
 }
 

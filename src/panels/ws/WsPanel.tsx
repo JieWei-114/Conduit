@@ -1,3 +1,4 @@
+import { Halves } from '../../components/Fold';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useFlash } from '../../hooks/useFlash';
 import { SaveAs } from '../../components/SaveAs';
@@ -1102,7 +1103,7 @@ export default function WsPanel() {
         addTitle="New tab with the same connection"
       />
 
-      <div className="layout" data-ai-scope={tabScope(active)}>
+      <Halves data-ai-scope={tabScope(active)}>
         <div className="left">
           <PanelHead
             title="WebSocket / SSE"
@@ -1677,7 +1678,7 @@ export default function WsPanel() {
             )}
           </Section>
         </div>
-      </div>
+      </Halves>
     </div>
   );
 }

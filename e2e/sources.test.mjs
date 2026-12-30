@@ -355,7 +355,8 @@ describe('the Sources page', () => {
     await page.getByRole('button', { name: 'Delete' }).click();
     await page.waitForTimeout(700);
     await page.getByRole('button', { name: /Click again/ }).click();
-    await page.getByText('Pick a file', { exact: true }).waitFor();
+    // nothing is open any more: the list has the whole width
+    await page.locator('.ai-panel .split-detail').waitFor({ state: 'detached' });
     assert.ok(!(await api('/sources')).value.some((f) => f.name === 'pay.pdf'));
     assert.equal(readdirSync(join(c.dir, 'conduit-files')).length, before - 1);
     assert.ok(existsSync(join(c.dir, 'conduit-files/files.db')));

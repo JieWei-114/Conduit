@@ -1,3 +1,4 @@
+import { Halves } from '../../components/Fold';
 import { useEffect, useRef, useState } from 'react';
 import { reportAiResult, useAiPrepare, type AiTag } from '../../ai/assistant';
 import { AiNote } from '../../ai/AiNote';
@@ -696,7 +697,7 @@ export default function PulsarPanel() {
         </ConfirmChange>
       )}
 
-      <div className="layout">
+      <Halves>
         <div className="left">
           <PanelHead title="Pulsar" badge="pulsar-rs" tagline="Connect to a broker, then consume, publish, peek or inspect a topic. Each tab is its own consumer." />
           {active.ai && (
@@ -1307,7 +1308,7 @@ export default function PulsarPanel() {
             )}
           </div>
         </div>
-      </div>
+      </Halves>
     </div>
   );
 }

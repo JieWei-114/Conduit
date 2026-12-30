@@ -1,6 +1,7 @@
+import { DetailBar, Split } from '../../components/Fold';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
-import { PageTitle, DateField, MarkdownField, RefChip, useDraft, useLoad } from './ui';
+import { Blank, PageTitle, DateField, MarkdownField, RefChip, useDraft, useLoad } from './ui';
 import { openNotesOf } from './NotesPage';
 import { TopicTools } from './TopicTools';
 import { goTo } from '../../lib/nav';
@@ -39,7 +40,7 @@ function loadView(): { show: Show; topic: string } {
   }
 }
 
-export default function TasksPage({ focus, show }: { focus?: string | null; show?: { show: string; n: number } | null }) {
+export default function TasksPage({ focus, asked = 0, show }: { focus?: string | null; asked?: number; show?: { show: string; n: number } | null }) {
   const [view, setView] = useState(loadView);
   const [q, setQ] = useState('');
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -48,12 +49,17 @@ export default function TasksPage({ focus, show }: { focus?: string | null; show
   const [error, setError] = useState('');
   const [newTitle, setNewTitle] = useState('');
   const seq = useRef(0);
+  const close = () => {
+    setSelected(null);
+    // asked once: the task opened again later does not ask it again
+    setAskClose(null);
+  };
   // opened on one task (from the overview, the inbox): shown, whatever its status
   useEffect(() => {
     if (!focus) return;
     setSelected(focus);
     setView((v) => ({ ...v, show: 'all', topic: '' }));
-  }, [focus]);
+  }, [focus, asked]);
   // opened from an overview card: on what it counts, every topic
   useEffect(() => {
     if (show && SHOWS.some((x) => x.id === show.show)) keepView({ show: show.show as Show, topic: '' });
@@ -172,8 +178,12 @@ export default function TasksPage({ focus, show }: { focus?: string | null; show
   const current = listed ?? (alone && alone.id === selected ? alone : null);
 
   return (
-    <div className={`tasks ${current || selected ? 'tasks-has-detail' : ''}`}>
-      <div className="tasks-list">
+    <Split
+      className="tasks"
+      open={!!selected}
+      onClose={close}
+      list={
+        <>
         <PageTitle>Tasks</PageTitle>
         <input className="tasks-search" aria-label="Find tasks" placeholder="Find tasks…" value={q} spellCheck={false} onChange={(e) => setQ(e.target.value)} />
         <div className="tasks-bar">
@@ -254,28 +264,28 @@ export default function TasksPage({ focus, show }: { focus?: string | null; show
             </section>
           ))
         )}
-      </div>
-      <div className="tasks-detail">
+        </>
+      }
+    >
         {current ? (
           <TaskDetail
             key={current.id}
             t={current}
             hidden={!listed}
             topics={topics}
-            onBack={() => setSelected(null)}
+            onBack={close}
             onDeleted={() => setSelected(null)}
             onOpen={setSelected}
             askClose={askClose?.id === current.id ? askClose.n : 0}
             onSaved={(saved) => setTasks((ts) => ts.map((x) => (x.id === saved.id ? saved : x)))}
           />
         ) : (
-          <div className="tasks-empty">
-            <div className="tasks-empty-title">{selected ? 'Not in this list' : 'Pick a task'}</div>
-            <div className="hint">{selected ? 'It does not match what is shown: show all, or pick another.' : 'Its details, steps, links, how it was solved, and what changed open here.'}</div>
-          </div>
+          <>
+            <DetailBar backTo="Tasks" />
+            <Blank title="Not in this list">It does not match what is shown: show all, or pick another.</Blank>
+          </>
         )}
-      </div>
-    </div>
+    </Split>
   );
 }
 
@@ -504,12 +514,7 @@ function TaskDetail({
 
   return (
     <div className="task-detail">
-      <div className="task-detail-top">
-        <button type="button" className="btn-ghost btn-sm task-back" onClick={onBack}>
-          ← Tasks
-        </button>
-        <RefChip short={t.ref} />
-        <span className="grow" />
+      <DetailBar backTo="Tasks" lead={<RefChip short={t.ref} />}>
         {saved && (
           <span className="faint" role="status">
             Saved
@@ -536,7 +541,7 @@ function TaskDetail({
         >
           {t.subTotal > 0 ? 'Delete…' : del.showsArmed('d') ? confirmLabel('delete it') : 'Delete'}
         </button>
-      </div>
+      </DetailBar>
       {askDelete && t.subTotal > 0 && (
         <div
           ref={askRef}
@@ -763,6 +768,7 @@ function TaskDetail({
           )}
           <form
             className="tasks-new"
+            data-unsent
             onSubmit={(e) => {
               e.preventDefault();
               void addSub();
@@ -804,6 +810,7 @@ function TaskDetail({
       </ul>
       <form
         className="tasks-new"
+        data-unsent
         onSubmit={(e) => {
           e.preventDefault();
           if (!newStep.trim()) return;
@@ -1031,6 +1038,7 @@ function LinksEditor({ links, onChange }: { links: Link[]; onChange: (links: Lin
       )}
       <form
         className="task-link-new"
+        data-unsent
         onSubmit={(e) => {
           e.preventDefault();
           if (!ref.trim()) return;

@@ -1,3 +1,4 @@
+import { Halves } from '../../components/Fold';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useFlash } from '../../hooks/useFlash';
 import { Empty, PanelHead, SavedStart, Section } from '../../components/ui';
@@ -356,7 +357,7 @@ export default function MetricsPanel() {
   const everyOptions = prometheus ? LIVE_EVERY : EVERY;
 
   return (
-    <div className="layout">
+    <Halves>
       <div className="left">
         <PanelHead
           title="Metrics"
@@ -555,6 +556,6 @@ export default function MetricsPanel() {
           </>
         )}
       </div>
-    </div>
+    </Halves>
   );
 }

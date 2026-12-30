@@ -1,3 +1,4 @@
+import { Halves } from '../../components/Fold';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useFlash } from '../../hooks/useFlash';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
@@ -598,7 +599,7 @@ export default function DbPanel() {
         </ConfirmChange>
       )}
 
-      <div className="layout">
+      <Halves>
         <div className="left">
           <PanelHead
             title="Database"
@@ -678,9 +679,8 @@ export default function DbPanel() {
           {flashMsg && <div className="toast">{flashMsg}</div>}
 
           <Section title="Connection">
-            <div className="row">
+            <div className="db-where">
               <select
-                className="w-md"
                 aria-label="Driver"
                 value={form.driver}
                 onChange={(e) => {
@@ -1128,7 +1128,7 @@ export default function DbPanel() {
             </div>
           )}
         </div>
-      </div>
+      </Halves>
     </div>
   );
 }

@@ -1,3 +1,4 @@
+import { Halves } from '../../components/Fold';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { useFlash } from '../../hooks/useFlash';
 import { SaveAs } from '../../components/SaveAs';
@@ -1195,7 +1196,7 @@ export default function HttpPanel() {
         unsent={isDirty}
       />
 
-      <div className="layout">
+      <Halves>
         <div className="left" data-ai-scope={tabScope(active)}>
           <PanelHead
             title="HTTP"
@@ -1881,7 +1882,7 @@ export default function HttpPanel() {
             </div>
           )}
         </div>
-      </div>
+      </Halves>
     </div>
   );
 }

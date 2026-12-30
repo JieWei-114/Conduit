@@ -1,3 +1,5 @@
+import { NavTop } from '../../components/Fold';
+import { useFold } from '../../lib/folds';
 import { Here, Icon, toneOf } from '../../components/Icon';
 import { onOpenItem } from '../../lib/nav';
 import { MAX_RANDOM, opensslFor, randomText, sizeProblem, type RandomFormat } from './random';
@@ -135,6 +137,7 @@ export default function UtilsPanel() {
     }
   });
   const navlist = useActiveInView(sel);
+  const [fold] = useFold('utils.nav');
   const setSel = (t: Tool) => {
     setSelState(t);
     try {
@@ -240,8 +243,9 @@ export default function UtilsPanel() {
   };
 
   return (
-    <div className="navlay">
+    <div className={`navlay ${fold ? 'nav-folded' : ''}`}>
       <div className="navlist" ref={navlist}>
+        <NavTop title="Utils" fold="utils.nav" />
         {NAV.map((n) => [
           n.group && (
             <div key={`g-${n.group}`} className="navlist-label">
@@ -253,10 +257,11 @@ export default function UtilsPanel() {
             key={n.id}
             className={`navitem ${sel === n.id ? 'active' : ''}`}
             aria-pressed={sel === n.id}
+            title={fold ? n.label : undefined}
             onClick={() => setSel(n.id)}
           >
             <Icon name={n.id} tone={TONE[n.id]} />
-            {n.label}
+            <span className="nav-name">{n.label}</span>
           </button>,
         ])}
       </div>

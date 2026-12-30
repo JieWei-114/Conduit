@@ -1,3 +1,5 @@
+import { NavTop } from '../../components/Fold';
+import { useFold } from '../../lib/folds';
 import { Here, Icon, toneOf } from '../../components/Icon';
 import { useEffect, useRef, useState } from 'react';
 import { PUT_BACK, REPLACED, reportAiResult, useAiHeld, useAiPrepare, type AiTag } from '../../ai/assistant';
@@ -149,6 +151,7 @@ const HERE = Object.fromEntries(NAV.map((n) => [n.id, { icon: n.id, tone: TONE[n
 export default function DiagPanel() {
   const [sel, setSel] = useState<Tool>('tcp');
   const navlist = useActiveInView(sel);
+  const [fold] = useFold('diag.nav');
   const [f, setF] = useState<Persisted>(() => ({ ...DEF, ...loadJson(LS, {}) }));
   const set = <K extends keyof Persisted>(k: K, v: Persisted[K]) => setF((s) => ({ ...s, [k]: v }));
   useEffect(() => localStorage.setItem(LS, JSON.stringify(f)), [f]);
@@ -379,8 +382,9 @@ export default function DiagPanel() {
   };
 
   return (
-    <div className="navlay" ref={root}>
+    <div className={`navlay ${fold ? 'nav-folded' : ''}`} ref={root}>
       <div className="navlist" ref={navlist}>
+        <NavTop title="Diag" fold="diag.nav" />
         <div className="navlist-label">Network checks</div>
         {NAV.map((n) => (
           <button
@@ -388,10 +392,11 @@ export default function DiagPanel() {
             key={n.id}
             className={`navitem ${sel === n.id ? 'active' : ''}`}
             aria-pressed={sel === n.id}
+            title={fold ? n.label : undefined}
             onClick={() => setSel(n.id)}
           >
             <Icon name={n.id} tone={TONE[n.id]} />
-            {n.label}
+            <span className="nav-name">{n.label}</span>
           </button>
         ))}
       </div>

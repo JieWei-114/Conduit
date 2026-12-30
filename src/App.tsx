@@ -1,3 +1,5 @@
+import { MarkButton } from './components/Fold';
+import { unfoldFor, useFold } from './lib/folds';
 import { startTransition, useEffect, useState } from 'react';
 import { reportNotice, useStoreFailure, useStoreNotice } from './lib/storeStatus';
 import type { ExampleTarget } from './lib/examples';
@@ -20,7 +22,7 @@ import ConfigPanel from './panels/config/ConfigPanel';
 import MetricsPanel from './panels/metrics/MetricsPanel';
 import { Here, Icon, toneOf } from './components/Icon';
 import SettingsPanel from './panels/settings/SettingsPanel';
-import { startAi, useAiWaiting } from './ai/assistant';
+import { AI_ARRIVED, startAi, useAiWaiting, type AiArrived } from './ai/assistant';
 import { AiArrivals } from './ai/AiArrivals';
 import { call } from './ai/panel/api';
 import { useLoad } from './ai/panel/ui';
@@ -104,6 +106,7 @@ export default function App() {
   const [others, setOthers] = useState(false);
   useEffect(() => startTransition(() => setOthers(true)), []);
 
+  const [navFold, setNavFold] = useFold('panels');
   const [settings, setSettings] = useState(false);
   const [switching, setSwitching] = useState(false);
   // what the assistant prepared that waits, counted on each panel's tab
@@ -129,12 +132,25 @@ export default function App() {
       const t = TABS.find((x) => x.id === n || x.label.toLowerCase() === n);
       if (!t) return null;
       select(t.id);
+      // whatever is sent there is seen, also in a half that was folded away
+      document.querySelectorAll(`#panel-${t.id} .layout`).forEach(unfoldFor);
       return t.label;
     };
     // a panel opening another (Deploy a pod's log in Logs) goes the same way
     setNavigator(openPanel);
     return startAi(openPanel);
   }, [others]);
+
+  // what the assistant prepared goes in a panel's form: opened if it was folded away, or it would
+  // wait unseen by someone who is in that panel already
+  useEffect(() => {
+    const on = (e: Event) => {
+      const form = document.querySelector(`#panel-${(e as CustomEvent<AiArrived>).detail.target} .layout > .left`);
+      if (form) unfoldFor(form);
+    };
+    window.addEventListener(AI_ARRIVED, on);
+    return () => window.removeEventListener(AI_ARRIVED, on);
+  }, []);
 
   // the chosen tab scrolled into view when the tab row scrolls
   useEffect(() => {
@@ -155,6 +171,7 @@ export default function App() {
 
   const start = (t: Tab, example: ExampleTarget) => {
     select(t);
+    document.querySelectorAll(`#panel-${t} .layout`).forEach(unfoldFor);
     runExample(example);
   };
 
@@ -202,6 +219,7 @@ export default function App() {
           </span>
           <span className="brand-text">Conduit</span>
         </span>
+        <MarkButton mark="side" className="panels-fold" label={navFold ? 'Show the names of the panels' : 'Show only the icons of the panels'} onClick={() => setNavFold(navFold ? '' : 'icons')} />
         {/* a phone: the panels as one menu rather than rows of tabs */}
         <select
           className="toptabs-select"
@@ -279,7 +297,7 @@ export default function App() {
           onClose={() => setSwitching(false)}
         />
       )}
-      <div className="app-body">
+      <div className={`app-body ${navFold ? 'nav-folded' : ''}`}>
         <nav className="toptabs" role="tablist" aria-label="Panels" aria-orientation={aside ? 'vertical' : 'horizontal'}>
           {TABS.map((t, i) => [
             TABS[i - 1]?.group !== t.group && (
@@ -304,7 +322,7 @@ export default function App() {
               onKeyDown={(e) => onTabKey(e, i)}
             >
               <Icon name={t.id} tone={toneOf(t.group)} />
-              {t.label}
+              <span className="nav-name">{t.label}</span>
               {waitingIn(t.id) > 0 && (
                 <span
                   className={`toptab-count ${t.id === 'ai' && inbox?.blocking ? 'toptab-count-bad' : ''}`}
@@ -328,6 +346,7 @@ export default function App() {
         {TABS.map((t) => (
           <div
             key={t.id}
+            id={`panel-${t.id}`}
             className="panel-slot"
             role="tabpanel"
             aria-label={t.label}

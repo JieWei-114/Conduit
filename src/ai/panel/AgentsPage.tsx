@@ -1,3 +1,4 @@
+import { DetailBar, Split } from '../../components/Fold';
 import { useEffect, useState } from 'react';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
 import { CopyButton } from '../../components/AttemptLog';
@@ -8,18 +9,18 @@ import SkillTests from './SkillTests';
 
 /** Specialist agents the user names ("use the reviewer"). Skills, the procedures any of them
  *  follows, have a page of their own. */
-export default function AgentsPage({ focus = null }: { focus?: string | null }) {
-  return <Agents focus={focus} />;
+export default function AgentsPage({ focus = null, asked = 0 }: { focus?: string | null; asked?: number }) {
+  return <Agents focus={focus} asked={asked} />;
 }
 
 /** `focus`: an agent to open at once (from ⌘K), as Skills takes one. */
-function Agents({ focus }: { focus: string | null }) {
+function Agents({ focus, asked }: { focus: string | null; asked: number }) {
   const { value, error, reload, setError } = useLoad(() => call<Agent[]>('GET', '/agents'), ['agents']);
   const templates = useLoad(() => call<Record<string, string>[]>('GET', '/agents/templates'), []).value ?? [];
   const [selected, setSelected] = useState<string | null>(focus);
   useEffect(() => {
     if (focus) setSelected(focus);
-  }, [focus]);
+  }, [focus, asked]);
   const [name, setName] = useState('');
   const [from, setFrom] = useState('');
   const list = value ?? [];
@@ -37,8 +38,11 @@ function Agents({ focus }: { focus: string | null }) {
     }
   };
   return (
-    <div className={`split ${selected ? 'split-has-detail' : ''}`}>
-      <div className="split-list">
+    <Split
+      open={!!current}
+      onClose={() => setSelected(null)}
+      list={
+        <>
         <PageTitle>Agents</PageTitle>
         <form
           className="agent-new"
@@ -80,11 +84,11 @@ function Agents({ focus }: { focus: string | null }) {
             ))}
           </ul>
         )}
-      </div>
-      <div className="split-detail">
-        {current ? <AgentDetail key={current.id} a={current} onBack={() => setSelected(null)} /> : <Blank title="Pick an agent">How it works, its standards, its skills and tools, and its own instructions open here.</Blank>}
-      </div>
-    </div>
+        </>
+      }
+    >
+      {current && <AgentDetail key={current.id} a={current} onBack={() => setSelected(null)} />}
+    </Split>
   );
 }
 
@@ -124,11 +128,7 @@ function AgentDetail({ a: kept, onBack }: { a: Agent; onBack: () => void }) {
   };
   return (
     <div className="task-detail">
-      <div className="task-detail-top">
-        <button type="button" className="btn-ghost btn-sm task-back" onClick={onBack}>
-          ← Agents
-        </button>
-        <span className="grow" />
+      <DetailBar backTo="Agents">
         <CopyButton label="Copy as a Claude Code agent" title="Save it as .claude/agents/<name>.md, and Claude Code can run it as a subagent" text={() => call<string>('GET', `/agents/${a.id}/claude`)} />
         <button
           type="button"
@@ -146,7 +146,7 @@ function AgentDetail({ a: kept, onBack }: { a: Agent; onBack: () => void }) {
         >
           {del.showsArmed('d') ? confirmLabel('delete it: its instructions go and its tokens stop working') : 'Delete'}
         </button>
-      </div>
+      </DetailBar>
       <textarea className="task-title-input" aria-label="Name" rows={1} {...name} onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), (e.target as HTMLTextAreaElement).blur())} />
       <div className="hint m-0">Tell your assistant "use the {a.name.toLowerCase()} agent": it reads this with agent_get and works by it.</div>
       <ErrorLine error={error} />
@@ -238,12 +238,12 @@ function AgentDetail({ a: kept, onBack }: { a: Agent; onBack: () => void }) {
 
 /** Skills: procedures for a kind of work (the tools, the steps, the pitfalls) that every session
  *  follows when that work comes up, and the user calls as a prompt. */
-export function Skills({ focus = null }: { focus?: string | null }) {
+export function Skills({ focus = null, asked = 0 }: { focus?: string | null; asked?: number }) {
   const { value, error, reload, setError } = useLoad(() => call<Skill[]>('GET', '/agents/skills'), ['agents']);
   const [selected, setSelected] = useState<string | null>(focus);
   useEffect(() => {
     if (focus) setSelected(focus);
-  }, [focus]);
+  }, [focus, asked]);
   const [name, setName] = useState('');
   const list = value ?? [];
   const current = list.find((s) => s.id === selected) ?? null;
@@ -258,8 +258,11 @@ export function Skills({ focus = null }: { focus?: string | null }) {
     }
   };
   return (
-    <div className={`split ${selected ? 'split-has-detail' : ''}`}>
-      <div className="split-list">
+    <Split
+      open={!!current}
+      onClose={() => setSelected(null)}
+      list={
+        <>
         <PageTitle>Skills</PageTitle>
         <form
           className="tasks-new"
@@ -288,9 +291,11 @@ export function Skills({ focus = null }: { focus?: string | null }) {
             ))}
           </ul>
         )}
-      </div>
-      <div className="split-detail">{current ? <SkillDetail key={current.id} s={current} onBack={() => setSelected(null)} /> : <Blank title="Pick a skill">Its procedure opens here.</Blank>}</div>
-    </div>
+        </>
+      }
+    >
+      {current && <SkillDetail key={current.id} s={current} onBack={() => setSelected(null)} />}
+    </Split>
   );
 }
 
@@ -306,11 +311,7 @@ function SkillDetail({ s, onBack }: { s: Skill; onBack: () => void }) {
   const description = useDraft(s.description, (v) => save({ description: v }));
   return (
     <div className="task-detail">
-      <div className="task-detail-top">
-        <button type="button" className="btn-ghost btn-sm task-back" onClick={onBack}>
-          ← Skills
-        </button>
-        <span className="grow" />
+      <DetailBar backTo="Skills">
         <button
           type="button"
           className={`btn-ghost btn-sm btn-danger ${del.showsArmed('d') ? 'btn-on' : ''}`}
@@ -327,7 +328,7 @@ function SkillDetail({ s, onBack }: { s: Skill; onBack: () => void }) {
         >
           {del.showsArmed('d') ? confirmLabel('delete it') : 'Delete'}
         </button>
-      </div>
+      </DetailBar>
       <textarea className="task-title-input" aria-label="Name" rows={1} {...name} onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), (e.target as HTMLTextAreaElement).blur())} />
       <div className="hint m-0 skill-where">
         {skillHint(s.prompt).map((h) => (
