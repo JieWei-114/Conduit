@@ -121,7 +121,7 @@ export default function SourcesPage({ focus = null, asked = 0 }: { focus?: strin
                   <span>{KINDS[f.kind] ?? f.kind}</span>
                   <How f={f} />
                   {f.hidden && <span className="note-hidden">hidden from AI</span>}
-                  {!f.shared && <span className="note-hidden">only in a Slave chat</span>}
+                  {!f.shared && <span className="note-hidden">only in a Henchmen chat</span>}
                 </span>
               </button>
             </li>
@@ -202,7 +202,7 @@ function FileView({ f, n, onPage, onBack }: { f: Source; n: number; onPage: (n: 
       {f.kind === 'web' && <div className="hint m-0 src-url">{f.url}</div>}
       {!f.shared && (
         <div className="src-chat">
-          <span>Given to a chat in Slave: only that chat has it, and it goes when the chat is deleted.</span>
+          <span>Given to a chat in Henchmen: only that chat has it, and it goes when the chat is deleted.</span>
           <button type="button" className="btn-secondary btn-sm" onClick={() => does(call('PATCH', `/sources/${f.id}`, { shared: true }))}>
             Add to knowledge
           </button>

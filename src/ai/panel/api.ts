@@ -124,7 +124,7 @@ export interface Source {
   hidden: boolean;
   /** a web page's address */
   url: string;
-  /** in the user's knowledge; else one chat's in Slave, and not found by Ask */
+  /** in the user's knowledge; else one chat's in Henchmen, and not found by Ask */
   shared: boolean;
 }
 export interface SourcePage {

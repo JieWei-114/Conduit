@@ -54,7 +54,7 @@ pub struct Source {
     pub hidden: bool,
     /// a web page's address
     pub url: String,
-    /// in the user's knowledge; else given to a chat (in Slave) and only that chat's
+    /// in the user's knowledge; else given to a chat (in Henchmen) and only that chat's
     pub shared: bool,
 }
 
@@ -703,9 +703,9 @@ fn remove(id: i64) -> Result<(), String> {
     std::fs::remove_dir_all(&dir).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }).map_err(|e| format!("it is off the list, but its copy in {} could not be deleted ({e})", dir.display()))
 }
 
-// ---------- files given to a chat in Slave ----------
+// ---------- files given to a chat in Henchmen ----------
 
-/// What Slave calls, with its own key in place of the window's (see `mcp::hook`): a file given to
+/// What Henchmen calls, with its own key in place of the window's (see `mcp::hook`): a file given to
 /// a chat there is kept here, once, and read here; the chat has only what it was given. It goes
 /// with its last chat unless the user put it into their knowledge.
 pub fn chat_routes() -> Router {

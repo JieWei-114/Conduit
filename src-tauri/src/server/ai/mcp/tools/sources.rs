@@ -23,7 +23,7 @@ struct SourceReadArgs {
     pages: Option<String>,
     /// Or what you look for: the pages that bear on it, best first.
     q: Option<String>,
-    /// Filled in by Slave for a file given to its chat.
+    /// Filled in by Henchmen for a file given to its chat.
     chat: Option<String>,
 }
 

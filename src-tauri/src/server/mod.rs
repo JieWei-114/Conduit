@@ -252,7 +252,7 @@ fn has_session(headers: &HeaderMap) -> bool {
 /// nothing private) and the MCP endpoint (it has its own token) do not. Webhooks are captured on
 /// the receiver port only.
 pub(crate) fn needs_session(path: &str) -> bool {
-    // what Claude Code's hooks and Slave call: they carry an MCP token instead (see `ai::mcp::hook`)
+    // what Claude Code's hooks and Henchmen call: they carry an MCP token instead (see `ai::mcp::hook`)
     path.starts_with("/api/") && !matches!(path, "/api/ai/now" | "/api/ai/event" | "/api/ai/waits") && !path.starts_with("/api/ai/files/")
 }
 

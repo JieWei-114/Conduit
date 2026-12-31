@@ -531,7 +531,7 @@ function SiteView() {
   );
 }
 
-/** Every search, page and quote check of the assistants, Slave's local model among them. */
+/** Every search, page and quote check of the assistants, Henchmen's local model among them. */
 function SeenView() {
   const calls = useLoad(() => call<Call[]>('GET', '/sessions/calls?tool=web_'), ['activity']);
   return (

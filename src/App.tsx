@@ -463,7 +463,7 @@ function Welcome({
             </ol>
             <div className="welcome-tip">It reads only what you let it, every change waits for you, and the AI panel shows everything it did: tasks, notes, questions, rules.</div>
             <div className="welcome-tip">
-              Do you also use Slave? Conduit is what the agents know and what there is to do; Slave is who does it and how. What waits for your yes there shows in the Overview here.
+              Do you also use Henchmen? Conduit is what the agents know and what there is to do; Henchmen is who does it and how. What waits for your yes there shows in the Overview here.
             </div>
           </div>
           <button

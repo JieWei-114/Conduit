@@ -37,13 +37,13 @@ pub fn routes() -> Router {
         .route_layer(middleware::from_fn(require_hook_token))
 }
 
-/// Files given to a chat in Slave (`/api/ai/files/…`): with a token the user made (Rules, Tokens),
+/// Files given to a chat in Henchmen (`/api/ai/files/…`): with a token the user made (Rules, Tokens),
 /// as far as it may read files. Never with the hooks', nor the default one: that one is in the
 /// settings of every assistant, which could then add to the user's files unasked.
 pub fn file_routes() -> Router {
     async fn may(Extension(who): Extension<panel::rules::TokenIdentity>, request: Request, next: middleware::Next) -> Response {
         let refused = match agent_tools(&who) {
-            _ if who.token_id.is_none() => Some("files are taken with a token of their own: make one for Slave in Conduit (AI, Rules, Tokens)".to_string()),
+            _ if who.token_id.is_none() => Some("files are taken with a token of their own: make one for Henchmen in Conduit (AI, Rules, Tokens)".to_string()),
             Ok(tools) => panel::rules::refusal("source_read", tools.as_deref()),
             Err(why) => Some(why),
         };

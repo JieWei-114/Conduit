@@ -155,11 +155,11 @@ describe('files kept and read', () => {
   });
 });
 
-describe('files given to a chat in Slave', () => {
+describe('files given to a chat in Henchmen', () => {
   const chat = '0b0e7a5e-6f0e-4b8e-9d61-3a1f6c1f2a10';
   let made;
-  const slave = async (path, o = {}, key) => {
-    made ??= (await api('/rules/tokens', { method: 'POST', body: { name: 'slave' } })).value.token;
+  const chatApp = async (path, o = {}, key) => {
+    made ??= (await api('/rules/tokens', { method: 'POST', body: { name: 'chatApp' } })).value.token;
     const token = key ?? made;
     const r = await fetch(`http://127.0.0.1:${c.port}/api/ai/files/${path}`, { ...o, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' } });
     return { status: r.status, ...(await r.json().catch(() => ({}))) };
@@ -167,17 +167,17 @@ describe('files given to a chat in Slave', () => {
 
   it('are for that chat alone, until the user adds them to the knowledge', async () => {
     const text = 'The gate code changes every quarter. '.repeat(3);
-    assert.equal((await slave(`add?chat=${chat}&name=gate.txt`, { method: 'POST', body: text }, 'wrong')).status, 401);
+    assert.equal((await chatApp(`add?chat=${chat}&name=gate.txt`, { method: 'POST', body: text }, 'wrong')).status, 401);
     // the token every connected client holds is not one for this
     const everyones = (await c.api('/api/mcp/token')).json.token;
-    assert.ok([401, 403].includes((await slave(`add?chat=${chat}&name=gate.txt`, { method: 'POST', body: text }, everyones)).status));
-    const { file } = (await slave(`add?chat=${chat}&name=gate.txt`, { method: 'POST', body: text })).value;
+    assert.ok([401, 403].includes((await chatApp(`add?chat=${chat}&name=gate.txt`, { method: 'POST', body: text }, everyones)).status));
+    const { file } = (await chatApp(`add?chat=${chat}&name=gate.txt`, { method: 'POST', body: text })).value;
     await read(file.id);
-    const got = (await slave('read', { method: 'POST', body: JSON.stringify({ chat, files: [file.id], q: '', room: 5000 }) })).value;
+    const got = (await chatApp('read', { method: 'POST', body: JSON.stringify({ chat, files: [file.id], q: '', room: 5000 }) })).value;
     assert.equal(got[0].whole, true);
     assert.match(got[0].text, /gate code changes/);
     const other = chat.replace('0b0e', '1c1f');
-    assert.match((await slave('read', { method: 'POST', body: JSON.stringify({ chat: other, files: [file.id], room: 5000 }) })).error, /another chat/);
+    assert.match((await chatApp('read', { method: 'POST', body: JSON.stringify({ chat: other, files: [file.id], room: 5000 }) })).error, /another chat/);
     assert.match((await c.mcp('source_read', { id: file.ref })).text, /another chat/);
     assert.ok(!JSON.stringify((await c.mcp('source_list', {})).json).includes('gate.txt'));
     says([], 'nothing');
@@ -188,13 +188,13 @@ describe('files given to a chat in Slave', () => {
     assert.match((await c.mcp('source_read', { id: file.ref, q: 'gate code' })).text, /every quarter/);
     const found = (await c.mcp('source_list', { q: 'gate code quarter' })).json;
     assert.ok(found.pages.some((p) => JSON.stringify(p).includes(file.ref)), JSON.stringify(found));
-    await slave(`forget?chat=${chat}`, { method: 'POST' });
+    await chatApp(`forget?chat=${chat}`, { method: 'POST' });
     assert.ok((await api('/sources')).value.some((f) => f.id === file.id), 'what is in the knowledge stays');
   });
 
   it('go with their last chat', async () => {
-    const { file } = (await slave(`add?chat=${chat}&name=once.txt`, { method: 'POST', body: 'Only for this once.' })).value;
-    assert.equal((await slave(`forget?chat=${chat}`, { method: 'POST' })).value, 1);
+    const { file } = (await chatApp(`add?chat=${chat}&name=once.txt`, { method: 'POST', body: 'Only for this once.' })).value;
+    assert.equal((await chatApp(`forget?chat=${chat}`, { method: 'POST' })).value, 1);
     assert.ok(!(await api('/sources')).value.some((f) => f.id === file.id));
   });
 });
