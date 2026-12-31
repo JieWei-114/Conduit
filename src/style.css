@@ -416,6 +416,13 @@ kbd {
 }
 .action-bar { flex-wrap: nowrap; }
 .action-bar.has-note { flex-wrap: wrap; }
+/* several buttons: they stand last, under what is said about them, so Run stays under the pointer
+   when its label grows to ask once more */
+.action-bar.two-rows { flex-wrap: wrap; }
+.action-bar.two-rows > .hint { order: 1; flex: 1 1 14ch; }
+.action-bar.two-rows > label { order: 2; }
+.action-bar.two-rows > .spacer { order: 3; flex: 0 0 100%; height: 0; }
+.action-bar.two-rows > button { order: 4; }
 .action-bar.has-note > .status { flex: 1 1 100%; }
 .action-bar .hint { margin: 0; flex: 0 1 auto; min-width: 0; }
 .action-bar .spacer { margin-left: auto; }
@@ -1139,7 +1146,7 @@ button.eye[aria-pressed='true'] { color: var(--accent); }
   .op-out-label { white-space: nowrap; }
   /* the action bar's hint takes a line of its own under Send and Timeout, not a squeezed column */
   .action-bar { flex-wrap: wrap; }
-  .action-bar .hint { order: 3; flex: 1 1 100%; }
+  .action-bar:not(.two-rows) .hint { order: 3; flex: 1 1 100%; }
   /* a segmented choice wraps onto a second line rather than run past the screen */
   .seg { flex-wrap: wrap; height: auto; min-height: var(--h-ctl); }
   .seg button { height: calc(var(--h-ctl) - 6px); }
@@ -1415,7 +1422,22 @@ td.cell-actions { text-align: right; white-space: nowrap; }
 .confirm-inputs > div { display: contents; }
 .confirm-inputs dt { color: var(--text-dim); }
 .confirm-inputs dd { margin: 0; overflow-wrap: anywhere; }
-.confirm-actions { display: flex; justify-content: flex-end; gap: var(--s-2); margin-top: var(--s-2); }
+.confirm-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--s-2); margin-top: var(--s-2); }
+
+/* a mongosh script in DB: what it printed, and each step it took */
+.script-out { max-height: 50vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.rtable.script-steps td { white-space: nowrap; }
+.rtable.script-steps td.step-detail { white-space: normal; width: 100%; min-width: 16ch; font-family: var(--sans); }
+.script-last { margin-top: var(--s-4); }
+
+/* Redis → Lua: KEYS beside ARGV, the replies counted, the keys before and after */
+.lua { container-type: inline-size; }
+.lua-in { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s-3); }
+@container (max-width: 480px) { .lua-in { grid-template-columns: 1fr; } }
+.lua-replies td:first-child:not(:last-child) { width: 1%; white-space: nowrap; }
+.lua-replies pre { margin: 0; padding: 0; border: 0; background: none; white-space: pre-wrap; overflow-wrap: anywhere; }
+.lua-keys td { min-width: 12ch; }
+.lua-keys td:last-child { width: 1%; white-space: nowrap; }
 /* white on red at 4.5:1 or more in both themes: the dark theme's red is lighter, so the button's
    own is darker */
 button.btn-danger-solid { background: var(--bad-solid); border-color: var(--bad-solid); color: #fff; }
@@ -2387,3 +2409,93 @@ span.task-fold { cursor: default; }
 
 /* where the database is: the URL has a line of its own, long as they are */
 .db-where { display: grid; gap: var(--s-2); }
+
+/* checks on an answer, and values taken from one: every row on the same columns. Where it is
+   narrow each takes two lines (what and where, then how and against what), ✕ always at the end */
+.check-rows { container-type: inline-size; }
+.check-row { display: grid; grid-template-columns: 124px minmax(0, 1fr) 36px; gap: var(--s-2); align-items: center; }
+.check-row + .check-row { margin-top: var(--s-3); padding-top: var(--s-3); border-top: 1px solid var(--border-soft); }
+.check-row > :is(select, input) { width: 100%; min-width: 0; }
+.check-row > .c-x { grid-column: 3; grid-row: 1; justify-self: end; }
+.check-row > :is(.c-what, .t-name) { grid-column: 1; grid-row: 1; }
+.check-row > :is(.c-path, .t-secret) { grid-column: 2; grid-row: 1; }
+.check-row > :is(.c-op, .t-from) { grid-column: 1; grid-row: 2; }
+.check-row > :is(.c-value, .t-path) { grid-column: 2; grid-row: 2; }
+.check-row.no-path > .c-what, .check-row.no-from > .t-path { grid-column: 1 / 3; }
+.check-row.no-value > .c-op { grid-column: 1 / 3; }
+.check-row.no-from > .t-path { grid-row: 2; }
+.check-rows > .btn-sm { margin-top: var(--s-3); }
+.check-rows > .btn-sm:first-child { margin-top: 0; }
+@container (min-width: 460px) {
+  .check-row { grid-template-columns: 124px minmax(0, 1fr) 124px minmax(0, 1fr) 36px; }
+  .check-row + .check-row { margin-top: var(--s-2); padding-top: 0; border-top: 0; }
+  .check-row > .c-x { grid-column: 5; }
+  .check-row > * { grid-row: 1 !important; }
+  .check-row > .c-op { grid-column: 3; }
+  .check-row > .c-value { grid-column: 4; }
+  .check-row.no-value > .c-op { grid-column: 3 / 5; }
+  .take-row { grid-template-columns: minmax(0, 1fr) 124px minmax(0, 1fr) auto 36px; }
+  .take-row > .t-from { grid-column: 2; }
+  .take-row > .t-path { grid-column: 3; }
+  .take-row > .t-secret { grid-column: 4; }
+  .take-row.no-from > .t-path { grid-column: 2 / 4; }
+}
+.how-to { list-style: none; counter-reset: how; margin: 0; padding: 0; display: grid; gap: var(--s-4); text-align: left; max-width: 420px; }
+.how-to li { counter-increment: how; display: grid; grid-template-columns: 24px 1fr; column-gap: var(--s-3); font-size: var(--fs-sm); line-height: 1.5; }
+.how-to li::before { content: counter(how); grid-row: 1 / 3; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; border: 1px solid var(--border); background: var(--bg-inset); font-weight: 600; }
+.how-to li > span { color: var(--text-dim); }
+.flow-wait { margin-top: var(--s-3); }
+.checks-out { margin-bottom: var(--s-3); font-size: var(--fs-sm); }
+.checks-out ul, .checks-list, .plan-findings { list-style: none; margin: var(--s-2) 0 0; padding: 0; display: grid; gap: var(--s-1); }
+.checks-out li, .checks-list li, .plan-findings li { display: flex; gap: var(--s-2); align-items: flex-start; overflow-wrap: anywhere; }
+.checks-out .icon, .checks-list .icon, .plan-findings .icon { width: 16px; height: 16px; flex: none; margin-top: 2px; }
+.checks-list { font-size: var(--fs-sm); }
+
+/* one request sent many times at once */
+.at-once { display: grid; gap: var(--s-3); }
+.once-nums { gap: var(--s-2) var(--s-5, 24px); }
+.once-nums > label { flex: 0 1 280px; justify-content: space-between; margin: 0; }
+.at-once[hidden] { display: none; }
+.at-once .load-need { margin: 0; }
+.once-replies td { vertical-align: baseline; }
+.once-replies td:first-child { padding-left: 0; }
+.once-replies td:nth-child(-n + 2) { width: 1%; white-space: nowrap; }
+.once-replies pre { margin: var(--s-1) 0 0; padding: 0; border: 0; background: none; max-height: 12em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* DB: a change tried, and a plan */
+.tried td { vertical-align: middle; }
+.tried td:first-child { width: 1%; }
+.tried-diff del { color: var(--bad); }
+.tried-diff ins { color: var(--ok); text-decoration: none; font-weight: 600; }
+.plan-findings li { line-height: 1.5; }
+.plan-findings li:not(.text-warn) .icon { color: var(--ok); }
+.plan-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s-2); }
+.plan-steps li { display: grid; font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.plan-raw { max-height: 60vh; overflow: auto; }
+
+/* Flow */
+.flow-steps, .flow-results { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s-3); }
+.flow-steps > li, .flow-result { border: 1px solid var(--border-soft); border-radius: var(--r-md); padding: var(--s-3); min-width: 0; }
+.flow-steps fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.flow-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
+.flow-pick { width: 100%; margin-top: var(--s-2); }
+.flow-head > .spacer { margin-left: auto; }
+.flow-n, .flow-mark { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: var(--bg-inset); font-size: var(--fs-sm); font-weight: 600; }
+.flow-mark .icon { width: 16px; height: 16px; }
+.flow-n { border: 1px solid var(--border); }
+.flow-kind { color: var(--text-dim); font-size: var(--fs-sm); }
+.flow-more { display: flex; gap: var(--s-2); align-items: center; margin-top: var(--s-2); padding: var(--s-1) 0; border: 0; background: none; color: var(--text-dim); font-size: var(--fs-sm); text-align: left; overflow-wrap: anywhere; }
+.flow-body { margin-top: var(--s-2); }
+.flow-sub { font-weight: 600; font-size: var(--fs-sm); margin: var(--s-3) 0 var(--s-1); }
+.flow-results { margin-top: var(--s-3); }
+.flow-result { display: grid; gap: var(--s-2); }
+.flow-ok .flow-mark { color: var(--ok); background: var(--ok-bg); }
+.flow-bad { border-color: var(--bad); }
+.flow-bad .flow-mark { color: var(--bad); background: var(--bad-bg); }
+.flow-left { opacity: 0.7; }
+/* its words line up with the text above, not its padding */
+.flow-result .btn-ghost:first-child { margin-left: calc(var(--s-2) * -1); }
+.flow-answer { margin: 0; max-height: 40vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 620px) {
+  .panel-title { flex-wrap: wrap; }
+}

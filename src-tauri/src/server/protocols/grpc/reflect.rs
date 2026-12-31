@@ -838,6 +838,14 @@ async fn reflect_call(Json(req): Json<CallReq>) -> axum::response::Response {
     reflect_call_in(req, None).await.into_response()
 }
 
+/// One copy of a burst (see `burst.rs`): what `/reflect/call` takes and answers.
+pub(crate) async fn one(req: Value) -> Value {
+    match serde_json::from_value(req) {
+        Ok(r) => reflect_call_in(r, None).await.0,
+        Err(e) => json!({ "ok": false, "stage": "request", "error": e.to_string() }),
+    }
+}
+
 async fn reflect_call_in(req: CallReq, live_tx: Option<super::LiveTx>) -> Json<Value> {
     let target = req.target.unwrap_or_default();
     let service = req.service.unwrap_or_default();
@@ -977,6 +985,8 @@ async fn reflect_call_in(req: CallReq, live_tx: Option<super::LiveTx>) -> Json<V
             }
         });
     }
+    // connected already: a copy of a burst waits here for the others
+    crate::server::operate::burst::ready().await;
     let result = unary(channel, &path, payload, &headers, timeout_ms).await;
     let duration_ms = attempt.elapsed_ms() as u64;
 

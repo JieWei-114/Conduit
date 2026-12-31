@@ -60,6 +60,14 @@ struct SendReq {
     insecure: Option<bool>,
 }
 
+/// One copy of a burst (see `burst.rs`): what `/send` takes and answers.
+pub(crate) async fn one(req: Value) -> Value {
+    match serde_json::from_value(req) {
+        Ok(r) => send(Json(r)).await.0,
+        Err(e) => json!({ "ok": false, "stage": "request", "error": e.to_string() }),
+    }
+}
+
 async fn send(Json(req): Json<SendReq>) -> Json<Value> {
     let url = req.url.unwrap_or_default();
     let method = req.method.unwrap_or_else(|| "GET".into()).to_uppercase();
@@ -198,6 +206,7 @@ async fn send(Json(req): Json<SendReq>) -> Json<Value> {
         rb = rb.header(k, v);
     }
 
+    crate::server::operate::burst::ready().await;
     let attempt = Attempt::start(&method, &url, h.clone(), logged_body, body_bytes);
     let resp = match rb.send().await {
         Ok(r) => r,

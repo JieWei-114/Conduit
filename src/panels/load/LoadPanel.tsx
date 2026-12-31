@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ConfirmButton } from '../../components/ConfirmButton';
 import { LineChart } from '../../components/LineChart';
 import { Empty, PanelHead, Section, usePersist } from '../../components/ui';
-import { answered } from '../../ai/panel/api';
+import { loadApi as api, Needed, type Need } from '../../components/LoadNeed';
 import { fmtBytes } from '../../lib/share';
 import { activeEnv, NO_REQUEST_VARS, resolve, useEnvs } from '../../lib/vars';
 import { against, changes, holdsSecret, ms, readRequests } from './requests';
@@ -44,12 +44,6 @@ interface All {
   mine: string[];
   prod: boolean;
 }
-interface Need {
-  need?: 'mine' | 'prod' | 'proof';
-  host: string;
-  path?: string;
-  word?: string;
-}
 interface Setup {
   requests: string;
   users: number;
@@ -68,9 +62,6 @@ const SIZES: { name: string; what: string; set: Pick<Setup, 'users' | 'rate' | '
   { name: 'Steady', what: '100 a second, 60 s', set: { users: 200, rate: 100, seconds: 60, ramp: 10 } },
 ];
 const START: Setup = { requests: '', ...SIZES[0].set, timeoutMs: 10_000, stopErrors: 20, stopMs: 5000 };
-
-const api = <T,>(path: string, method = 'GET', body?: unknown) =>
-  answered<T>({ method, headers: body === undefined ? undefined : { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }, path, '/api/load');
 
 function saved(): Setup {
   try {
@@ -234,54 +225,6 @@ export default function LoadPanel() {
             ))}
           </div>
         </Section>
-      )}
-    </div>
-  );
-}
-
-/** What stands in the way, and how to go on. */
-function Needed({ n, done, fail }: { n: Need; done: () => void; fail: (e: string) => void }) {
-  const go = (path: string, body: unknown) => api(path, 'POST', body).then(done, (e: Error) => fail(e.message));
-  return (
-    <div className="load-need" role="region" aria-label="Before it starts">
-      {n.need === 'mine' && (
-        <>
-          <b>Is {n.host} yours to test?</b>
-          <div>It is on a private network. A test can slow it down for everyone who uses it: be sure it is your team’s, and that they know.</div>
-          <div>
-            <ConfirmButton action="confirm" className="btn-secondary" onConfirm={() => go('/mine', { host: n.host, on: true })}>
-              It is ours: start
-            </ConfirmButton>
-          </div>
-        </>
-      )}
-      {n.need === 'prod' && (
-        <>
-          <b>{n.host} looks like production</b>
-          <div>Real users would feel it. Test a copy of it when there is one.</div>
-          <div>
-            <ConfirmButton action="allow production" className="btn-secondary btn-danger" onConfirm={() => go('/prod', { on: true })}>
-              Allow production, and start
-            </ConfirmButton>
-          </div>
-        </>
-      )}
-      {n.need === 'proof' && (
-        <>
-          <b>Show that {n.host} is yours</b>
-          <div>It is on the internet. Put this word, alone, at this address of the site; it is looked for at each start. Only its owner can do that.</div>
-          <div>
-            <code>{n.path}</code>
-          </div>
-          <div>
-            <code>{n.word}</code>
-          </div>
-          <div>
-            <button type="button" className="btn-secondary" onClick={done}>
-              It is there: start
-            </button>
-          </div>
-        </>
       )}
     </div>
   );

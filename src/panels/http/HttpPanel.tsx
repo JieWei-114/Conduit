@@ -19,24 +19,25 @@ import { addFlags, tabScope, useFlagGuard, useFlagTabs } from '../../ai/AiFlags'
 import {
   activeEnv,
   extractInto,
+  fillPlain,
   type Extracted,
   maskSecrets,
-  NO_REQUEST_VARS,
   previewVars,
   resolve,
   sentWithoutVars,
   usesVars,
   useEnvs,
-  type RequestVars,
 } from '../../lib/vars';
-import { appendQuery } from '../../lib/url';
+import { fillHttp, headersOf, schemeMissing, httpAnswer, httpRequest, hydrate, LS_SAVED, METHOD_RE, notReady, onlyReads, applyRendered, sendsBody, sentHeadersOf, templatesOf, timeoutOk, urlOf, chars, type BodyKind, type FileItem, type HttpForm, type HttpResult, type KV } from './httpForm';
+import { AtOnce, useBursts } from '../../components/AtOnce';
+import { CheckResults, ChecksBox } from '../../components/Checks';
 import { parseCurl, splitUrl, type CurlRequest } from './curl';
+import { hostOf } from '../../lib/url';
 import { fmtBytes, isSensitiveHeader, MASK, maskDeep, maskHeaderValue, maskJsonBody, maskUrl, shellQuote, storedBytes } from '../../lib/share';
 import { OPEN_HTTP, OPEN_REQUEST, type OpenHttp } from '../../lib/nav';
 
 const LS_FORM = 'conduit.http.form.v2';
 const LS_TABS = 'conduit.http.tabs.v1';
-const LS_SAVED = 'conduit.http.saved.v1';
 const LS_HISTORY = 'conduit.http.history.v1';
 const HISTORY_MAX = 30;
 /** What History keeps of a response body, and of a request body too long to send again from it. */
@@ -55,80 +56,6 @@ const HISTORY_BODIES_MAX = 4 * 1024 * 1024;
 const DRAFT_BODIES_MAX = 4 * 1024 * 1024;
 
 const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
-/** A method name as HTTP allows it (a token): PURGE, PROPFIND, QUERY and the like are sent too. */
-const METHOD_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
-/** What Conduit's server takes in one request; files travel base64, a third larger. */
-const REQUEST_MAX = 48 * 1024 * 1024;
-type BodyKind = 'none' | 'json' | 'raw' | 'form' | 'multipart';
-
-interface KV {
-  key: string;
-  value: string;
-}
-interface FileItem {
-  field: string;
-  name: string;
-  contentB64: string;
-  /** its content is not kept (a draft, History or a saved request): it must be picked again */
-  missing?: boolean;
-}
-
-interface HttpForm {
-  method: string;
-  url: string;
-  query: KV[];
-  headers: string; // extra headers, k: v per line
-  auth: AuthState;
-  bodyKind: BodyKind;
-  body: string; // json/raw text
-  form: KV[];
-  files: FileItem[];
-  timeoutMs: string;
-  /** follow redirects (the default), or show the redirect itself */
-  followRedirects: boolean;
-  /** send even when the server's certificate cannot be verified */
-  insecure: boolean;
-  /** `{{name}}` variables, computed values and response extraction for this request. */
-  vars: RequestVars;
-  /** The body was cut where it was kept (History, or a draft over 1 MB): its whole length in
-   *  characters. It is not sent, nor saved, until the whole body is put back (pasted over all of
-   *  it, or cleared and written again): an edit inside it keeps it cut. */
-  bodyCut?: number;
-}
-
-interface HttpResult {
-  ok: boolean;
-  status?: number;
-  statusText?: string;
-  headers?: Record<string, string>;
-  bodyText?: string;
-  truncated?: boolean;
-  durationMs?: number;
-  size?: number;
-  error?: string;
-  binary?: boolean;
-  contentType?: string;
-  bodyBase64?: string;
-  /** false when the body was cut and the server did not say how long it is */
-  sizeKnown?: boolean;
-  /** bytes of the body read and shown (after decoding) */
-  shownBytes?: number;
-  /** the Content-Encoding undone to show the body, its decoded size, and whether that is all */
-  decoded?: { encoding: string; bytes: number; complete: boolean };
-  /** why a compressed body is shown as received, or only in part */
-  decodeError?: string;
-  /** why the body broke off after the part shown (the connection failed while it was counted) */
-  bodyError?: string;
-  /** where the request ended up, when redirects were followed */
-  finalUrl?: string;
-  redirects?: { status: number; url: string }[];
-  /** why, when the request was sent and failed on the way */
-  detail?: AttemptError;
-  log?: AttemptLog;
-  /** the secret values this request was sent with, masked out of a copied log */
-  secrets?: string[];
-}
-
 interface HttpHist {
   at: string;
   form: HttpForm;
@@ -159,22 +86,6 @@ interface HttpHist {
   };
 }
 
-const DEFAULTS: HttpForm = {
-  method: 'GET',
-  url: '',
-  query: [],
-  headers: '',
-  auth: AUTH_DEFAULTS,
-  bodyKind: 'none',
-  body: '',
-  form: [],
-  files: [],
-  timeoutMs: '15000',
-  followRedirects: true,
-  insecure: false,
-  vars: NO_REQUEST_VARS,
-};
-
 const tryParse = parseBody;
 
 function loadJson<T>(key: string, fallback: T): T {
@@ -183,19 +94,6 @@ function loadJson<T>(key: string, fallback: T): T {
   } catch {
     return fallback;
   }
-}
-
-/** Merge saved partial into DEFAULTS, keeping nested objects complete. */
-function hydrate(saved: Partial<HttpForm>): HttpForm {
-  return {
-    ...DEFAULTS,
-    ...saved,
-    auth: { ...AUTH_DEFAULTS, ...(saved.auth ?? {}) },
-    query: saved.query ?? [],
-    form: saved.form ?? [],
-    files: (saved.files ?? []).map((f) => (f.contentB64 ? f : { ...f, missing: true })),
-    vars: { ...NO_REQUEST_VARS, ...(saved.vars ?? {}) },
-  };
 }
 
 /** Files as kept in storage: their names and fields, not their content (up to 25 MB each). */
@@ -262,121 +160,8 @@ function keptRequestBody(f: HttpForm): string | null {
 }
 
 /** A count of characters as the window says it: "20,000 characters". */
-function chars(n: number): string {
-  return `${n.toLocaleString('en-US')} character${n === 1 ? '' : 's'}`;
-}
-
-/** Why `f` cannot be sent as it stands, or null. */
-function notReady(f: HttpForm): string | null {
-  const url = f.url.trim();
-  if (!url) return 'Enter a URL first.';
-  if (schemeMissing(url)) return 'Start the URL with http:// or https://.';
-  if (!METHOD_RE.test(f.method)) return 'The method is one word of letters, such as GET or PURGE.';
-  if (!timeoutOk(f.timeoutMs)) return 'Timeout is a whole number of milliseconds, 1 or more.';
-  if (f.bodyCut && sendsBody(f) && (f.bodyKind === 'json' || f.bodyKind === 'raw'))
-    return `Only the first ${chars(f.body.length)} of this body (${f.bodyCut.toLocaleString('en-US')}) were kept: put the whole body back to send it.`;
-  if (sendsBody(f) && f.bodyKind === 'multipart') {
-    const missing = f.files.filter((x) => x.missing).map((x) => x.name);
-    if (missing.length) return `Pick ${missing.join(', ')} again: file content is not kept.`;
-    const size = f.files.reduce((n, x) => n + x.contentB64.length, 0) + f.body.length;
-    if (size > REQUEST_MAX) return `The files come to ${fmtBytes((size * 3) / 4)}; Conduit sends at most about ${fmtBytes((REQUEST_MAX * 3) / 4)} in one request.`;
-  }
-  return null;
-}
-
-/** Whether `url` lacks a scheme; a `{{variable}}` at the start can hold one. */
-function schemeMissing(url: string): boolean {
-  const u = url.trim();
-  return !!u && !/^[a-z][a-z0-9+.-]*:\/\//i.test(u) && !u.startsWith('{{');
-}
-
-function timeoutOk(t: string): boolean {
-  return /^\d+$/.test(t.trim()) && Number(t) >= 1;
-}
-
 function hasAuth(a: AuthState): boolean {
   return !!(authHeader(a) || (a.type === 'oauth2' && (a.oauthClientId || a.oauthClientSecret)));
-}
-
-/** Whether `f` sends a body at all. */
-function sendsBody(f: HttpForm): boolean {
-  return f.bodyKind !== 'none' && f.method !== 'GET' && f.method !== 'HEAD';
-}
-
-/**
- * The text fields `f` will actually send that may hold `{{name}}` references, keyed by how
- * an error should name them. Fields a send leaves out (another auth type's, a body on GET)
- * are not filled, so a stale reference there cannot block the request.
- */
-function templatesOf(f: HttpForm): Record<string, string> {
-  const t: Record<string, string> = { URL: f.url, headers: f.headers };
-  if (f.auth.type === 'bearer' || f.auth.type === 'oauth2') t['auth token'] = f.auth.bearer;
-  if (f.auth.type === 'basic') {
-    t['auth user'] = f.auth.basicUser;
-    t['auth password'] = f.auth.basicPass;
-  }
-  if (f.auth.type === 'raw') t['auth value'] = f.auth.raw;
-  f.query.forEach((q, i) => {
-    t[`query param ${i + 1} name`] = q.key;
-    t[`query param ${i + 1} value`] = q.value;
-  });
-  if (sendsBody(f) && (f.bodyKind === 'json' || f.bodyKind === 'raw')) t.body = f.body;
-  if (sendsBody(f) && (f.bodyKind === 'form' || f.bodyKind === 'multipart'))
-    f.form.forEach((q, i) => {
-      t[`form field ${i + 1} name`] = q.key;
-      t[`form field ${i + 1} value`] = q.value;
-    });
-  return t;
-}
-
-/** `f` with the fields `templatesOf(f)` named replaced by their filled values in `r`. */
-function applyRendered(f: HttpForm, r: Record<string, string>): HttpForm {
-  const v = (key: string, fallback: string) => r[key] ?? fallback;
-  return {
-    ...f,
-    url: v('URL', f.url),
-    headers: v('headers', f.headers),
-    body: v('body', f.body),
-    auth: {
-      ...f.auth,
-      bearer: v('auth token', f.auth.bearer),
-      basicUser: v('auth user', f.auth.basicUser),
-      basicPass: v('auth password', f.auth.basicPass),
-      raw: v('auth value', f.auth.raw),
-    },
-    query: f.query.map((q, i) => ({ key: v(`query param ${i + 1} name`, q.key), value: v(`query param ${i + 1} value`, q.value) })),
-    form: f.form.map((q, i) => ({ key: v(`form field ${i + 1} name`, q.key), value: v(`form field ${i + 1} value`, q.value) })),
-  };
-}
-
-/**
- * Request headers of `f`: the extra header lines, then its Authorization. Names are matched
- * without case, so one name is sent once: a later line replaces an earlier one, and the Auth
- * box replaces an Authorization line.
- */
-function headersOf(f: HttpForm): Record<string, string> {
-  const out: Record<string, string> = {};
-  const put = (k: string, v: string) => {
-    for (const old of Object.keys(out)) if (old.toLowerCase() === k.toLowerCase()) delete out[old];
-    out[k] = v;
-  };
-  for (const line of f.headers.split('\n')) {
-    const i = line.indexOf(':');
-    if (i > 0) put(line.slice(0, i).trim(), line.slice(i + 1).trim());
-  }
-  const a = authHeader(f.auth);
-  if (a) put('authorization', a);
-  return out;
-}
-
-/** The headers `f` sends: its own, plus a content type for a JSON or text body that names none
- *  (a server reading a body by its type would otherwise not read it at all). */
-function sentHeadersOf(f: HttpForm): Record<string, string> {
-  const headers = headersOf(f);
-  const named = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
-  if (sendsBody(f) && !named && f.bodyKind === 'json') headers['content-type'] = 'application/json';
-  if (sendsBody(f) && !named && f.bodyKind === 'raw') headers['content-type'] = 'text/plain; charset=utf-8';
-  return headers;
 }
 
 /** A file name for a downloaded body: the server's (Content-Disposition), else one from its type. */
@@ -403,14 +188,6 @@ function downloadName(headers: Record<string, string> | undefined, contentType: 
   return `response.${ext[ct] ?? 'bin'}`;
 }
 
-
-/** The URL of `f` with its query parameters appended. */
-function urlOf(f: HttpForm): string {
-  const active = f.query.filter((q) => q.key);
-  if (!active.length) return f.url;
-  const qs = active.map((q) => `${encodeURIComponent(q.key)}=${encodeURIComponent(q.value)}`).join('&');
-  return appendQuery(f.url, qs);
-}
 
 // ── Chrome-style request tabs: each tab is an independent request; history +
 // saved requests are shared. Mirrors the gRPC panel.
@@ -685,6 +462,7 @@ export default function HttpPanel() {
   const [busyMap, setBusyMap] = useState<Record<number, boolean>>({});
   const result = resultsMap[activeId] ?? null;
   const busy = !!busyMap[activeId];
+  const bursts = useBursts();
   const [showHeaders, setShowHeaders] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const [respView, setRespView] = useState<BodyViewKind>('tree');
@@ -692,7 +470,7 @@ export default function HttpPanel() {
     loadJson<HttpHist[]>(LS_HISTORY, []).map((h) => ({ ...h, form: { ...h.form, files: withoutFileContent(h.form.files ?? []) } })),
   );
   const [histFilter, setHistFilter] = useState('');
-  const [tab, setTab] = useState<'response' | 'history'>('response');
+  const [tab, setTab] = useState<'response' | 'once' | 'history'>('response');
   // each tab's form as it was last opened, sent or saved (in memory): a tab that differs has
   // changes of its own, and opening something else must not replace them
   const bases = useRef<Record<number, string>>(null!);
@@ -800,44 +578,27 @@ export default function HttpPanel() {
     // fill {{variables}} first; a request that cannot be filled is not sent
     let out = sentForm;
     let secrets: string[] = [];
-    const templates = templatesOf(sentForm);
-    if (usesVars(Object.values(templates), sentForm.vars)) {
-      try {
-        const resolved = await resolve(templates, sentForm.vars, activeEnv(envs), ctl.signal);
-        out = applyRendered(sentForm, resolved.rendered);
-        secrets = resolved.secrets;
-      } catch (e: any) {
-        if (ctl.signal.aborted) return cancelled();
-        delete aborts.current[tid];
-        const error = `variables: ${e?.message ?? e}`;
-        setResultsMap((m) => ({ ...m, [tid]: { ok: false, error } }));
-        setBusyMap((m) => ({ ...m, [tid]: false }));
-        // the assistant learns why nothing went out; the tab stays its own, so a later Send still reports
-        if (aiTag) reportAiResult(aiTag, { sent: false, error: maskSecrets(error, aiSecrets({ env: activeEnv(envs), vars: sentForm.vars.vars, auth: sentForm.auth, filled: [] })) }, true);
-        return;
-      }
+    const env = activeEnv(envs); // as it is now: what the answer extracts must not judge the answer
+    try {
+      ({ form: out, secrets } = await fillHttp(sentForm, activeEnv(envs), ctl.signal));
+    } catch (e: any) {
+      if (ctl.signal.aborted) return cancelled();
+      delete aborts.current[tid];
+      const error = `variables: ${e?.message ?? e}`;
+      setResultsMap((m) => ({ ...m, [tid]: { ok: false, error } }));
+      setBusyMap((m) => ({ ...m, [tid]: false }));
+      // the assistant learns why nothing went out; the tab stays its own, so a later Send still reports
+      if (aiTag) reportAiResult(aiTag, { sent: false, error: maskSecrets(error, aiSecrets({ env: activeEnv(envs), vars: sentForm.vars.vars, auth: sentForm.auth, filled: [] })) }, true);
+      return;
     }
     if (ctl.signal.aborted) return cancelled();
-    const kindForServer = out.bodyKind === 'json' ? 'raw' : out.bodyKind;
-    const headers = sentHeadersOf(out);
     let res: HttpResult;
     try {
       res = await fetch('/api/http/send', {
         method: 'POST',
         signal: ctl.signal,
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          url: urlOf(out),
-          method: out.method,
-          headers,
-          bodyKind: kindForServer,
-          body: out.body,
-          form: out.form.filter((f) => f.key),
-          files: out.files.filter((f) => f.field && f.name && !f.missing),
-          timeoutMs: Number(out.timeoutMs) || 15000,
-          followRedirects: out.followRedirects,
-          insecure: out.insecure,
-        }),
+        body: JSON.stringify(httpRequest(out)),
       }).then(async (r) => {
         // Conduit's own server answers JSON; anything else (a crash page, a proxy) is named, not parsed
         const raw = await r.text();
@@ -857,6 +618,7 @@ export default function HttpPanel() {
     if (ctl.signal.aborted) return cancelled();
     delete aborts.current[tid];
     res.secrets = secrets;
+    res.fill = (t) => fillPlain(t, env, sentForm.vars);
     setResultsMap((m) => ({ ...m, [tid]: res }));
     bases.current[tid] = JSON.stringify(sentForm); // sent, so kept in History: nothing to lose
     // every secret the request carried or could echo: the environment's and the request's secret
@@ -1640,6 +1402,8 @@ export default function HttpPanel() {
             />
           </Section>
 
+          <ChecksBox key={`checks-${active.id}`} value={form.checks} onChange={(v) => set('checks', v)} />
+
           <div className="action-bar">
             {busy ? (
               <button className="btn-secondary" title="Stop waiting for this response" onClick={() => aborts.current[active.id]?.abort()}>
@@ -1691,6 +1455,16 @@ export default function HttpPanel() {
             </button>
             <button
               type="button"
+              className={tab === 'once' ? 'tab active' : 'tab'}
+              role="tab"
+              aria-selected={tab === 'once'}
+              title="Send this request many times at the same moment, to see whether what should happen once can happen twice"
+              onClick={() => setTab('once')}
+            >
+              Send many
+            </button>
+            <button
+              type="button"
               className={tab === 'history' ? 'tab active' : 'tab'}
               role="tab"
               aria-selected={tab === 'history'}
@@ -1700,6 +1474,23 @@ export default function HttpPanel() {
             </button>
           </div>
 
+          <div hidden={tab !== 'once'}>
+            <AtOnce
+              key={active.id}
+              {...bursts(active.id)}
+              request={JSON.stringify([{ ...form, checks: [] }, envs.active])}
+              blocked={blocked}
+              changes={!onlyReads(form.method)}
+              where={hostOf(previewVars(form.url, activeEnv(envs), form.vars))}
+              checks={form.checks}
+              build={async (signal) => {
+                if (!guard.allow()) throw new Error('fields are still to fill, at the top: press again to send it anyway');
+                const env = activeEnv(envs);
+                const { form: out, secrets } = await fillHttp(form, env, signal);
+                return { kind: 'http', request: httpRequest(out), secrets, fill: (t) => fillPlain(t, env, form.vars), read: (r) => httpAnswer(r as HttpResult) };
+              }}
+            />
+          </div>
           {tab === 'response' && (
             <>
               {busy && <OutcomeView o={{ ok: false, busy: true, text: `Sending ${form.method} ${form.url}…` }} secrets={[]} />}
@@ -1737,6 +1528,7 @@ export default function HttpPanel() {
                   )}
                 </div>
               )}
+              {result?.ok && !busy && <CheckResults checks={form.checks} answer={httpAnswer(result)} fill={result.fill ?? ((t) => fillPlain(t, activeEnv(envs), form.vars))} secrets={result.secrets ?? []} />}
               {result?.ok && result.decodeError && <div className="hint text-warn break mb-2">{result.decodeError}</div>}
               {result?.ok && result.bodyError && <div className="hint text-warn break mb-2">{result.bodyError}</div>}
               {result?.ok && result.finalUrl && (

@@ -2,7 +2,8 @@ import { useEffect, useRef, type ReactNode } from 'react';
 
 /** A confirmation of a change to something running: what, where (production in red), the
  *  assistant's note when it asked for it, and the one button that does it. Cancel has the focus,
- *  so an Enter pressed by habit does nothing; Esc cancels. */
+ *  so an Enter pressed by habit does nothing; Esc cancels, and so does a click outside unless
+ *  `hold`. `extra` is a second way to say yes. */
 export function ConfirmChange({
   title,
   where,
@@ -13,6 +14,9 @@ export function ConfirmChange({
   busy,
   ready = true,
   error,
+  cancel: cancelText = 'Cancel',
+  extra,
+  hold,
   onConfirm,
   onCancel,
 }: {
@@ -26,6 +30,9 @@ export function ConfirmChange({
   /** false while what it is about is still being read: nothing to confirm yet */
   ready?: boolean;
   error?: string;
+  cancel?: string;
+  extra?: { label: string; title?: string; onClick: () => void };
+  hold?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -50,7 +57,7 @@ export function ConfirmChange({
     return () => window.removeEventListener('keydown', keys);
   }, []);
   return (
-    <div className="modal" onClick={() => !busy && onCancel()}>
+    <div className="modal" onClick={() => !busy && !hold && onCancel()}>
       <div ref={box} className={`modal-box confirm-box ${prod ? 'confirm-prod' : ''}`} role="alertdialog" aria-modal="true" aria-label={title} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <span className="out-title">{title}</span>
@@ -67,8 +74,13 @@ export function ConfirmChange({
         )}
         <div className="confirm-actions">
           <button ref={cancel} className="btn-secondary" disabled={busy} onClick={onCancel}>
-            Cancel
+            {cancelText}
           </button>
+          {extra && (
+            <button className="btn-secondary" disabled={busy || !ready} title={extra.title} onClick={extra.onClick}>
+              {extra.label}
+            </button>
+          )}
           <button className={prod ? 'btn-primary btn-danger-solid' : 'btn-primary'} disabled={busy || !ready} onClick={onConfirm}>
             {busy ? 'Working…' : confirm}
           </button>

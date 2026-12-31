@@ -1,5 +1,6 @@
 import { isDriver, type Driver } from './dbText';
 
+export const LS_CONNS = 'conduit.db.conns.v1';
 export const LS_QUERIES = 'conduit.db.queries.v1';
 
 /** A query kept under a name. `conn` is the name of the saved connection it was written on, never

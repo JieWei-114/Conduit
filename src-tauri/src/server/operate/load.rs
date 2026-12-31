@@ -203,6 +203,12 @@ async fn blocked(u: &url::Url, h: &Host) -> Result<Option<Value>, String> {
     }
 }
 
+/// What stands in the way of sending `url` many requests at once, as the window shows it.
+pub(super) async fn needs(url: &str) -> Result<Option<Value>, String> {
+    let (u, h) = look_up(url).await?;
+    blocked(&u, &h).await
+}
+
 // ---------- the test ----------
 
 /// Times in microseconds, each kept to a hundredth of itself: millions fit in a few KB.

@@ -1,6 +1,6 @@
 {
   "name": "conduit",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "description": "Local multi-protocol backend debug console (Tauri + Rust)",
   "author": "conduit",
   "private": true,

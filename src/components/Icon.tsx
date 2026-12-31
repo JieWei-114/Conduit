@@ -22,6 +22,10 @@ const DRAWN: Record<string, ReactNode> = {
   utils: <><path d="M14.5 6.5a4 4 0 0 0-5 5L4 17l3 3 5.5-5.5a4 4 0 0 0 5-5L15 12l-3-3z" /></>,
   ai: <><path d="M20 12a8 8 0 0 1-8 8H4l1.7-3A8 8 0 1 1 20 12z" /><path d="M9 11v2M15 11v2" /></>,
   settings: <><circle cx="12" cy="12" r="3" /><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" /></>,
+  flow: <><circle cx="5" cy="6" r="2.5" /><circle cx="19" cy="18" r="2.5" /><path d="M7.5 6H15a3 3 0 0 1 0 6H9a3 3 0 0 0 0 6h7.5" /></>,
+  yes: <path d="m5 12.5 4.5 4.5L19 7.5" />,
+  warn: <><path d="M12 4 2.5 20h19z" /><path d="M12 10v4.5M12 17.2v.1" /></>,
+  no: <path d="m6.5 6.5 11 11M17.5 6.5l-11 11" />,
   // pages of the AI panel
   overview: <><rect x="4" y="4" width="7" height="9" rx="1.5" /><rect x="4" y="16" width="7" height="4" rx="1.5" /><rect x="14" y="4" width="6" height="4" rx="1.5" /><rect x="14" y="11" width="6" height="9" rx="1.5" /></>,
   inbox: <><path d="M4 13 7 5h10l3 8v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" /><path d="M4 13h5l1 2h4l1-2h5" /></>,

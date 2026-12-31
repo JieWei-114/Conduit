@@ -66,7 +66,7 @@ struct ProducePrepareArgs {
 struct DbPrepareArgs {
     /// A saved database connection's name (connections lists them).
     connection: String,
-    /// The query to run: SQL, or for MongoDB its JSON ({collection, filter} and so on). One
+    /// The query to run: SQL, or for MongoDB its JSON ({collection, filter} and so on) or a mongosh script. One
     /// that changes data asks the user twice before it runs.
     query: String,
     /// One short line for the user: what this query is for.

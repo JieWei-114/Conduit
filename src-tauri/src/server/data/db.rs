@@ -15,10 +15,16 @@ use serde_json::{json, Value};
 use tokio_postgres::types::{FromSql, Kind, Type};
 use url::Url;
 
+use super::mongo_script;
+
+#[path = "explain.rs"]
+mod explain;
+#[path = "try_out.rs"]
+mod try_out;
 use crate::server::attempt::{self, Attempt, Reply};
 
 /// Rows a query hands back to the panel; the rest are counted, not sent.
-const ROWS_MAX: usize = 500;
+pub(super) const ROWS_MAX: usize = 500;
 /// Rows copied into the attempt record, enough to recognise the result.
 const LOG_ROWS: usize = 20;
 /// How long Postgres, MySQL and MongoDB get to open a connection.
@@ -41,6 +47,8 @@ pub fn routes() -> Router {
     Router::new()
         .route("/query", post(query))
         .route("/cancel", post(cancel))
+        .route("/script", post(mongo_script::start))
+        .route("/script/answer", post(mongo_script::answer))
         .route("/schema", post(schema))
         .route("/columns", post(columns))
 }
@@ -65,7 +73,8 @@ async fn cancel(Json(req): Json<CancelReq>) -> Json<Value> {
     if let Some(n) = &found {
         n.notify_one();
     }
-    Json(json!({ "ok": true, "cancelled": found.is_some() }))
+    let script = req.id.as_deref().is_some_and(mongo_script::cancel);
+    Json(json!({ "ok": true, "cancelled": found.is_some() || script }))
 }
 
 #[derive(Deserialize)]
@@ -84,11 +93,27 @@ struct QueryReq {
     /// How long it may run, in seconds (see [`query_limit`]).
     #[serde(rename = "timeoutS")]
     timeout_s: Option<f64>,
+    #[serde(default)]
+    how: How,
+}
+
+/// What Run, Preview changes, Why slow and a flow's step ask for.
+#[derive(Deserialize, Default, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum How {
+    #[default]
+    Run,
+    /// Only if it reads, where the database itself refuses writes.
+    Read,
+    /// Run it, show what it changes, roll it back (see `try_out.rs`).
+    Try,
+    /// How the database gets at the rows (see `explain.rs`).
+    Explain,
 }
 
 /// The time a query asked for, whole seconds kept within [`QUERY_TIMEOUT_RANGE_S`]; the default
 /// when none (or not a number).
-fn query_limit(asked: Option<f64>) -> Duration {
+pub(super) fn query_limit(asked: Option<f64>) -> Duration {
     asked
         .filter(|t| t.is_finite() && *t > 0.0)
         .map(|t| {
@@ -192,20 +217,20 @@ fn stop_note(driver: &str) -> &'static str {
 }
 
 /// Why a call failed, before it becomes an attempt record.
-struct DbErr {
+pub(super) struct DbErr {
     stage: &'static str,
-    chain: Vec<String>,
+    pub(super) chain: Vec<String>,
     /// false when the call was refused before anything went to the server
     sent: bool,
     timed_out: bool,
     timeout_ms: u64,
     /// the database itself answered with an error (bad SQL, wrong password), not the network
     server: bool,
-    hints: Vec<String>,
+    pub(super) hints: Vec<String>,
 }
 
 impl DbErr {
-    fn input(message: impl Into<String>) -> Self {
+    pub(super) fn input(message: impl Into<String>) -> Self {
         Self {
             stage: "request",
             chain: vec![message.into()],
@@ -235,7 +260,7 @@ impl DbErr {
         }
     }
 
-    fn timeout(stage: &'static str, limit: Duration) -> Self {
+    pub(super) fn timeout(stage: &'static str, limit: Duration) -> Self {
         let ms = limit.as_millis() as u64;
         Self {
             stage,
@@ -250,7 +275,7 @@ impl DbErr {
 
 async fn schema(Json(req): Json<SchemaReq>) -> Json<Value> {
     let driver = req.driver.unwrap_or_default();
-    let url = req.url.unwrap_or_default().trim().to_string();
+    let url = clean_url(&req.url.unwrap_or_default());
     let what = match driver.as_str() {
         "clickhouse" => "SHOW TABLES",
         "postgres" => PG_TABLES,
@@ -310,6 +335,19 @@ async fn schema(Json(req): Json<SchemaReq>) -> Json<Value> {
     }
 }
 
+/// A connection URL as pasted: the quotes a `.env` or JSON line leaves around it (or at one end
+/// only) come off, which no URL holds as they are. A `key=value` string keeps its own quotes.
+pub(super) fn clean_url(raw: &str) -> String {
+    let quote = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`');
+    let bare = raw.trim_matches(quote);
+    let scheme = bare.split_once("://").is_some_and(|(s, _)| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    if scheme { bare } else { raw.trim() }.to_string()
+}
+
 /// A listed table as SQL names it, quoted for the driver so mixed case and odd characters
 /// work: `"schema"."Table"` on Postgres (the list shows `schema.table`, or the bare name in
 /// public), `` `t-1` `` on MySQL and ClickHouse; a MongoDB collection as it is.
@@ -339,7 +377,7 @@ struct ColumnsReq {
 /// MongoDB has no columns: the fields of up to 100 documents, with the types seen in each.
 async fn columns(Json(req): Json<ColumnsReq>) -> Json<Value> {
     let driver = req.driver.unwrap_or_default();
-    let url = req.url.unwrap_or_default().trim().to_string();
+    let url = clean_url(&req.url.unwrap_or_default());
     let table = req.table.unwrap_or_default();
     let attempt = Attempt::start(
         &format!("COLUMNS ({driver})"),
@@ -545,13 +583,17 @@ fn bson_type(v: &mongodb::bson::Bson) -> String {
 
 async fn query(Json(req): Json<QueryReq>) -> Json<Value> {
     let driver = req.driver.unwrap_or_default();
-    let run = run_query(
-        driver.clone(),
-        req.url.unwrap_or_default().trim().to_string(),
-        req.query.unwrap_or_default(),
-        false,
-        query_limit(req.timeout_s),
-    );
+    let (url, text, limit) = (clean_url(&req.url.unwrap_or_default()), req.query.unwrap_or_default(), query_limit(req.timeout_s));
+    let how = req.how;
+    let run = {
+        let driver = driver.clone();
+        async move {
+            match how {
+                How::Run | How::Read => run_query(driver, url, text, how == How::Read, limit).await,
+                How::Try | How::Explain => look_into(driver, url, text, how, limit).await,
+            }
+        }
+    };
     let Some(id) = req.id.filter(|i| !i.is_empty()) else {
         return run.await;
     };
@@ -569,6 +611,35 @@ async fn query(Json(req): Json<QueryReq>) -> Json<Value> {
     };
     running().remove(&id);
     out
+}
+
+/// Try or explain `query`: the answer has `tried` or `plan` in place of rows.
+async fn look_into(driver: String, url: String, query: String, how: How, limit: Duration) -> Json<Value> {
+    let trying = how == How::Try;
+    let attempt = Attempt::start(&format!("{} ({driver})", if trying { "TRY" } else { "EXPLAIN" }), &shown_url(&url), HashMap::new(), Value::from(query.clone()), query.len());
+    let run = async {
+        if url.is_empty() {
+            return Err(DbErr::input("missing connection url"));
+        }
+        if query.trim().is_empty() {
+            return Err(DbErr::input("empty query"));
+        }
+        match (how, driver.as_str()) {
+            (How::Try, "postgres") => try_out::postgres(&url, &query).await.map(|t| t.json()),
+            (How::Try, "mysql") => try_out::mysql(&url, &query).await.map(|t| t.json()),
+            (How::Try, _) => Err(DbErr::input("only Postgres and MySQL can take a change back")),
+            _ => explain::explain(&driver, &url, &query, limit).await.map(explain::Plan::json),
+        }
+    };
+    match within(limit, &driver, run).await {
+        Ok(v) => {
+            let bytes = serde_json::to_vec(&v).map_or(0, |b| b.len());
+            let body = if trying { json!({ "affected": v["affected"], "keptNothing": true }) } else { v["findings"].clone() };
+            let log = attempt.succeeded(Reply { status: 0, headers: &HashMap::new(), trailers: None, body, bytes });
+            Json(json!({ "ok": true, (if trying { "tried" } else { "plan" }): v, "durationMs": attempt.elapsed_ms(), "log": log }))
+        }
+        Err(e) => fail(&attempt, &driver, &url, e).await,
+    }
 }
 
 /// Run `query` and answer as the panel's query endpoint does. With `read_only`, the query must
@@ -650,7 +721,7 @@ pub(crate) async fn run_query(
 
 /// The failure shape every panel shares: `{ ok:false, stage, error, detail, durationMs, log }`,
 /// with the database's own hints added to the attempt's.
-async fn fail(attempt: &Attempt, driver: &str, raw_url: &str, e: DbErr) -> Json<Value> {
+pub(super) async fn fail(attempt: &Attempt, driver: &str, raw_url: &str, e: DbErr) -> Json<Value> {
     // the database answered: no network probe or hint under a SQL or credentials error
     let (mut error, mut log) = if e.server {
         attempt.server_refused(e.stage, e.chain.clone(), "database")
@@ -765,7 +836,7 @@ fn db_hints(driver: &str, raw_url: &str, chain: &[String]) -> Vec<String> {
 }
 
 /// The connection string as it may appear in a record: passwords replaced.
-fn shown_url(raw: &str) -> String {
+pub(super) fn shown_url(raw: &str) -> String {
     attempt::redact_url(raw)
 }
 
@@ -1699,7 +1770,7 @@ const SQL_READ_VERBS: [&str; 8] = [
 ];
 
 /// MongoDB commands that only read: one list with the panel's (`src/lib/mongo-reads.json`).
-static MONGO_READ_COMMANDS: once_cell::sync::Lazy<Vec<String>> = once_cell::sync::Lazy::new(|| {
+pub(super) static MONGO_READ_COMMANDS: once_cell::sync::Lazy<Vec<String>> = once_cell::sync::Lazy::new(|| {
     let file: Value = serde_json::from_str(include_str!("../../../../src/lib/mongo-reads.json"))
         .expect("src/lib/mongo-reads.json is valid JSON");
     file["commands"]
@@ -2971,9 +3042,14 @@ fn my_value(
             // Bytes that are not text, as Postgres shows BYTEA: `\x` and hex.
             Err(_) => Value::from(format!("\\x{}", hex::encode(b))),
         },
-        MV::Date(y, mo, d, h, mi, s, us) => Value::from(format!(
-            "{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}.{us:06}"
-        )),
+        MV::Date(y, mo, d, ..) if col_type == mysql_async::consts::ColumnType::MYSQL_TYPE_DATE => {
+            Value::from(format!("{y:04}-{mo:02}-{d:02}"))
+        }
+        // as MySQL writes one: no fraction when it has none
+        MV::Date(y, mo, d, h, mi, s, us) => {
+            let part = if *us > 0 { format!(".{us:06}") } else { String::new() };
+            Value::from(format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}{part}"))
+        }
         MV::Time(neg, d, h, mi, s, us) => {
             let sign = if *neg { "-" } else { "" };
             Value::from(format!("{sign}{d} {h:02}:{mi:02}:{s:02}.{us:06}"))
@@ -3073,7 +3149,7 @@ fn mongo_select_timeout(url: &str) -> Duration {
         .unwrap_or(MONGO_SELECT_TIMEOUT)
 }
 
-fn mongo_err(stage: &'static str, e: &mongodb::error::Error, url: &str) -> DbErr {
+pub(super) fn mongo_err(stage: &'static str, e: &mongodb::error::Error, url: &str) -> DbErr {
     use mongodb::error::ErrorKind;
     let mut chain: Vec<String> = Vec::new();
     let mut cur: Option<&(dyn StdError + 'static)> = Some(e);
@@ -3088,6 +3164,11 @@ fn mongo_err(stage: &'static str, e: &mongodb::error::Error, url: &str) -> DbErr
     match e.kind.as_ref() {
         ErrorKind::Command(_) | ErrorKind::Write(_) | ErrorKind::Authentication { .. } => {
             d.server = true
+        }
+        // the URL itself cannot be read: nothing went out, so it is no network failure
+        ErrorKind::InvalidArgument { message, .. } if stage == "connect" => {
+            d.sent = false;
+            d.chain = vec![format!("the connection URL is not right: {message}")];
         }
         ErrorKind::ServerSelection { message, .. } => {
             let servers = mongo_servers(message);
@@ -3120,7 +3201,7 @@ fn mongo_err(stage: &'static str, e: &mongodb::error::Error, url: &str) -> DbErr
 }
 
 /// The database a MongoDB URL names, or `test` (as the shell does) with a note saying so.
-async fn mongo_db(url: &str) -> Result<(mongodb::Database, Option<String>), DbErr> {
+pub(super) async fn mongo_db(url: &str) -> Result<(mongodb::Database, Option<String>), DbErr> {
     let mut opts = mongodb::options::ClientOptions::parse(url)
         .await
         .map_err(|e| mongo_err("connect", &e, url))?;
@@ -3157,7 +3238,7 @@ fn bson_to_json(doc: mongodb::bson::Document) -> Value {
     typed_json(mongodb::bson::Bson::Document(doc))
 }
 
-fn typed_json(v: mongodb::bson::Bson) -> Value {
+pub(super) fn typed_json(v: mongodb::bson::Bson) -> Value {
     use mongodb::bson::Bson;
     match v {
         Bson::Int64(i) => serde_json::json!({ "$numberLong": i.to_string() }),
@@ -3180,7 +3261,7 @@ fn typed_json(v: mongodb::bson::Bson) -> Value {
 /// `{n: 5}` there stores a Double 5. Here 5 stays the integer it was typed as (what the drivers
 /// for typed languages do), `{"$numberDouble": "5"}` says a double, and an integer is never
 /// rounded through a double.
-fn json_to_doc(v: &Value) -> Result<mongodb::bson::Document, DbErr> {
+pub(super) fn json_to_doc(v: &Value) -> Result<mongodb::bson::Document, DbErr> {
     use mongodb::bson::Bson;
     match Bson::try_from(v.clone()) {
         Ok(Bson::Document(d)) => Ok(d),
@@ -3204,7 +3285,7 @@ fn mongo_window(requested: Option<u64>, default: u64) -> (u64, u64) {
 }
 
 /// Every key in `docs`, in the order first seen.
-fn doc_columns(docs: &[Value]) -> Vec<String> {
+pub(super) fn doc_columns(docs: &[Value]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for d in docs {
         if let Some(m) = d.as_object() {
@@ -3224,9 +3305,16 @@ async fn mongo_run(url: &str, query: &str, read_only: bool, limit: Duration) -> 
     use mongodb::bson::Document;
 
     let q: Value = serde_json::from_str(query).map_err(|e| {
+        // the panel runs a script on its own route; this is a caller that takes JSON alone
+        let script = !query.trim_start().starts_with(['{', '[']);
         DbErr::input(format!(
-            "the MongoDB query is not valid JSON ({}); see the placeholder for the shape",
-            attempt::describe(&e)
+            "the MongoDB query is not valid JSON ({}); {}",
+            attempt::describe(&e),
+            if script {
+                "a mongosh script runs only from the DB panel, where the user allows each write"
+            } else {
+                "see the placeholder for the shape"
+            }
         ))
     })?;
     let to_doc = json_to_doc;
@@ -4404,6 +4492,41 @@ mod tests {
             "host=h password=••• dbname=d"
         );
     }
+    #[test]
+    fn a_pasted_url_loses_the_quotes_around_it() {
+        for raw in [
+            "\"mongodb://h/db?a=b\"",
+            "mongodb://h/db?a=b\"",
+            " 'mongodb://h/db?a=b' ",
+            "mongodb://h/db?a=b",
+        ] {
+            assert_eq!(clean_url(raw), "mongodb://h/db?a=b", "{raw}");
+        }
+        // a key=value string's last quote closes a value
+        assert_eq!(
+            clean_url(" host=h password='a b' "),
+            "host=h password='a b'"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_url_mongodb_cannot_read_is_not_a_network_error() {
+        let r = run_query(
+            "mongodb".into(),
+            "mongodb://127.0.0.1:1/db?readPreference=nope".into(),
+            r#"{"collection":"c"}"#.into(),
+            false,
+            QUERY_TIMEOUT,
+        )
+        .await
+        .0;
+        assert_eq!(r["detail"]["kind"], "request", "{r}");
+        assert!(
+            r["error"].as_str().unwrap().contains("the connection URL"),
+            "{r}"
+        );
+    }
+
     #[test]
     fn a_query_timeout_is_kept_within_its_range() {
         assert_eq!(query_limit(None), QUERY_TIMEOUT);

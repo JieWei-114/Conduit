@@ -315,18 +315,26 @@ export function maskSecrets(text: string, secrets: string[]): string {
 /** What a send's extract rules did, as the assistant is told: the names saved, or why none were. */
 export type Extracted = { env: string; names: string[] } | { error: string };
 
-/**
- * Read `rules` out of a response into the environment `envName` (the one the request was sent
- * with). `jsonBody` is false when the body is not JSON (protobuf text), so a JSON rule can say
- * why it cannot apply. Throws naming the rule that found nothing.
- */
-export async function extractInto(
-  rules: Extract[],
-  response: { body: string; headers: Record<string, string>; jsonBody: boolean },
-  envName: string,
-): Promise<{ env: string; names: string[] }> {
+/** `text` with the plain variables filled in, secret ones too: to compare with, never to show.
+ *  Nothing when it names one that is computed or unknown. */
+export function fillPlain(text: string, env: Env | undefined, req: RequestVars): string | undefined {
+  const values = baseVars(env, req);
+  for (const c of req.computed) delete values[c.name.trim()];
+  let missing = false;
+  const out = text.replace(/(\\?)\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (whole, escaped: string, name: string) => {
+    if (escaped) return whole.slice(1);
+    if (Object.prototype.hasOwnProperty.call(values, name)) return values[name];
+    missing = true;
+    return whole;
+  });
+  return missing ? undefined : out;
+}
+
+/** Read `rules` out of a response: the values by name. `jsonBody` is false when the body is not
+ *  JSON (protobuf text), so a JSON rule can say why it cannot apply. Throws naming the rule that
+ *  found nothing. */
+export async function readExtract(rules: Extract[], response: { body: string; headers: Record<string, string>; jsonBody: boolean }): Promise<Record<string, string>> {
   const active = rules.filter((r) => r.name.trim() && r.path.trim());
-  if (!active.length) return { env: envName, names: [] };
   const values: Record<string, string> = {};
   const fromJson = active.filter((r) => r.from === 'json');
   if (fromJson.length && !response.jsonBody)
@@ -357,6 +365,17 @@ export async function extractInto(
     if (key === undefined) throw new Error(`extract \`${r.name}\`: no response header "${r.path}"`);
     values[r.name.trim()] = response.headers[key];
   }
-  writeToEnv(envName, values, new Set(active.filter((r) => r.secret).map((r) => r.name.trim())));
+  return values;
+}
+
+/** Read `rules` out of a response into the environment `envName` (the one the request was sent
+ *  with): see `readExtract`. */
+export async function extractInto(
+  rules: Extract[],
+  response: { body: string; headers: Record<string, string>; jsonBody: boolean },
+  envName: string,
+): Promise<{ env: string; names: string[] }> {
+  const values = await readExtract(rules, response);
+  if (Object.keys(values).length) writeToEnv(envName, values, new Set(rules.filter((r) => r.secret).map((r) => r.name.trim())));
   return { env: envName, names: Object.keys(values) };
 }

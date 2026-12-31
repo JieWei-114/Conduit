@@ -155,6 +155,12 @@
           "name": "Skip certificate check",
           "kind": "switch",
           "meaning": "Send even when the server's TLS certificate cannot be verified (a self-signed dev server)."
+        },
+        {
+          "name": "Checks",
+          "kind": "rows",
+          "meaning": "What the answer is to be (status, a JSON field, a header, text in the body, the time): ticked or crossed after each send, saved with the request.",
+          "when": "Checks is open and one is added"
         }
       ],
       "parts": [
@@ -168,7 +174,8 @@
         "Copy as cURL (variables filled in, secrets masked), Copy with secrets (every variable filled in, as sent)",
         "History: click an entry to restore it with its status, size, headers and Log (in a new tab when this one has unsent changes); filter; ✕ deletes one; Clear history (asks twice). History keeps a request body whole up to 1 MB (4 MB for all entries, counted as the data file stores them; past that the oldest are cut) and the first 20 000 characters of a response body. A cut request body is not sent nor saved until the whole body is back (pasted over all of it, or Clear body); an edit inside it keeps it cut",
         "Close tab: a tab with changes not sent or saved asks twice",
-        "A compressed response (gzip, deflate, br, zstd) is shown decoded, with its size on the wire and decoded"
+        "A compressed response (gzip, deflate, br, zstd) is shown decoded, with its size on the wire and decoded",
+        "Send many (beside Response): sends it 2 to 200 times at the same moment and counts the successes against how many should succeed, to find what can be claimed twice; only addresses that are the user's (asks as Load does)"
       ],
       "ai": [
         "http_prepare: opens a new tab with method, URL, query, headers, body, body type, timeout, request variables, computed values, extract rules and the environment to use; fields you could not fill go in needs, marked red. The user presses Send; read_result gives you the response (secrets masked).",
@@ -306,6 +313,12 @@
           "kind": "choice",
           "meaning": "Proto or JSON on the wire.",
           "when": "Through a gateway"
+        },
+        {
+          "name": "Checks",
+          "kind": "rows",
+          "meaning": "What the answer is to be (status, a JSON field, a header, text in the body, the time): ticked or crossed after each send, saved with the request.",
+          "when": "Checks is open and one is added"
         }
       ],
       "parts": [
@@ -320,7 +333,8 @@
         "Save (saving another call's name asks again), Rename, Delete (asks twice) (saved requests); Save, Delete (asks twice) (targets, gateways, prefixes)",
         "Copy as grpcurl (direct), Copy as cURL script (gateway, protobuf text)",
         "Response: Tree, Pretty, Raw, Log; a server stream shows each message as it arrives (the latest 50 while it runs; Cancel stops the call on the server; what came before a failure or Cancel stays shown)",
-        "History: restore a call and its response (echoed credential metadata masked), pin an entry to keep it"
+        "History: restore a call and its response (echoed credential metadata masked), pin an entry to keep it",
+        "Send many (beside Response): sends it 2 to 200 times at the same moment and counts the successes against how many should succeed, to find what can be claimed twice; only addresses that are the user's (asks as Load does)"
       ],
       "ai": [
         "grpc_prepare: opens a new tab with the target, method, metadata, body, TLS choices, timeout, request variables and environment; the user reflects (if needed) and sends; read_result gives you the response, or why it could not be sent (a method or file not found, a variable not filled).",
@@ -544,6 +558,51 @@
       ]
     },
     {
+      "id": "flow",
+      "name": "Flow",
+      "purpose": "Run saved HTTP requests, gRPC calls and DB queries one after another, each using what the ones before answered; stops at the first that fails.",
+      "views": "The steps on the left, how each went on the right.",
+      "fields": [
+        {
+          "name": "Saved flows",
+          "kind": "select",
+          "meaning": "Open a saved flow."
+        },
+        {
+          "name": "Steps",
+          "kind": "rows",
+          "meaning": "Each runs one thing saved in HTTP, gRPC or DB, by its name. A DB step only reads.",
+          "when": "a step is added"
+        },
+        {
+          "name": "Pass on to later steps",
+          "kind": "rows",
+          "meaning": "A JSON field or a header kept under a name for the later steps to use as {{name}}, for this run only.",
+          "when": "a step is added and open"
+        },
+        {
+          "name": "Checks",
+          "kind": "rows",
+          "meaning": "What the step's answer is to be, beside the checks saved with the request.",
+          "when": "Checks is open and one is added"
+        },
+        {
+          "name": "Keep asking until they pass, for up to",
+          "kind": "number",
+          "meaning": "Seconds to keep asking, once a second.",
+          "when": "a GET, or a DB query"
+        }
+      ],
+      "actions": [
+        "Run (asks once more when a step may change something), Stop",
+        "Save, Delete (asks twice)"
+      ],
+      "ai": [],
+      "user_only": [
+        "Everything here: no tool builds or runs a flow. Tell the user which saved requests to put in order, what to take and what to check."
+      ]
+    },
+    {
       "id": "db",
       "name": "DB",
       "purpose": "Query PostgreSQL, MySQL, MongoDB or ClickHouse, browse tables and export rows.",
@@ -567,7 +626,7 @@
         {
           "name": "Query",
           "kind": "text",
-          "meaning": "SQL (on Postgres and MySQL several statements run together; the last one's result shows, with how many ran, and a MySQL CALL shows its procedure's last rows (a result set of a CALL that ends the script stops at 500 rows; the procedure is not stopped and runs to its end, its later sets not shown); MySQL keeps what statements before a failing one wrote unless the script opened a transaction, which the failed Run rolls back (when the script's layout is not sure, neither is claimed); ClickHouse takes one per Run), or for MongoDB a JSON {collection, filter, projection, sort, skip, limit}, {collection, pipeline} or {command}. A write that returns no rows shows what it wrote (rows affected; for $out and $merge, where and how many documents)."
+          "meaning": "SQL (on Postgres and MySQL several statements run together; the last one's result shows, with how many ran, and a MySQL CALL shows its procedure's last rows (a result set of a CALL that ends the script stops at 500 rows; the procedure is not stopped and runs to its end, its later sets not shown); MySQL keeps what statements before a failing one wrote unless the script opened a transaction, which the failed Run rolls back (when the script's layout is not sure, neither is claimed); ClickHouse takes one per Run), or for MongoDB a JSON {collection, filter, projection, sort, skip, limit}, {collection, pipeline} or {command}, or a mongosh script: its reads run at once, each write waits for the user's yes. A write that returns no rows shows what it wrote (rows affected; for $out and $merge, where and how many documents)."
         },
         {
           "name": "Timeout",
@@ -592,7 +651,9 @@
         "List tables (List collections); click one for its first rows; Columns (Fields) for its columns",
         "Save, Delete (asks twice)",
         "Save query: keeps the query under a name, with its driver and the name of the saved connection it is on (asks before it replaces another). Saved queries: a click opens one in a tab without running it, and says so when it opens on another connection than the user was on, or its connection is gone; Rename, Delete (asks twice); a field finds one once there are more than 8 (⌘K the same)",
-        "Export CSV (UTF-8 with a byte order mark, so Excel reads it right), Export JSON"
+        "Export CSV (UTF-8 with a byte order mark, so Excel reads it right), Export JSON",
+        "Preview changes (Postgres, MySQL; one INSERT, UPDATE, DELETE, MERGE or REPLACE): runs it in a transaction, shows the rows before and after, rolls it back",
+        "Why slow?: the database's plan in words (what is read whole, which index is used); a change is planned, never run"
       ],
       "ai": [
         "db_read: one read-only query on a saved connection marked AI can read (at most 100 rows as columns and row arrays, in a read-only transaction; MongoDB: reads only, stopped at 60 s).",
@@ -608,7 +669,7 @@
       "id": "redis",
       "name": "Redis",
       "purpose": "Browse keys by prefix, view and edit values, run commands, publish and subscribe, read INFO.",
-      "views": "Right side: Value, Commands, Pub / Sub, Info.",
+      "views": "Right side: Value, Commands, Lua (a script with KEYS and ARGV, run once or up to 200 times in a row, its replies counted and its keys shown before and after; the user's own), Pub / Sub, Info.",
       "fields": [
         {
           "name": "Host",

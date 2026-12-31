@@ -2,7 +2,7 @@ import { Halves } from '../../components/Fold';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useFlash } from '../../hooks/useFlash';
 import { confirmLabel, useArmedConfirm } from '../../hooks/useArmedConfirm';
-import { csvFile, lastRunText, resultText, savedForm, timeoutProblem, TIMEOUT_DEFAULT_S, TIMEOUT_MAX_S, type Driver } from './dbText';
+import { cleanUrl, csvFile, isMongoScript, lastRunText, resultText, savedForm, timeoutProblem, TIMEOUT_DEFAULT_S, TIMEOUT_MAX_S, type Driver } from './dbText';
 import { mongoChange, sqlChange, targetOf } from '../../lib/queryChanges';
 import { ConfirmButton } from '../../components/ConfirmButton';
 import { ConfirmChange } from '../../components/ConfirmChange';
@@ -22,13 +22,15 @@ import type { AttemptError, AttemptLog } from '../../lib/types';
 import { forAi, reportAiResult, useAiHeld, useAiPrepare, type AiTag } from '../../ai/assistant';
 import { AiNote } from '../../ai/AiNote';
 import { SavedQueries } from './SavedQueries';
+import { PlanView, TriedView, type Plan, type Tried } from './LookInto';
+import { AskWrite, ScriptRun, type Answer, type Ask, type ScriptReport } from './MongoScript';
 import { DRIVER_NAME, LS_QUERIES, loadQueries, whereToOpen, type SavedQuery } from './queryStore';
+import { LS_CONNS } from './queryStore';
 
 const LS_FORM = 'conduit.db.form.v1';
 /** What the assistant is told when the user ran a query of their own in place of its own. */
 const REPLACED_BY_USER = { opened: false, error: 'the user ran a different query in its place; nothing of it is sent to you' };
 const LS_TABS = 'conduit.db.tabs.v1';
-const LS_CONNS = 'conduit.db.conns.v1';
 const LS_HISTORY = 'conduit.db.history.v1';
 const HISTORY_MAX = 40;
 
@@ -89,6 +91,14 @@ interface DbRes {
   note?: string | null;
   /** what a write that returns no rows did, when a count does not say it (MongoDB's $out, $merge) */
   wrote?: string | null;
+  /** a mongosh script: what it did and printed, also when it failed or was stopped */
+  script?: ScriptReport;
+  /** Preview changes: what the change would do, taken back */
+  tried?: Tried;
+  /** Why slow: how the database gets at the rows */
+  plan?: Plan;
+  /** a mongosh script waits for a yes to this write */
+  ask?: Ask;
   /** Cancel stopped it */
   cancelled?: boolean;
   durationMs?: number;
@@ -128,7 +138,7 @@ let runSeq = 0;
 
 function resOutcome(r: DbRes): Outcome {
   return r.ok
-    ? { ok: true, text: resultText(r), ms: r.durationMs, log: r.log }
+    ? { ok: true, text: r.tried ? `Would change ${plural(r.tried.affected, 'row')}. Nothing was kept.` : r.plan ? (r.plan.ran ? 'Measured: the query was run' : 'Planned: the query was not run') : resultText(r), ms: r.durationMs, log: r.log }
     : { ok: false, text: r.error, detail: r.detail, ms: r.durationMs, log: r.log };
 }
 
@@ -407,7 +417,9 @@ export default function DbPanel() {
   const [cancelling, setCancelling] = useState<Record<number, boolean>>({});
   // A query that changes data runs on a second click, which names the change and the server.
   const runConfirm = useArmedConfirm();
-  const change = form.driver === 'mongodb' ? mongoChange(form.query) : sqlChange(form.query, form.driver);
+  // a script asks before each of its writes, so it is not asked about as a whole
+  const isScript = form.driver === 'mongodb' && isMongoScript(form.query);
+  const change = isScript ? null : form.driver === 'mongodb' ? mongoChange(form.query) : sqlChange(form.query, form.driver);
   // The confirmation is for this query on this server: editing either asks again.
   const runKey = `${active.id}\n${form.url}\n${form.query}`;
   // In production it is asked in a dialog, in red, in place of the second click.
@@ -429,6 +441,8 @@ export default function DbPanel() {
   // whether the assistant sees what a tab's query returns: its saved connection, as the tab runs it now
   const aiReads = (t: DbTab) => !!t.ai && now.current.conns.some((c) => c.name === t.ai!.conn && c.aiRead && c.driver === t.form.driver && c.url === t.form.url);
   const timeoutBad = timeoutProblem(form.timeoutS);
+  // one INSERT, UPDATE, DELETE, MERGE or REPLACE: what a rollback undoes (the server looks again)
+  const canTry = !!change && (form.driver === 'postgres' || form.driver === 'mysql') && !/ statements$/.test(change.what) && (form.driver === 'postgres' ? /^(INSERT|UPDATE|DELETE|MERGE|WITH)\b/ : /^(INSERT|UPDATE|DELETE|REPLACE)\b/).test(change.what);
   const runChecked = () => {
     if (!form.url.trim() || !form.query.trim() || timeoutBad) return;
     if (change && prod) return busy ? undefined : setAsking(runKey);
@@ -445,7 +459,21 @@ export default function DbPanel() {
     setActiveId(id);
   });
 
-  const run = async (q = form.query) => {
+  // the write each tab's script waits on, and the way to answer it
+  const [askMap, setAskMap] = useState<Record<number, { ask: Ask; url: string; conn: string } | undefined>>({});
+  const answers = useRef<Record<number, (a: Answer) => void>>({});
+  const askWrite = (tid: number, ask: Ask, url: string, conn: string) =>
+    new Promise<Answer>((resolve) => {
+      answers.current[tid] = (a) => {
+        delete answers.current[tid];
+        setAskMap((m) => ({ ...m, [tid]: undefined }));
+        resolve(a);
+      };
+      setAskMap((m) => ({ ...m, [tid]: { ask, url, conn } }));
+    });
+  const asked = askMap[activeId];
+
+  const run = async (q = form.query, how: 'run' | 'try' | 'explain' = 'run') => {
     if (!form.url.trim() || !q.trim() || busyMap[active.id] || timeoutProblem(form.timeoutS)) return; // no-op while a query runs
     const tid = active.id; // pin the originating tab
     const driver = form.driver;
@@ -457,17 +485,28 @@ export default function DbPanel() {
     runIds.current[tid] = id;
     const current = guard.begin(String(tid), 'run');
     try {
-      r = await fetch('/api/db/query', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ driver: form.driver, url: form.url, query: q, id, timeoutS: Number(form.timeoutS) }),
-      }).then((x) => x.json());
+      const send = (path: string, body: object): Promise<DbRes> =>
+        fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then((x) => x.json());
+      const script = driver === 'mongodb' && isMongoScript(q);
+      const req = { url: form.url, query: q, id, timeoutS: Number(form.timeoutS), how };
+      r = await (script ? send('/api/db/script', req) : send('/api/db/query', { ...req, driver }));
+      while (r.ask) {
+        // moved to another connection meanwhile: nobody can judge the write there, so it stops
+        const answer = current() ? await askWrite(tid, r.ask, form.url, picked) : 'stop';
+        r = await send('/api/db/script/answer', { id, ask: r.ask.ask, answer });
+      }
     } catch (e) {
       r = { ok: false, error: String(e) };
     }
     delete runIds.current[tid];
     setCancelling((m) => ({ ...m, [tid]: false }));
     r.secrets = urlSecrets(form.url);
+    if (how !== 'run') {
+      // a look, not a run: neither History nor the assistant's query is about it
+      if (current()) setResMap((m) => ({ ...m, [tid]: r }));
+      setBusyMap((m) => ({ ...m, [tid]: false }));
+      return;
+    }
     // only the outcome's shape is kept: an error's text can quote the data or the URL
     const lastRun = { at: new Date().toISOString(), text: r.ok ? resultText(r) : r.cancelled ? 'cancelled' : 'an error' };
     if (current()) {
@@ -486,13 +525,13 @@ export default function DbPanel() {
       // text edited) says nothing about it, rows or count
       if (q.trim() !== tag.query.trim()) reportAiResult(tag, REPLACED_BY_USER);
       else if (!aiReads(tab)) reportAiResult(tag, { ok: !!r.ok, read: false });
-      else if (!r.ok) reportAiResult(tag, { ok: false, error: r.error, durationMs: r.durationMs, cancelled: r.cancelled || undefined });
+      else if (!r.ok) reportAiResult(tag, { ok: false, error: r.error, durationMs: r.durationMs, cancelled: r.cancelled || undefined, output: r.script?.output });
       else {
         // at most 100 rows, as arrays under the columns, and no more than the assistant is sent of anything
         const columns = r.columns?.length ? r.columns : [...new Set((r.rows ?? []).flatMap((x) => Object.keys(x)))];
         const rows = (r.rows ?? []).slice(0, 100).map((x) => columns.map((c) => x[c] ?? null));
         const fits = !forAi(JSON.stringify(rows)).cut;
-        reportAiResult(tag, { ok: true, rowCount: r.rowCount, affected: r.affected, durationMs: r.durationMs, columns, rows: fits ? rows : [], cut: !fits || (r.rows?.length ?? 0) > 100 });
+        reportAiResult(tag, { ok: true, rowCount: r.rowCount, affected: r.affected, durationMs: r.durationMs, columns, rows: fits ? rows : [], output: r.script?.output, cut: !fits || (r.rows?.length ?? 0) > 100 });
       }
       setTabs((ts) => ts.map((t) => (t.id === tid ? { ...t, ai: undefined } : t)));
     }
@@ -525,6 +564,9 @@ export default function DbPanel() {
     [res],
   );
 
+  // a script's rows are its last value, shown only when it has one
+  const hasRows = !!res?.ok && !res.tried && !res.plan && (res.script ? !!res.rows?.length : res.affected == null && !res.wrote);
+
   const exportRows = (fmt: 'csv' | 'json') => {
     if (!res?.ok || !res.rows) return;
     if (fmt === 'csv') downloadText('db', 'rows', 'csv', csvFile(res.rows, cols), 'text/csv;charset=utf-8');
@@ -543,6 +585,8 @@ export default function DbPanel() {
   const stopRun = async (tid: number) => {
     const id = runIds.current[tid];
     if (!id) return;
+    // at a question nothing runs: the answer ends it
+    if (answers.current[tid]) return answers.current[tid]('stop');
     setCancelling((m) => ({ ...m, [tid]: true }));
     // The query's own request answers once the server has stopped it. Pressed right after Run, this
     // can get there first and find nothing to stop, so it is asked again while the query runs.
@@ -598,6 +642,25 @@ export default function DbPanel() {
           <pre className="confirm-text">{form.query.trim()}</pre>
         </ConfirmChange>
       )}
+
+      {asking === `try\n${runKey}` && (
+        <ConfirmChange
+          title="Preview it here?"
+          where={[picked, targetOf(form.url)].filter(Boolean).join(' · ')}
+          prod
+          confirm="Preview changes"
+          onConfirm={() => {
+            setAsking('');
+            void run(form.query, 'try');
+          }}
+          onCancel={() => setAsking('')}
+        >
+          <p className="confirm-what">It is rolled back, but holds the rows it touches until then: others who write them wait.</p>
+          <pre className="confirm-text">{form.query.trim()}</pre>
+        </ConfirmChange>
+      )}
+
+      {asked && <AskWrite key={asked.ask.ask} ask={asked.ask} where={[asked.conn, targetOf(asked.url)].filter(Boolean).join(' · ')} prod={[asked.conn, targetOf(asked.url)].some(looksProd)} onAnswer={(a) => answers.current[activeId]?.(a)} />}
 
       <Halves>
         <div className="left">
@@ -729,6 +792,7 @@ export default function DbPanel() {
                 onBlur={() => {
                   dropRevealSelect();
                   setUrlFocus(false);
+                  if (cleanUrl(form.url) !== form.url) set('url', cleanUrl(form.url));
                 }}
                 onChange={(v) => {
                   dropRevealSelect();
@@ -833,7 +897,7 @@ export default function DbPanel() {
             title="Query"
             hint={
               form.driver === 'mongodb'
-                ? 'JSON: {collection, filter?, projection?, sort?, skip?, limit?} · {collection, pipeline} · {command}. Results are capped at 500 documents.'
+                ? 'JSON: {collection, filter?, projection?, sort?, skip?, limit?} · {collection, pipeline} · {command}. Or paste a mongosh script (db.users.find()…). Results are capped at 500 documents.'
                 : form.driver === 'clickhouse'
                   ? 'Plain SQL, one statement per Run (ClickHouse runs no more over HTTP). Results are capped at 500 rows.'
                   : 'Plain SQL. Several statements run together; the last one shows. Each Run is its own connection, so SET and BEGIN last for that Run only. Results are capped at 500 rows.'
@@ -904,7 +968,7 @@ export default function DbPanel() {
             </Section>
           )}
 
-          <div className={`action-bar ${openNote ? 'has-note' : ''}`}>
+          <div className={`action-bar two-rows ${openNote ? 'has-note' : ''}`}>
             {/* beside Run, which is what it is about, and in sight wherever the form is scrolled to */}
             {openNote && (
               <div className="status warn" role="status" ref={noteAt}>
@@ -931,14 +995,27 @@ export default function DbPanel() {
                 {runConfirm.showsArmed(runKey) && change ? confirmLabel(`run ${change.what}`, targetOf(form.url)) : 'Run'}
               </button>
             )}
+            {/* gone while Run asks once more: pushed to a line of their own they would move it from under the pointer */}
+            {!busy && !runConfirm.showsArmed(runKey) && canTry && (
+              <button className="btn-secondary" disabled={!form.url.trim() || !!timeoutBad} title="Runs it inside a transaction, shows the rows it changes, then rolls it back" onClick={() => (prod ? setAsking(`try\n${runKey}`) : void run(form.query, 'try'))}>
+                Preview changes
+              </button>
+            )}
+            {!busy && !runConfirm.showsArmed(runKey) && !isScript && !!form.query.trim() && (
+              <button className="btn-secondary" disabled={!form.url.trim() || !!timeoutBad} title="How the database gets at the rows: what it reads whole, which index it uses" onClick={() => void run(form.query, 'explain')}>
+                Why slow?
+              </button>
+            )}
             {!form.url.trim() ? (
               <span className="hint">Enter a connection URL first.</span>
             ) : !form.query.trim() ? (
               <span className="hint">Write a query first.</span>
             ) : timeoutBad ? (
               <span className="hint text-bad">{timeoutBad}</span>
+            ) : isScript ? (
+              <span className="hint">A mongosh script: each write waits for your yes.</span>
             ) : change?.sure ? (
-              <span className="hint text-warn">This changes data ({change.what}): Run asks once more.</span>
+              <span className="hint text-warn">This changes data ({change.what}): Run asks once more.{canTry && ' Preview changes shows the rows first.'}</span>
             ) : change ? (
               <span className="hint text-warn">Could not tell that this only reads ({change.what}): Run asks once more.</span>
             ) : (
@@ -966,7 +1043,10 @@ export default function DbPanel() {
           <OutcomeView o={outcome} secrets={res?.secrets ?? []} />
           {res?.note && <div className="hint result-note">{res.note}</div>}
           <div className={busy && res ? 'stale' : undefined}>
-          {res?.ok && res.affected == null && !res.wrote && (
+          {res?.tried && <TriedView t={res.tried} />}
+          {res?.plan && <PlanView p={res.plan} />}
+          {res?.script && <ScriptRun report={res.script} rows={hasRows} />}
+          {hasRows && (
             <div className="result-bar">
               <div className="seg seg-sm" role="group" aria-label="Result view">
                 {(['table', 'json'] as const).map((v) => (
@@ -1061,7 +1141,7 @@ export default function DbPanel() {
             </Empty>
           )}
 
-          {res?.ok && (res.affected != null || res.wrote) && (
+          {res?.ok && !res.script && (res.affected != null || res.wrote) && (
             <div className="hint">
               {form.driver === 'postgres'
                 ? 'The statement returned no rows. Add RETURNING, or run a SELECT, to see the data.'
@@ -1070,8 +1150,8 @@ export default function DbPanel() {
                   : 'The statement returned no rows. Run a SELECT to see the data.'}
             </div>
           )}
-          {res?.ok && res.affected == null && !res.wrote && view === 'json' && <pre>{JSON.stringify(res.rows, null, 2)}</pre>}
-          {res?.ok && res.affected == null && !res.wrote && view === 'table' &&
+          {hasRows && view === 'json' && <pre>{JSON.stringify(res.rows, null, 2)}</pre>}
+          {hasRows && view === 'table' &&
             (cols.length === 0 ? (
               <Empty
                 compact

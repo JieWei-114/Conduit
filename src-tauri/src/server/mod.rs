@@ -380,6 +380,7 @@ pub fn app() -> Router {
         )
         .nest("/api/safety", observe::safety::routes())
         .nest("/api/load", operate::load::routes())
+        .nest("/api/burst", operate::burst::routes())
         .nest("/api/kafka", data::kafka::routes())
         .nest("/api/logs", observe::logs::routes())
         .nest("/api/metrics", observe::metrics::routes())

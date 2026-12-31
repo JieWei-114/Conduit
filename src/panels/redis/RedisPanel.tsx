@@ -21,6 +21,7 @@ import { rowKeyDown, rowTabIndex } from '../../lib/rowNav';
 import { dangerHint, scopeOf, splitArgs, targetDeleted } from './redisArgs';
 import { StreamSource } from '../../lib/streams';
 import { LongValue } from '../../components/LongValue';
+import { LuaTab } from './LuaTab';
 
 const LS_CONNS = 'conduit.redis.conns.v3';
 const LS_LAST = 'conduit.redis.last.v2';
@@ -212,6 +213,7 @@ const post = (path: string, body: unknown) =>
 const RTABS = [
   ['value', 'Value'],
   ['commands', 'Commands'],
+  ['lua', 'Lua'],
   ['pubsub', 'Pub / Sub'],
   ['info', 'Info'],
 ] as const;
@@ -350,7 +352,7 @@ export default function RedisPanel() {
   const [keysStatus, setKeysStatus] = useState<Outcome | null>(null);
   const secrets = password ? [password] : [];
   const [fmtJsonOn, setFmtJsonOn] = useState(true);
-  const [rtab, setRtab] = useState<'value' | 'commands' | 'pubsub' | 'info'>('value');
+  const [rtab, setRtab] = useState<'value' | 'commands' | 'lua' | 'pubsub' | 'info'>('value');
   // commands the assistant prepares open in Commands, on their saved connection
   const [prepared, setPrepared] = useState<{ tag: AiTag & { conn: string }; commands: string; n: number } | null>(null);
 
@@ -1156,6 +1158,10 @@ export default function RedisPanel() {
             onPutBack={putConnBack}
             onAiSettled={() => setConnBefore(null)}
           />
+        </div>
+
+        <div hidden={rtab !== 'lua'} role="tabpanel" id="redis-view-lua" aria-label="Lua view">
+          <LuaTab url={url} conn={pickedConn} prod={prod} secrets={secrets} post={post} />
         </div>
 
         <div hidden={rtab !== 'pubsub'} role="tabpanel" id="redis-view-pubsub" aria-label="Pub / Sub view">

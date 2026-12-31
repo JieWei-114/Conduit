@@ -4,5 +4,6 @@
 pub mod broker_payload;
 pub mod db;
 pub mod kafka;
+pub(crate) mod mongo_script;
 pub mod pulsar;
 pub mod redis;

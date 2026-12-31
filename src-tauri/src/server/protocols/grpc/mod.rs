@@ -1680,6 +1680,8 @@ async fn call_direct(
     let mut request = tonic::Request::new(payload);
     apply_metadata(request.metadata_mut(), &headers).map_err(DirectErr::NotSent)?;
 
+    // connected already: a copy of a burst waits here for the others
+    crate::server::operate::burst::ready().await;
     match grpc.unary(request, path, RawCodec).await {
         Ok(resp) => {
             let headers = md_to_obj(resp.metadata());
@@ -1797,6 +1799,14 @@ async fn call(Json(req): Json<CallReq>) -> Response {
         return streamed(move |tx| do_call(req, Some(tx)));
     }
     Json(do_call(req, None).await).into_response()
+}
+
+/// One copy of a burst (see `burst.rs`): what `/call` takes and answers.
+pub(crate) async fn one(req: Value) -> Value {
+    match serde_json::from_value(req) {
+        Ok(r) => do_call(r, None).await,
+        Err(e) => json!({ "ok": false, "stage": "request", "error": e.to_string() }),
+    }
 }
 
 async fn do_call(req: CallReq, live_tx: Option<LiveTx>) -> Value {
@@ -2000,6 +2010,7 @@ async fn do_call(req: CallReq, live_tx: Option<LiveTx>) -> Value {
 
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(timeout_ms))
+        .redirect(if crate::server::operate::burst::copy() { reqwest::redirect::Policy::none() } else { Default::default() })
         .build()
     {
         Ok(c) => c,
@@ -2026,6 +2037,7 @@ async fn do_call(req: CallReq, live_tx: Option<LiveTx>) -> Value {
         }
     }
 
+    crate::server::operate::burst::ready().await;
     let resp = client.post(&req.url).headers(hmap).body(body).send().await;
     let resp = match resp {
         Ok(r) => r,

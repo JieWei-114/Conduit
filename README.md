@@ -19,14 +19,15 @@ The pictures show made-up data.
 
 | Panel | What it does |
 |-------|--------------|
-| **gRPC** | Gateway (gRPC-Web) through Envoy/APISIX, or direct native gRPC or Connect to a host:port (TLS, skip-verify, authority). Driven from local `.proto` files or from server reflection (no proto needed). Unary and server streaming, request tabs, saved requests, JWT decode, headers/trailers, history & pins, copy as grpcurl. |
-| **HTTP** | REST client proxied server-side (no CORS): query params, Auth (Bearer/Basic/Raw/OAuth2), body (JSON/raw/form/multipart), cURL import/export, saved requests, JSON-tree responses. |
-| **DB** | PostgreSQL / MySQL / MongoDB / ClickHouse — SQL (or JSON for Mongo), schema browser with each table's columns, saved queries, query history, CSV/JSON export, Cancel that stops the query on the server. |
+| **gRPC** | Gateway (gRPC-Web) through Envoy/APISIX, or direct native gRPC or Connect to a host:port (TLS, skip-verify, authority). Driven from local `.proto` files or from server reflection (no proto needed). Unary and server streaming, request tabs, saved requests, JWT decode, headers/trailers, history & pins, copy as grpcurl, checks on the answer, one call sent many times **Send many**. |
+| **HTTP** | REST client proxied server-side (no CORS): query params, Auth (Bearer/Basic/Raw/OAuth2), body (JSON/raw/form/multipart), cURL import/export, saved requests, JSON-tree responses, checks on the answer, one request sent many times **Send many** to find what can be claimed twice. |
+| **DB** | PostgreSQL / MySQL / MongoDB / ClickHouse — SQL (for Mongo: JSON, or a mongosh script that asks before each write), schema browser with each table's columns, saved queries, query history, CSV/JSON export, Cancel that stops the query on the server, **Preview changes** (a change shown row by row, then taken back) and **Why slow?** (the plan in words). |
 | **Redis** | Prefix drill-down browser, type-aware value editor, key export, batch command runner (with Cancel), PUBLISH/SUBSCRIBE live feed, INFO dashboard. |
 | **WS/SSE** | Connect to a raw WebSocket (custom headers/subprotocols via proxy), speak Socket.IO to a Socket.IO server, or consume a Server-Sent-Events stream. Each tab is an independent live connection. |
 | **Pulsar** | Produce/consume over the broker plus admin API (topics, stats, subscriptions, peek). |
 | **Kafka** | Produce (key/headers/value) and consume (rdkafka, SASL/SSL), with topic listing. |
 | **Webhook** | Turns conduit into a receiver: point any caller at your capture URL and watch inbound requests stream in live, with a canned response (status, headers, delay, body, and rules per method and path) kept across restarts. |
+| **Flow** | Saved HTTP requests, gRPC calls and DB queries run one after another: what one answers is used by the next, each has its checks, and the run stops at the first that fails. |
 | **Diag** | Connectivity diagnostics: TCP port check, TLS certificate expiry, DNS lookup, and a health board that polls a list of URLs. |
 | **Utils** | Codec scratchpad (JWT decode · base64 · hex · URL · JSON format/minify · Unix timestamp ↔ date · cron explainer with next runs · UUID · random secrets as `openssl rand -hex/-base64` makes them, and passwords) and **Recipes**: chained encode / hash / HMAC / AES / RSA / JWT sign·decode·verify / gzip steps, run on the local backend and usable as request variables. |
 | **Logs** | Follow a log file on this machine, a registered command's output (`kubectl logs -f`, `docker logs -f`, `ssh … tail -f`), a Deployment's pods, or a saved Alibaba Cloud SLS query; filter by text, pattern and level; JSON lines split into their fields; several sources on one timeline (**Merged**), ordered by the time each line says. |
@@ -155,7 +156,7 @@ stays as it is: [`docs/AI-PANEL.md` → Storage](docs/AI-PANEL.md#storage).
 ## Panels
 
 The panels stand at the side in groups (in a narrower window: a row along the top): **Requests** (HTTP, gRPC,
-WS/SSE, Webhook), **Data** (DB, Redis, Kafka, Pulsar), **Observe** (Logs,
+WS/SSE, Webhook, Flow), **Data** (DB, Redis, Kafka, Pulsar), **Observe** (Logs,
 Metrics, Config, Diag), **Operate** (Deploy, Commands, Load, Safety), **Tools** (Utils), and the AI panel.
 <kbd>⌘K</kbd> (or **Go to…**) finds by typing any panel, AI page, task or note (`T12`, `N3` go
 straight to it), skill or agent, saved HTTP request, gRPC call or target, WS/SSE connection, DB query,
@@ -269,6 +270,17 @@ it, or cleared and written again (**Clear body**); an edit inside it keeps it cu
 restores an entry with its status, size, headers and Log; it can be filtered, an entry deleted,
 and **Clear history** asks for a second click. ⌘/Ctrl+Enter to send.
 
+**Checks** (HTTP and gRPC) say what the answer is to be: its status, a JSON field, a header, text in
+the body, the time it took. Each send ticks or crosses them, and they are saved with the request.
+
+**Send many** (HTTP and gRPC, beside Response) sends the request 2 to 200 times at the same moment
+and counts what succeeded against how many should: 1 for a reward claimed once. More than that, and
+two callers can get it. Every different answer is listed with how often it came. It counts a 2xx, a
+3xx or gRPC status 0 as a success, and the checks must pass too: say there what a success looks like
+when your service answers 200 for a refusal. A copy that got no answer (a timeout, a lost connection,
+a gateway that gave up) may have been carried out, so the result then says it cannot tell. All copies carry the same values. It has the
+Load panel's rule: only addresses that are yours.
+
 ### DB
 
 Pick a driver, paste a connection URL, write a query, **Run** (⌘/Ctrl+Enter). A
@@ -319,6 +331,38 @@ the database to stop the statement (Postgres cancel, MySQL `KILL QUERY`, ClickHo
 aggregate on its own once the timeout passes. Rows are not kept after Conduit restarts: a tab
 reopens with its query and says what its last Run gave.
 
+**A mongosh script** runs as it is pasted: `const`, `if`, loops, functions, `db.users.find()…`,
+`findOne`, `aggregate`, `countDocuments`, `distinct`, the insert, update, replace, delete and
+`findOneAnd…` calls, `bulkWrite`, indexes, `db.runCommand`, `db.getSiblingDB`, `use`,
+`ObjectId`, `ISODate`, `NumberLong` and the other types, `print`, `printjson`. What is not
+supported says so by name. A read runs at once. Before each write Conduit stops and shows the
+exact command, its database and server, and how many documents match it now: **Run it**, **Yes to every** one
+of that kind on that collection, or **Stop the script**. `deleteMany`, an
+`updateMany` with an empty filter, dropping anything and commands Conduit does not know are asked
+about every time. Reads come from the primary, so a script
+sees what it has just written, whatever the URL's `readPreference`. The result lists what it
+printed, each step and what it did, and the last value as rows; when a script fails or is stopped,
+the steps say what was already written, which stays. `undefined` in a filter or a document is
+refused (mongosh would send null). Numbers are JavaScript's, as in mongosh: a whole one is stored as
+an Int32, or a Double when it does not fit; a long read back stays a long. The Timeout counts the
+script's work, not the time it waits for you (10 minutes at most). The script has the language
+alone: no files, no network, no `require`. The assistant can prepare one, never run it.
+
+A connection URL pasted with the quotes of a `.env` line loses them.
+
+**Preview changes** (Postgres and MySQL, one INSERT, UPDATE, DELETE, MERGE or REPLACE) runs the change in a
+transaction, shows each row before and after, and rolls it back: nothing is kept. Triggers and
+constraints act as they would; numbers a sequence gave out are not given back, and the rows are
+locked for that moment, so a production database asks first. What a rollback cannot undo is refused:
+a second statement, a MySQL table without transactions, functions and triggers that act outside one
+(another connection, a file, a sequence set). On MySQL the user needs the TRIGGER privilege on the
+tables, as MySQL does not say a table has triggers without it.
+
+**Why slow?** asks the database for its plan and says what stands out: a table read whole, an index
+used or not, much read for little returned; the steps and the plan as the database wrote it are
+under it. On Postgres and MongoDB a read is run to measure it; a change is only planned, and MySQL
+and ClickHouse give their estimate. Not for mongosh scripts.
+
 **Save query** keeps the query under a name, with its driver and the name of the saved connection
 it was on, never the URL (a password in a URL inside the query goes to the Keychain, as in the
 history). A saved query opens in a tab of its own and never runs by itself. The tab is on
@@ -340,7 +384,11 @@ Right side: **Value** (type-aware view/edit for string/hash/zset/list/set/stream
 JSON auto-format, TTL/DEL, big keys paged 500/page; **Edit value** opens a string in
 an editor and keeps its TTL; a stream takes new entries through an **XADD** form (id `*` or
 your own, field/value pairs); a module's type such as RedisJSON points to the command
-that reads it), **Commands** (batch runner with template chips for the open key's
+that reads it), **Lua** (a script with its KEYS and ARGV; what it returns, and each key before and
+after; **Times** runs it up to 200 times in a row and counts the replies, for a script that must
+give something out once; **Only read** has Redis 7 refuse any write; notes on a key written into
+the script, a missing KEYS or ARGV; scripts saved by name; one left running can be stopped on the
+server), **Commands** (batch runner with template chips for the open key's
 type, redis-cli quoting, a 30 s wait per command and **Cancel**; replies over 1 MB
 are cut; a line redis-cli would refuse, such as a quote never closed, is named and nothing
 runs until it is fixed; a deleted key leaves **Target key**), **Pub/Sub** (PUBLISH plus live SUBSCRIBE; `*` → PSUBSCRIBE), and **Info**
@@ -446,6 +494,16 @@ In Pulsar, **Delete** and **Clear backlog** of a subscription ask for a second c
 admin API's server, or in a red dialog when the connection's name or URLs say production.
 A broker port that refuses connections fails at once, with the same diagnosis as the probe, instead
 of after the client's 10–15 s of retries.
+
+### Flow
+
+Runs what you saved in HTTP, gRPC and DB one after another: log in, take the token, claim, then look
+in the database. A step can **pass on** values from its answer (a JSON field, a header) for the later
+ones to use as `{{name}}` (one marked **Secret** is hidden in what is shown); they live for that run only and are not written to the environment. It
+has its own checks beside those of the saved request, and the run stops at the first step that
+fails. A GET or a query can be asked again every second until its checks pass, for what takes a
+moment to appear. A DB step only reads: one that writes is refused by the database itself. Run asks once
+more when a step may change something, in red for production.
 
 ### Webhook
 

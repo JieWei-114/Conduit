@@ -27,7 +27,8 @@ function pretty(text: string): string {
   }
 }
 
-export async function callConnect(opts: {
+/** What `/api/http/send` takes for a Connect call. */
+export function connectRequest(opts: {
   /** `http://host:port` */
   base: string;
   service: string;
@@ -35,10 +36,9 @@ export async function callConnect(opts: {
   body: string;
   headers: Record<string, string>;
   timeoutMs: number;
-  signal?: AbortSignal;
   /** accept any TLS certificate (a self-signed dev server) */
   insecure?: boolean;
-}): Promise<CallResult> {
+}) {
   // Connect's own headers replace any the caller typed in another case (`Content-Type`)
   const own = new Set(['content-type', 'connect-protocol-version']);
   const headers: Record<string, string> = {
@@ -46,27 +46,20 @@ export async function callConnect(opts: {
     'content-type': 'application/json',
     'connect-protocol-version': '1',
   };
-  const r = await fetch('/api/http/send', {
+  return {
+    url: joinUrl(opts.base, opts.service, opts.method),
     method: 'POST',
-    signal: opts.signal,
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      url: joinUrl(opts.base, opts.service, opts.method),
-      method: 'POST',
-      headers,
-      bodyKind: 'raw',
-      body: opts.body.trim() || '{}',
-      timeoutMs: opts.timeoutMs,
-      insecure: opts.insecure || undefined,
-    }),
-  }).then(async (x) => {
-    const raw = await x.text();
-    try {
-      return JSON.parse(raw);
-    } catch {
-      return { ok: false, error: `Conduit's server answered HTTP ${x.status} with a body that is not JSON` };
-    }
-  });
+    headers,
+    bodyKind: 'raw',
+    body: opts.body.trim() || '{}',
+    timeoutMs: opts.timeoutMs,
+    insecure: opts.insecure || undefined,
+  };
+}
+
+/** Its answer, shaped as a gRPC call's. `headers`: those it was sent with. */
+export function connectAnswer(raw: unknown, headers: Record<string, string>): CallResult {
+  const r = raw as any;
   if (!r.ok)
     return {
       ok: false,

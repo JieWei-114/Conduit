@@ -36,6 +36,19 @@ export function csvFile(rows: Record<string, unknown>[], cols: string[]): string
   return '﻿' + [cols.map(esc).join(','), ...rows.map((r) => cols.map((c) => esc(r[c])).join(','))].join('\r\n');
 }
 
+/** Whether a MongoDB query is a mongosh script rather than the panel's JSON, which is an object. */
+export function isMongoScript(query: string): boolean {
+  const q = query.trim();
+  return q !== '' && !/^[{[]/.test(q);
+}
+
+/** A connection URL without the quotes a `.env` or JSON line leaves around it (or at one end). A
+ *  `key=value` string keeps its own quotes. The server does the same (db.rs, clean_url). */
+export function cleanUrl(raw: string): string {
+  const bare = raw.replace(/^[\s"'`]+|[\s"'`]+$/g, '');
+  return /^[a-z0-9+.-]+:\/\//i.test(bare) ? bare : raw;
+}
+
 /** The times a query may be given, in seconds, as the server keeps them. */
 const TIMEOUT_MIN_S = 1;
 export const TIMEOUT_MAX_S = 1800;

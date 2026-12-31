@@ -29,12 +29,13 @@ import { useLoad } from './ai/panel/ui';
 import { Switcher } from './components/Switcher';
 import { setNavigator } from './lib/nav';
 import { openDialog, windowShortcut } from './lib/shortcuts';
+import FlowPanel from './panels/flow/FlowPanel';
 import LoadPanel from './panels/load/LoadPanel';
 import SafetyPanel from './panels/safety/SafetyPanel';
 import DeployPanel from './panels/deploy/DeployPanel';
 import { AiFlagKeeper, AiFlagList } from './ai/AiFlags';
 
-type Tab = 'http' | 'grpc' | 'db' | 'redis' | 'ws' | 'pulsar' | 'kafka' | 'webhook' | 'diag' | 'utils' | 'commands' | 'logs' | 'config' | 'metrics' | 'deploy' | 'load' | 'safety' | 'ai';
+type Tab = 'http' | 'flow' | 'grpc' | 'db' | 'redis' | 'ws' | 'pulsar' | 'kafka' | 'webhook' | 'diag' | 'utils' | 'commands' | 'logs' | 'config' | 'metrics' | 'deploy' | 'load' | 'safety' | 'ai';
 
 const LS_TAB = 'conduit.tab.v1';
 const LS_THEME = 'conduit.theme.v1';
@@ -62,6 +63,7 @@ const TABS: { id: Tab; label: string; group: string; Panel: () => JSX.Element }[
   { id: 'grpc', label: 'gRPC', group: 'Requests', Panel: GrpcPanel },
   { id: 'ws', label: 'WS/SSE', group: 'Requests', Panel: WsPanel },
   { id: 'webhook', label: 'Webhook', group: 'Requests', Panel: WebhookPanel },
+  { id: 'flow', label: 'Flow', group: 'Requests', Panel: FlowPanel },
   { id: 'db', label: 'DB', group: 'Data', Panel: DbPanel },
   { id: 'redis', label: 'Redis', group: 'Data', Panel: RedisPanel },
   { id: 'kafka', label: 'Kafka', group: 'Data', Panel: KafkaPanel },
@@ -504,6 +506,7 @@ function Welcome({
               ['kafka', 'Kafka'],
               ['pulsar', 'Pulsar'],
               ['webhook', 'Webhook capture'],
+              ['flow', 'Flows'],
               ['logs', 'Logs'],
               ['metrics', 'Metrics'],
               ['config', 'Config'],

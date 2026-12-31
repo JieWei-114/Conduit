@@ -6,4 +6,5 @@ pub mod ci_guard;
 pub mod commands;
 pub mod kube;
 pub mod load;
+pub(crate) mod burst;
 pub mod recipes;

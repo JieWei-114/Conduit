@@ -43,3 +43,12 @@ export function readableQuery(raw: string): string {
     })
     .join('&');
 }
+
+/** The host and port a URL goes to; the text itself when it is not one yet (`{{host}}/a`). */
+export function hostOf(url: string): string {
+  try {
+    return new URL(url.trim()).host || url.trim();
+  } catch {
+    return url.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#]/)[0];
+  }
+}

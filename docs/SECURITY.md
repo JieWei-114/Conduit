@@ -36,6 +36,8 @@ directly (see [Your data on disk](#your-data-on-disk)).
 | A change to something running (a Kubernetes restart, scale or rollback; a pipeline run, cancel or re-run) happens only on a press in its confirmation, which says what and where, production in red; the assistant can only prepare one (`deploy_prepare`), never do it | A change made by a slip, or by an assistant acting on text it read |
 | Kubernetes is reached with your kubeconfig, so the cluster's own permissions apply; exec plugins run with your login shell's PATH and nothing of Conduit's environment. A pipeline token is kept in the Keychain and sent only to its provider's address: redirects are followed by hand, and one to another host (GitHub's log storage) carries no credentials | Conduit doing more than your account may; a token leaking to a host it was not meant for |
 | A load test reaches only what is shown to be yours: this Mac; a private address you confirmed; on the internet, a site that serves the word Conduit made up for it. A production name is refused until you allow it, a cloud's metadata address always; there are ceilings, and one test at a time | Loading somebody else's service, or your own by a slip |
+| **Send many** follows the load test's rule for whose address it is, sends at most 200, and never follows a redirect elsewhere | A burst at a service that is not yours |
+| A flow's DB steps run as reads (a read-only transaction, or a command known to read). **Preview changes** is always rolled back, and refuses what a rollback would not undo | A look that changes data |
 | A page that draws itself (**Web**) runs in a browser with no way to this Mac or its network | A web page reaching what listens on your machine while it is read |
 | A picture or a video is made only on your press, on a button that names its price, and never past the month's limit; the assistant can only fill in the form (`media_prepare`) | An assistant spending your money |
 | Settings and the token file are written atomically; the AI panel's store is SQLite in WAL mode (a crash of Conduit loses nothing saved; a power cut at most the last changes, never the file); new files are owner-only (`0600`), existing ones keep their permissions, except the AI panel's store and its write-ahead files, made owner-only each time it is opened | Half-written files after a crash; files readable by other accounts |
@@ -144,6 +146,9 @@ masked as it saw it.
   files, reaches other hosts, runs text as SQL or stalls, however it is quoted, qualified or
   commented, read in every way the server's settings could read it), but a database function that
   writes through a back door is not seen: give a connection you mark a read-only database user. Leave production connections unticked unless you mean it.
+- **A MongoDB script it prepares writes nothing on its own.** Conduit runs the script in an engine
+  with no files, network or processes, only from your window, and stops before every command that
+  is not a known read to show you that command as it will be sent.
 - **You decide what it changes.** A task you lock, knowledge or a lesson outside what you let it write
   directly, and every delete wait in the inbox until you approve them. **Rules → Pause every assistant**
   stops every tool at once, and **Sessions → Pause** one session while the others go on; a single tool can be switched off; **End session** stops a connection

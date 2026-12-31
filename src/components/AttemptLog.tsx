@@ -26,6 +26,7 @@ const KIND_LABEL: Record<string, string> = {
   http: 'Server refused',
   database: 'Database error',
   reply: 'Server replied with an error',
+  script: 'Script stopped',
 };
 
 const DAY = 86400;
